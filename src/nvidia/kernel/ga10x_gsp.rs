@@ -180,6 +180,25 @@ const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
 const ZERO_FB_GSP_HEAP_BYTES: u64 = 133 * 1024 * 1024;
 
 // ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x, boot and unload only) ----
+fn gmc_gb202_fw_path<'a>(buf: &'a mut [u8; 64], prefix: &str) -> Option<&'a str> {
+    let ver = nv_rs_core::profile::current().version.as_bytes();
+    let dir = b"nvidia/gb202/gsp/";
+    let p = prefix.as_bytes();
+    let ext = b".bin";
+    let total = dir.len() + p.len() + 1 + ver.len() + ext.len();
+    if total > buf.len() {
+        return None;
+    }
+    let mut off = 0;
+    for chunk in [dir, p, b"-", ver, ext] {
+        for &b in chunk {
+            buf[off] = b;
+            off += 1;
+        }
+    }
+    core::str::from_utf8(&buf[..off]).ok()
+}
+
 /// A firmware name of the active driver profile (`nvidia/<release>/...`, stored NUL-terminated) as `request_fw_path`
 /// takes it.
 fn profile_fw(z: &'static [u8]) -> &'static [u8] {
@@ -1967,7 +1986,12 @@ impl Ga10xGsp {
             self.observe_aux(0, 0, u.image);
             return Ok(());
         }
-        let path = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
+        let mut path_buf = [0u8; 64];
+        let path = if self.gmc && self.fw_family == GspFirmwareChipFamily::Gb20x {
+            gmc_gb202_fw_path(&mut path_buf, "bootloader").ok_or(EINVAL)?
+        } else {
+            nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family)
+        };
         let (data, size, handle) = self.request_fw_path(path)?;
         let bytes = unsafe { core::slice::from_raw_parts(data, size) };
         let res = (|| {
@@ -4938,7 +4962,12 @@ impl Ga10xGsp {
             nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size
         };
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
-        let path = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
+        let mut path_buf = [0u8; 64];
+        let path = if self.gmc {
+            gmc_gb202_fw_path(&mut path_buf, "fmc").ok_or(EINVAL)?
+        } else {
+            nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?
+        };
         let (data, size, handle) = self.request_fw_path(path)?;
         let file = unsafe { core::slice::from_raw_parts(data, size) };
         let r = self.fsp_message(file, wpr_meta_dma, pmu, packet.get());
