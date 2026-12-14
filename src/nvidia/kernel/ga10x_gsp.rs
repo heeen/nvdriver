@@ -1875,15 +1875,19 @@ impl Ga10xGsp {
         unsafe { nv_rs_firmware_release(handle) };
         r
     }
-    /// 615 (`RmFetchGspRmImages`): `gsp_ga10x.bin` and `ucodes_ga10x.bin`, both required on AD10x. The second goes
-    /// to GSP-RM under a radix3 table (`kgspCreateRadix3(pExternalBindata)`, `bindataArgs`).
+    /// 615 (`RmFetchGspRmImages`): the GSP-RM image and the boot ucodes of the chip's firmware container
+    /// (`gsp_tu10x.bin` + `ucodes_tu10x.bin` on Turing, `gsp_ga10x.bin` + `ucodes_ga10x.bin` on AD10x), both
+    /// required. The ucodes go to GSP-RM under a radix3 table (`kgspCreateRadix3(pExternalBindata)`, `bindataArgs`).
     #[inline(never)]
     fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
-        let (data, size, handle) = self.request_fw_bytes(profile_fw(nv_rs_core::profile::current().firmware.gsp_ga10x)).inspect_err(|&e| {
+        use nv_rs_core::gpu::gsp_image::FirmwareContainer;
+        let container = FirmwareContainer::for_family(self.fw_family).ok_or(EOPNOTSUPP)?;
+        let fw = nv_rs_core::profile::current().firmware.for_container(container);
+        let (data, size, handle) = self.request_fw_bytes(profile_fw(fw.gsp)).inspect_err(|&e| {
             self.error(
-                b"gmc: gsp firmware: nvidia/<profile release>/gsp_ga10x.bin (error)\0",
+                b"gmc: gsp firmware: nvidia/<profile release>/gsp_<container>.bin (error, tu10x container)\0",
                 e as u64,
-                0,
+                u64::from(container == FirmwareContainer::Tu10x),
                 0,
                 0,
             )
@@ -1894,11 +1898,11 @@ impl Ga10xGsp {
         }
         unsafe { nv_rs_firmware_release(handle) };
         r?;
-        let (data, size, handle) = self.request_fw_bytes(profile_fw(nv_rs_core::profile::current().firmware.ucodes_ga10x)).inspect_err(|&e| {
+        let (data, size, handle) = self.request_fw_bytes(profile_fw(fw.ucodes)).inspect_err(|&e| {
             self.error(
-                b"gmc: gsp firmware: nvidia/<profile release>/ucodes_ga10x.bin (error)\0",
+                b"gmc: gsp firmware: nvidia/<profile release>/ucodes_<container>.bin (error, tu10x container)\0",
                 e as u64,
-                0,
+                u64::from(container == FirmwareContainer::Tu10x),
                 0,
                 0,
             )
@@ -1907,7 +1911,7 @@ impl Ga10xGsp {
         self.ucodes_radix3.free();
         let r = Radix3::alloc(self.pci, bytes).inspect_err(|&e| {
             self.error(
-                b"ucodes_ga10x.bin: radix3 (error, bytes)\0",
+                b"ucodes: radix3 (error, bytes)\0",
                 e as u64,
                 size as u64,
                 0,
@@ -1922,7 +1926,7 @@ impl Ga10xGsp {
         self.ucodes_radix3 = radix3;
         self.ucodes_len = size as u64;
         self.note(
-            b"ucodes_ga10x.bin: bytes, pages, table pages, radix3\0",
+            b"ucodes: bytes, pages, table pages, radix3\0",
             self.ucodes_len,
             radix3.pages(),
             radix3.table_pages(),

@@ -24,6 +24,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::gpu::class_list_gmc::Eng;
+use crate::gpu::gsp_image::FirmwareContainer;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::abi::Identity;
 use crate::rmapi::control_table::ControlMethod;
@@ -44,7 +45,7 @@ pub struct DriverProfile {
     pub layout: Layout,
     pub keys: &'static gmc_keys::Keys,
     pub tables: Tables,
-    /// The CPU-RM class database per AD10x chip (`gpuBuildClassDB`).
+    /// The CPU-RM class database per chip (`gpuBuildClassDB`).
     pub class_db: &'static [ChipClasses],
     pub uvm: Uvm,
     pub rusd: Rusd,
@@ -73,15 +74,31 @@ impl DriverProfile {
     }
 }
 
-/// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
+/// GSP-RM image and boot ucodes of one firmware container (NUL-terminated, for `request_firmware`).
+pub struct FirmwareSet {
+    pub gsp: &'static [u8],
+    pub ucodes: &'static [u8],
+}
+
+/// Firmware files under `/lib/firmware/`, one set per container (`nv-firmware.h`: TU10x, TU11x and GA100 load
+/// `*_tu10x.bin`, the later chips `*_ga10x.bin`; `RmFetchGspRmImages` requires both files of the set).
 ///
 /// `gsp_fmc_gb20x` / `gsp_bootloader_gb20x` are the GB20x FSP/FMC names (`nvidia/gb202/gsp/...`). Empty when the
 /// release has no GB20x FMC path; callers must fail rather than invent a path.
 pub struct Firmware {
-    pub gsp_ga10x: &'static [u8],
-    pub ucodes_ga10x: &'static [u8],
+    pub tu10x: FirmwareSet,
+    pub ga10x: FirmwareSet,
     pub gsp_fmc_gb20x: &'static [u8],
     pub gsp_bootloader_gb20x: &'static [u8],
+}
+
+impl Firmware {
+    pub const fn for_container(&self, container: FirmwareContainer) -> &FirmwareSet {
+        match container {
+            FirmwareContainer::Tu10x => &self.tu10x,
+            FirmwareContainer::Ga10x => &self.ga10x,
+        }
+    }
 }
 
 /// Structure layouts and constants the GMCAPI path reads or fills (`tools/gmc_facts.py` `PROFILE_FACTS`).

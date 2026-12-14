@@ -31,8 +31,10 @@ fn every_profile_is_consistent() {
         assert_eq!(&p.version_z[..p.version.len()], p.version.as_bytes());
         assert_eq!(p.version_z.last(), Some(&0));
         assert_eq!(p.identity.driver_version, p.version.as_bytes());
-        assert!(p.firmware.gsp_ga10x.ends_with(b"/gsp_ga10x.bin\0"));
-        assert!(p.firmware.ucodes_ga10x.ends_with(b"/ucodes_ga10x.bin\0"));
+        assert!(p.firmware.tu10x.gsp.ends_with(b"/gsp_tu10x.bin\0"));
+        assert!(p.firmware.tu10x.ucodes.ends_with(b"/ucodes_tu10x.bin\0"));
+        assert!(p.firmware.ga10x.gsp.ends_with(b"/gsp_ga10x.bin\0"));
+        assert!(p.firmware.ga10x.ucodes.ends_with(b"/ucodes_ga10x.bin\0"));
         if p.version == "620.73.04" {
             assert_eq!(
                 p.firmware.gsp_fmc_gb20x,
@@ -223,11 +225,20 @@ fn the_615_profile_equals_the_former_constants() {
             official_changelist: 0x0251_64fa,
         }
     );
-    assert_eq!(p.firmware.gsp_ga10x, b"nvidia/615.71.09/gsp_ga10x.bin\0");
+    assert_eq!(p.firmware.ga10x.gsp, b"nvidia/615.71.09/gsp_ga10x.bin\0");
     assert_eq!(
-        p.firmware.ucodes_ga10x,
+        p.firmware.ga10x.ucodes,
         b"nvidia/615.71.09/ucodes_ga10x.bin\0"
     );
+    assert_eq!(p.firmware.tu10x.gsp, b"nvidia/615.71.09/gsp_tu10x.bin\0");
+    assert_eq!(
+        p.firmware.tu10x.ucodes,
+        b"nvidia/615.71.09/ucodes_tu10x.bin\0"
+    );
+    let tu = p
+        .firmware
+        .for_container(crate::gpu::gsp_image::FirmwareContainer::Tu10x);
+    assert_eq!(tu.gsp, p.firmware.tu10x.gsp);
     assert!(p.firmware.gsp_fmc_gb20x.is_empty());
     assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
 }

@@ -8482,14 +8482,14 @@ pub unsafe extern "C" fn nv_rs_profile_select(
     } else {
         unsafe { core::slice::from_raw_parts(value, len) }
     };
-    // the whole firmware set the AD10x/GA10x boot loads (GSP-RM image and the boot ucodes): a partial install
-    // would commit the release's userspace interface and then fail at the first open
+    // a whole firmware set the boot loads (GSP-RM image and the boot ucodes) of either container: a partial install
+    // would commit the release's userspace interface and then fail at the first open. The GPU, and with it the
+    // container, is not known yet; a GPU whose container is not installed fails its open with the file named.
     let installed = |i: usize| {
         let fw = &PROFILES[i].firmware;
-        unsafe {
-            nv_rs_firmware_installed(fw.gsp_ga10x.as_ptr())
-                && nv_rs_firmware_installed(fw.ucodes_ga10x.as_ptr())
-        }
+        [&fw.tu10x, &fw.ga10x].iter().any(|set| unsafe {
+            nv_rs_firmware_installed(set.gsp.as_ptr()) && nv_rs_firmware_installed(set.ucodes.as_ptr())
+        })
     };
     let (index, result) = match profile::request(value) {
         Request::R580 => (None, 0),

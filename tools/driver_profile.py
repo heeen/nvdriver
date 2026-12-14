@@ -527,7 +527,7 @@ def cmd_add(args) -> int:
                 sources.update({k: prev[k] for k in ("run", "run_sha256", "firmware") if k in prev})
         if firmware_dir and firmware_dir.is_dir():
             sources["firmware"] = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
-                                   for p in sorted(firmware_dir.glob("*_ga10x.bin"))}
+                                   for p in sorted(firmware_dir.glob("*_[gt][au]10x.bin"))}
         print("  class database")
         class_db = gmc_class_db.extract(tree, sorted(extra_chips))
         # Validate rendering before publishing the new profile generation.
@@ -1023,11 +1023,14 @@ def render_profile(version: str) -> str:
               f"        official_changelist: {ident['official_changelist']:#x},",
               "    },",
               f"    driver_changelist: {ident['official_changelist']},",
-              "    firmware: Firmware {",
-              f"        gsp_ga10x: {rust_bytes(f'nvidia/{version}/gsp_ga10x.bin', nul=True)},",
-              f"        ucodes_ga10x: {rust_bytes(f'nvidia/{version}/ucodes_ga10x.bin', nul=True)},",
-              # GB20x FSP/FMC names live under nvidia/gb202/gsp/; only 620.73.04 ships that path today.
-              f"        gsp_fmc_gb20x: {rust_bytes(f'nvidia/gb202/gsp/fmc-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
+              "    firmware: Firmware {"]
+    for kind in ("tu10x", "ga10x"):
+        lines += [f"        {kind}: FirmwareSet {{",
+                  f"            gsp: {rust_bytes(f'nvidia/{version}/gsp_{kind}.bin', nul=True)},",
+                  f"            ucodes: {rust_bytes(f'nvidia/{version}/ucodes_{kind}.bin', nul=True)},",
+                  "        },"]
+    # GB20x FSP/FMC names live under nvidia/gb202/gsp/; only 620.73.04 ships that path today.
+    lines += [f"        gsp_fmc_gb20x: {rust_bytes(f'nvidia/gb202/gsp/fmc-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
               f"        gsp_bootloader_gb20x: {rust_bytes(f'nvidia/gb202/gsp/bootloader-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
               "    },",
               "    layout: Layout {"]
