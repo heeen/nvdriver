@@ -3506,7 +3506,11 @@ static const struct drm_plane_funcs nv_rs_plane_funcs = {
 	.update_plane           = drm_atomic_helper_update_plane,
 	.disable_plane          = drm_atomic_helper_disable_plane,
 	.destroy                = drm_plane_cleanup,
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+	.atomic_create_state    = drm_atomic_helper_plane_create_state,
+#else
 	.reset                  = drm_atomic_helper_plane_reset,
+#endif
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_plane_destroy_state,
 	.format_mod_supported   = nv_rs_plane_format_mod_supported,
@@ -3939,7 +3943,11 @@ static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.set_config             = drm_atomic_helper_set_config,
 	.page_flip              = drm_atomic_helper_page_flip,
 	.destroy                = drm_crtc_cleanup,
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+	.atomic_create_state    = drm_atomic_helper_crtc_create_state,
+#else
 	.reset                  = drm_atomic_helper_crtc_reset,
+#endif
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
 	.enable_vblank          = nv_rs_crtc_enable_vblank,
