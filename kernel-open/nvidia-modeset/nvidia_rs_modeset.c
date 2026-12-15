@@ -6100,9 +6100,8 @@ static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *dev, u32 dpy_id
 static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 connector_type, u32 sor_index,
 				    const struct nv_rs_kms_mode_timings *mode,
-				    u32 fb_format)
+				    bool is_10bpc)
 {
-	bool is_10bpc;
 	u64 pclk_hz, tmds_hz, req_bps, req_mbps;
 	u32 max_sors, n_sors, pref_sor, sor_proto, s, idx;
 	u8 sor_caps[4][NV0073_DP_GET_CAPS_SIZE_620];
@@ -6137,7 +6136,6 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	    connector_type != NV_RS_KMS_CONN_EDP)
 		return 0;
 
-	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format);
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 	sor_proto = kms_query_or_protocol_gsp(dev, dpy_id, connector_type, tmds_hz);
 	if (sor_proto != NVDISP_SOR_PROTO_DP_A && sor_proto != NVDISP_SOR_PROTO_DP_B)
@@ -6315,6 +6313,26 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
+/* The output starts at the framebuffer's depth and, as stock nvDowngradeColorBpc after a failed
+ * DP IsModePossible, drops from 10 to 8 bpc when the link cannot carry 10.
+ * shortcut: stock goes on to 6 bpc for RGB; nothing here programs a 6 bpc PIXEL_DEPTH yet. */
+static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+					  u32 connector_type, u32 sor_index,
+					  const struct nv_rs_kms_mode_timings *mode,
+					  u32 fb_format, bool *out_10bpc)
+{
+	bool is_10bpc = nvdisp_fourcc_is_10bpc(fb_format);
+	int rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode, is_10bpc);
+
+	if (rc == -EINVAL && is_10bpc) {
+		is_10bpc = false;
+		rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode, false);
+	}
+	if (rc == 0 && out_10bpc)
+		*out_10bpc = is_10bpc;
+	return rc;
+}
+
 static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,
 			     const struct nv_rs_kms_mode_timings *mode,
@@ -6325,8 +6343,8 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (!dev)
 		return -EINVAL;
 	mutex_lock(&nv_rs_kms_lock);
-	rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index,
-				      mode, fb_format);
+	rc = kms_validate_output_bpc_locked(dev, dpy_id, connector_type, sor_index,
+					    mode, fb_format, NULL);
 	mutex_unlock(&nv_rs_kms_lock);
 	return rc;
 }
@@ -6534,11 +6552,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * display command error on TU106, so the new ones must not be gated on
 		 * C67D. */
 		bool is_c57d_plus = dev->caps.core_channel_class >= 0xc57dU;
-		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
+		bool is_10bpc = false;
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
 		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
 		u32 pclk_hi = (u32)((pclk_hz >> 31) & 0xfULL);
-		u64 tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
+		u64 tmds_hz;
 		u32 sync_w = (m->hsync_end > m->hsync_start) ?
 			     (m->hsync_end - m->hsync_start) : 1U;
 		u32 sync_h = (m->vsync_end > m->vsync_start) ?
@@ -6562,17 +6580,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * bits [1:0]=COMPLETE_RASTER (1), bit 2=NHSYNC, bit 3=NVSYNC,
 		 * bits [7:4]=PIXEL_DEPTH (4=BPP_24_444 8bpc, 5=BPP_30_444 10bpc),
 		 * bits [31:26]=EXT_PACKET_WIN_NONE (0x3f on C57D+; 0 selects WIN0 and faults). */
-		u32 ctrl_or = 0x00000001U |
-			      (is_10bpc ? 0x50U : 0x40U) |
-			      ((m->flags & (1U << 1)) ? (1U << 2) : 0U) |
-			      ((m->flags & (1U << 3)) ? (1U << 3) : 0U) |
-			      ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
+		u32 ctrl_or;
 
 		{
-			int vrc = kms_validate_mode_locked(dev, commit->dpy_id,
-							   commit->connector_type,
-							   commit->sor_index, m,
-							   commit->fb_format);
+			int vrc = kms_validate_output_bpc_locked(dev, commit->dpy_id,
+								 commit->connector_type,
+								 commit->sor_index, m,
+								 commit->fb_format, &is_10bpc);
 
 			if (vrc != 0) {
 				pr_warn("nvidia_rs_modeset: head %u mode validation failed dpy=0x%x pclk=%lluHz core=0x%x rc=%d\n",
@@ -6581,6 +6595,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				return vrc;
 			}
 		}
+		tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
+		ctrl_or = 0x00000001U |
+			  (is_10bpc ? 0x50U : 0x40U) |
+			  ((m->flags & (1U << 1)) ? (1U << 2) : 0U) |
+			  ((m->flags & (1U << 3)) ? (1U << 3) : 0U) |
+			  ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
 			return -EBUSY;
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
