@@ -6303,8 +6303,18 @@ rm_sst:
 				return false;
 			}
 		}
+		if (st != 0U || !flush_ok) {
+			u32 dp_err = 0U;
+
+			/* NV0073_CTRL_DP_CTRL_PARAMS.err (+0x10): bit 4 CLOCK_RECOVERY, 5
+			 * CHANNEL_EQUALIZATION, 11:8 CR_DONE_LANE, 15:12 EQ_DONE_LANE, 29
+			 * LINK_STATUS_DISCONNECTED, 30 INVALID_PARAMETER, 31 LINK_TRAINING. */
+			memcpy(&dp_err, params + 0x10, sizeof(dp_err));
+			return kms_fail(false, "dpy 0x%x: DP_CTRL train bw=0x%x lanes=%u st=0x%x err=0x%x flush=%d",
+					dpy_id, link_bw, eff_max_lanes, st, dp_err, flush_ok);
+		}
 	}
-	return (st == 0) && flush_ok;
+	return true;
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER (0x00730295, 20 bytes, REA
