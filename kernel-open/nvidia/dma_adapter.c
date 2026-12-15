@@ -7,6 +7,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/mm.h>
 #ifdef CONFIG_X86
 #include <asm/cacheflush.h>
@@ -76,13 +77,22 @@ struct nv_rs_dma_context {
     bool pci_abandoned;
     /* This context holds one of the module's quarantine tokens (#1038). */
     bool retention_slot;
-    /* Retired context: its token is never returned and it pins the module. */
+    /* Retired context: it pins the module and keeps its token until
+     * nv_rs_dma_release_retired() frees it after a reset of its device. */
     bool module_pinned;
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    /* On nv_rs_dma_retired, holding a reference to `device`. */
+    struct list_head retired;
+#endif
     struct mutex lock;
     u64 mask;
     struct nv_rs_dma_slot slots[NV_RS_DMA_SLOTS];
 };
 static atomic64_t nv_rs_dma_next_token = ATOMIC64_INIT(1);
+#ifndef NV_RS_DMA_HOST_FIXTURE
+static LIST_HEAD(nv_rs_dma_retired);
+static DEFINE_MUTEX(nv_rs_dma_retired_lock);
+#endif
 static u64 allocate_token(void)
 {
     s64 old = atomic64_read(&nv_rs_dma_next_token);
@@ -303,6 +313,13 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     ctx->pci = NULL;
     ctx->pci_abandoned = true;
     mutex_unlock(&ctx->lock);
+#ifndef NV_RS_DMA_HOST_FIXTURE
+    /* Kept findable, with its device, for a release after the device was reset. */
+    get_device(ctx->device);
+    mutex_lock(&nv_rs_dma_retired_lock);
+    list_add_tail(&ctx->retired, &nv_rs_dma_retired);
+    mutex_unlock(&nv_rs_dma_retired_lock);
+#endif
     dev_warn(ctx->device,
              "nvidia_rs: quarantined DMA context retaining %u allocations; DMA quiesced, releasing PCI lease\n",
              live);
@@ -310,6 +327,49 @@ int nv_rs_dma_context_abandon_pci(struct nv_rs_dma_context *ctx)
     nv_rs_pci_put(pci);
     return 0;
 }
+#ifndef NV_RS_DMA_HOST_FIXTURE
+/*
+ * Frees every retired context of `dev`: its allocations, its quarantine token,
+ * its module pin and its device reference. Only for a device that was reset
+ * after the contexts were retired (nv_rs_release_retained_flr), so the old
+ * firmware can no longer reach their pages. Returns the contexts freed.
+ */
+unsigned int nv_rs_dma_release_retired(struct device *dev, unsigned int *allocations)
+{
+    struct nv_rs_dma_context *ctx, *next;
+    unsigned int contexts = 0, i;
+    mutex_lock(&nv_rs_dma_retired_lock);
+    list_for_each_entry_safe(ctx, next, &nv_rs_dma_retired, retired) {
+        if (ctx->device != dev)
+            continue;
+        list_del(&ctx->retired);
+        for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
+            struct nv_rs_dma_slot *s = &ctx->slots[i];
+            if (!s->cpu) continue;
+            dma_free_coherent(ctx->device, s->allocated, s->cpu, s->dma);
+            memset(s, 0, sizeof(*s));
+            if (allocations) ++*allocations;
+        }
+        atomic_dec(&nv_rs_dma_abandoned);
+        ctx->retention_slot = false;
+        context_destroy(ctx); /* module_put; no owner release: the lease went at abandon */
+        put_device(dev);
+        ++contexts;
+    }
+    mutex_unlock(&nv_rs_dma_retired_lock);
+    return contexts;
+}
+bool nv_rs_dma_has_retired(struct device *dev)
+{
+    struct nv_rs_dma_context *ctx;
+    bool found = false;
+    mutex_lock(&nv_rs_dma_retired_lock);
+    list_for_each_entry(ctx, &nv_rs_dma_retired, retired)
+        found |= ctx->device == dev;
+    mutex_unlock(&nv_rs_dma_retired_lock);
+    return found;
+}
+#endif
 static struct nv_rs_dma_slot *lookup(struct nv_rs_dma_context *ctx,
                                      const struct nv_rs_dma_backing *backing)
 {

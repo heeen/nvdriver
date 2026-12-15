@@ -6,12 +6,12 @@
  * kernel log stays free of per-frame records. tools/gsp_log_decode.py turns the stream into records.
  */
 #include <linux/debugfs.h>
-#include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
 #include "gsp_log_adapter.h"
+#include "retained_release.h"
 
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
@@ -19,9 +19,8 @@ extern ssize_t nv_rs_ga10x_gsp_log_read(u32 gpu_id, u64 off, u8 *dst, size_t len
 
 #define NV_RS_GSP_LOG_CHUNK (64u * 1024u)
 
-static DEFINE_MUTEX(nv_rs_gsp_log_lock);
-static struct dentry *nv_rs_gsp_log_root;
-static unsigned int nv_rs_gsp_log_users;
+/* debugfs nvidia_rs/, for the module's lifetime (nv_rs_debugfs_init/exit). */
+static struct dentry *nv_rs_debugfs_root;
 
 static ssize_t nv_rs_gsp_log_file_read(struct file *file, char __user *ubuf, size_t count,
 				       loff_t *ppos)
@@ -60,28 +59,24 @@ static const struct file_operations nv_rs_gsp_log_fops = {
 
 void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id)
 {
-	struct dentry *dir;
+	struct dentry *dir = debugfs_create_dir(pci_name(pdev), nv_rs_debugfs_root);
 
-	mutex_lock(&nv_rs_gsp_log_lock);
-	if (!nv_rs_gsp_log_root)
-		nv_rs_gsp_log_root = debugfs_create_dir("nvidia_rs", NULL);
-	nv_rs_gsp_log_users++;
-	dir = debugfs_create_dir(pci_name(pdev), nv_rs_gsp_log_root);
 	debugfs_create_file("gsp_logs", 0400, dir, (void *)(uintptr_t)gpu_id, &nv_rs_gsp_log_fops);
-	mutex_unlock(&nv_rs_gsp_log_lock);
 }
 
 void nv_rs_gsp_log_unregister(struct pci_dev *pdev)
 {
-	mutex_lock(&nv_rs_gsp_log_lock);
-	if (nv_rs_gsp_log_users == 0) {
-		mutex_unlock(&nv_rs_gsp_log_lock);
-		return;
-	}
-	debugfs_lookup_and_remove(pci_name(pdev), nv_rs_gsp_log_root);
-	if (--nv_rs_gsp_log_users == 0) {
-		debugfs_remove(nv_rs_gsp_log_root);
-		nv_rs_gsp_log_root = NULL;
-	}
-	mutex_unlock(&nv_rs_gsp_log_lock);
+	debugfs_lookup_and_remove(pci_name(pdev), nv_rs_debugfs_root);
+}
+
+void nv_rs_debugfs_init(void)
+{
+	nv_rs_debugfs_root = debugfs_create_dir("nvidia_rs", NULL);
+	nv_rs_retained_release_register(nv_rs_debugfs_root);
+}
+
+void nv_rs_debugfs_exit(void)
+{
+	debugfs_remove(nv_rs_debugfs_root);
+	nv_rs_debugfs_root = NULL;
 }
