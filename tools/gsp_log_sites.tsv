@@ -1,0 +1,8 @@
+# GSP-RM log call sites: our best guess of what each prints (read by tools/gsp_log_decode.py).
+# Site addresses are metadata VAs of one firmware build, so every row names its .fwversion.
+# Columns (tab-separated): fw_version, site (hex), nargs, guess, confidence, evidence
+#   guess:      the source NV_PRINTF we believe it is (file:function and format, as far as known)
+#   confidence: confirmed | likely | guess
+#   evidence:   why: matching OGKM 580 NV_PRINTF (arg count, types, string args), the call it follows, timing
+# Keep categories honest: a row is "confirmed" only when the source call is pinned (e.g. string args or a
+# unique arg pattern matching one NV_PRINTF), never from position alone.

@@ -186,6 +186,9 @@ const LOGS_GMC: [(&[u8], u64); 8] = [
     (b"LOGRMON", 0x1000),
     (b"LOGKRNL", 0x1_0000),
 ];
+/// 580: the LibOS log regions of `kgspSetupLibosInitArgs` in `logs` order; LOGINTR is LibOS3 only.
+const LOGS_TU: [&[u8]; 2] = [b"LOGINIT", b"LOGRM"];
+const LOGS_580: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
@@ -937,6 +940,52 @@ impl Ga10xGsp {
     /// Turing falcons, Booters, LibOS2 and a V2 FWSEC: Turing and GA100 (`fw::uses_tu_falcons`).
     fn tu_falcons(&self) -> bool {
         fw::uses_tu_falcons(self.fw_family)
+    }
+
+    fn log_name(&self, i: usize) -> Option<&'static [u8]> {
+        if self.gmc {
+            LOGS_GMC.get(i).map(|l| l.0)
+        } else if self.tu_falcons() {
+            LOGS_TU.get(i).copied()
+        } else {
+            LOGS_580.get(i).copied()
+        }
+    }
+
+    /// Reads `dst.len()` bytes at `off` of the `gsp_logs` debugfs stream: every live LibOS log ring as a
+    /// 16-byte header (name NUL-padded to 8 bytes, then the ring's byte size, LE) and the ring as GSP is
+    /// writing it. Decoding is left to the host (`tools/gsp_log_decode.py`): the format strings live in
+    /// `gsp_log_*.bin`, which is not shipped. Returns the bytes copied, 0 past the end.
+    #[inline(never)]
+    pub(crate) fn log_read(&self, off: u64, dst: &mut [u8]) -> usize {
+        let mut pos = 0u64;
+        let mut done = 0usize;
+        for (i, log) in self.logs.iter().enumerate() {
+            let Some(name) = self.log_name(i).filter(|_| log.live) else {
+                continue;
+            };
+            let Ok((cpu, bytes)) = (unsafe { self.dma.shared_cpu_ptr(&log.backing, &log.mapping) }) else {
+                continue;
+            };
+            let ring = unsafe { core::slice::from_raw_parts(cpu.cast_const(), bytes) };
+            let mut hdr = [0u8; 16];
+            nv_rs_core::le::idx::copy(&mut hdr[..8], name);
+            if fw::wr64(&mut hdr, 8, bytes as u64).is_err() {
+                continue;
+            }
+            for seg in [&hdr[..], ring] {
+                let end = pos + seg.len() as u64;
+                let at = off + done as u64;
+                if at >= pos && at < end && done < dst.len() {
+                    let from = (at - pos) as usize;
+                    let n = (seg.len() - from).min(dst.len() - done);
+                    nv_rs_core::le::idx::copy(&mut dst[done..done + n], &seg[from..from + n]);
+                    done += n;
+                }
+                pos = end;
+            }
+        }
+        done
     }
 
     // ---- Turing falcons (580.178.04 kernel_falcon_tu102.c, kernel_gsp_falcon_tu102.c, kernel_gsp_booter_tu102.c) ----
@@ -1826,11 +1875,7 @@ impl Ga10xGsp {
         self.libos.alloc_into(&mut self.dma, GSP_PAGE)?;
         // kgspSetupLibosInitArgs: the logs of the LibOS version (`nv_firmware_get_task_log_infos`: LOGINTR is
         // LibOS3 only), then RMARGS
-        let names: &[&[u8]] = if self.tu_falcons() {
-            &[b"LOGINIT", b"LOGRM"]
-        } else {
-            &[b"LOGINIT", b"LOGINTR", b"LOGRM"]
-        };
+        let names: &[&[u8]] = if self.tu_falcons() { &LOGS_TU } else { &LOGS_580 };
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let args = &mut elem[..GSP_PAGE as usize];
         fw::zero(args);
