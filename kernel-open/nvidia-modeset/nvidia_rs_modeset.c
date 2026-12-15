@@ -3792,6 +3792,14 @@ static struct nv_rs_kms_memory *kms_import_memory(struct nv_rs_kms_device *dev,
  * issues NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD (0x00003d06, 20 bytes)
  * so the imported memory object owns a real RM handle in `dev->h_client` and can
  * later be re-exported via `0x00003d05` (`EXPORT_OBJECT_TO_FD`) or bound to display. */
+/* A display path that fails says why, named by the failing function (nvd-j8t.21). */
+#define kms_fail(rc, fmt, ...)                                                          \
+	({                                                                              \
+		pr_warn_ratelimited("nvidia_rs_modeset: %s: " fmt "\n", __func__,       \
+				    ##__VA_ARGS__);                                     \
+		(rc);                                                                   \
+	})
+
 /* allow_uncached: also take sysmem whose kernel linear map is uncached (mem->kernel_uncached);
  * its pages must then only be mapped uncached. */
 static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device *dev,
@@ -3805,11 +3813,11 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 	u8 p[20];
 
 	if (!dev || !dev->h_client || size == 0)
-		return NULL;
+		return kms_fail(NULL, "fd %u: no device, RM client or size", fd);
 
 	aligned_size = PAGE_ALIGN(size);
 	if (aligned_size == 0)
-		return NULL;
+		return kms_fail(NULL, "fd %u: size 0x%llx overflows a page", fd, size);
 
 	slot_id = ida_alloc_range(&dev->fb_slot_ida, 1, 0xffff, GFP_KERNEL);
 	if (slot_id < 0)
@@ -3830,14 +3838,14 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 	st = kms_rm_control(dev->h_client, dev->h_client, 0x00003d06U, p, sizeof(p));
 	if (st != 0) {
 		ida_free(&dev->fb_slot_ida, slot);
-		return NULL;
+		return kms_fail(NULL, "fd %u: RM import (0x3d06) status 0x%x", fd, st);
 	}
 
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry) {
 		if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
 			ida_free(&dev->fb_slot_ida, slot);
-		return NULL;
+		return kms_fail(NULL, "fd %u: out of memory", fd);
 	}
 	kms_init_mem_entry_sync(entry);
 	entry->fb_slot = slot;
@@ -3866,7 +3874,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 				kfree(entry);
 				if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
 					ida_free(&dev->fb_slot_ida, slot);
-				return NULL;
+				return kms_fail(NULL, "fd %u: asks 0x%llx, RM vidmem is 0x%llx", fd, aligned_size, va.size);
 			}
 			if (va.bar1_phys == 0) {
 				u64 dyn_phys = 0;
@@ -3898,7 +3906,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 					mutex_unlock(&nv_rs_kms_lock);
 					nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
 					kms_free_memory_entry(dev, entry);
-					return NULL;
+					return kms_fail(NULL, "fd %u: BAR1 revoked during import", fd);
 				}
 				list_add_tail(&entry->link, &dev->mem_list);
 				mutex_unlock(&nv_rs_kms_lock);
@@ -3928,7 +3936,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 					kfree(entry);
 					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
 						ida_free(&dev->fb_slot_ida, slot);
-					return NULL;
+					return kms_fail(NULL, "fd %u: asks 0x%llx, RM sysmem is 0x%llx", fd, aligned_size, sys_size);
 				}
 				entry->mem.is_vidmem = 0;
 				entry->mem.pages = sys_pages;
@@ -3941,7 +3949,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 				kfree(entry);
 				if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
 					ida_free(&dev->fb_slot_ida, slot);
-				return NULL;
+				return kms_fail(NULL, "fd %u: sysmem pages unavailable (%d)", fd, sys_rc);
 			} else {
 				entry->mem.is_vidmem = 0;
 			}
@@ -6210,12 +6218,12 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 	if (!dev || !mode || mode->pixel_clock_khz == 0U ||
 	    mode->hdisplay == 0U || mode->vdisplay == 0U)
-		return -EINVAL;
+		return kms_fail(-EINVAL, "empty mode or no device");
 
 	pclk_hz = (u64)mode->pixel_clock_khz * 1000ULL;
 	if (dev->caps.core_channel_class != 0U &&
 	    dev->caps.core_channel_class < 0xc97dU && pclk_hz > 0x7fffffffULL)
-		return -EINVAL;
+		return kms_fail(-EINVAL, "pixel clock %llu Hz above the 31-bit limit", pclk_hz);
 
 	if (!dev->rm_disp_ready || dev->h_client == 0U ||
 	    !dev->has_physical_connectors || dpy_id == 0U)
@@ -6233,7 +6241,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	rx_caps[1] = 0U;
 	rx_st = kms_dp_read_rx_link_caps_gsp(dev, dpy_id, rx_caps);
 	if (rx_st == KMS_DP_RX_CAPS_EXT_FAILED)
-		return -EINVAL;
+		return kms_fail(-EINVAL, "DP sink link caps unreadable for dpy 0x%x", dpy_id);
 	if (rx_st == KMS_DP_RX_CAPS_OK) {
 		u32 parsed_bw = kms_dp14_norm_link_bw(rx_caps[0]);
 		u32 parsed_lanes = kms_dp14_norm_lanes(rx_caps[1]);
@@ -6469,7 +6477,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	bool needs_modeset, cursor_changed, will_flip, have_surface;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
-		return -EIO;
+		return kms_fail(-EIO, "head %u: connector probe failed", head);
 	if (!dev->disp_bar0 || !dev->has_physical_connectors)
 		return 0;
 	/* On a GPU with real connectors nothing below can be submitted without the
@@ -6477,7 +6485,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	 * into a silent success: userspace would wait for a vblank for a frame the
 	 * hardware never received. */
 	if (!dev->hw_channels_ready)
-		return -EIO;
+		return kms_fail(-EIO, "head %u: display core channel not ready", head);
 	if (head >= NV_RS_KMS_MAX_HEADS || !dev->core_pb.cpu_va)
 		return 0;
 
@@ -6494,7 +6502,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 * and DSC cleanup directly without detaching Core. */
 			kms_audio_disable_head(dev, hs, false);
 			if (!kms_dp_drain_head_pending_mask(dev, hs, 0U))
-				return -EBUSY;
+				return kms_fail(-EBUSY, "head %u: pending DSC cleanup did not drain", head);
 			return 0;
 		}
 
@@ -6515,7 +6523,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					    kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0)
 						kms_dp_clear_pending_power_off(dev, prev_dpy);
 				}
-				return -EBUSY;
+				return kms_fail(-EBUSY, "head %u: core detach of dpy 0x%x unconfirmed", head, prev_dpy);
 			}
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
@@ -6538,7 +6546,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					kms_dp_set_pending_power_off(dev, prev_dpy, true);
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-				return -EBUSY;
+				return kms_fail(-EBUSY, "head %u: DSC teardown of dpy 0x%x failed", head, prev_dpy);
 			}
 			hs->hw_pending_cleanup_dpy_mask &= ~prev_dpy;
 		}
@@ -6569,7 +6577,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 			drain_ok = kms_dp_drain_head_pending_mask(dev, hs, prev_dpy);
 			if (!power_off_ok || !drain_ok)
-				return -EBUSY;
+				return kms_fail(-EBUSY, "head %u: disable of dpy 0x%x: power off %d, drain %d", head, prev_dpy, power_off_ok, drain_ok);
 			return 0;
 		}
 	}
@@ -6604,7 +6612,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	 * split from a Window flip that times out with -EBUSY. */
 	if (will_flip &&
 	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 128U))
-		return -EBUSY;
+		return kms_fail(-EBUSY, "head %u: window push buffer full", head);
 
 	/* 1. Full Core modeset (ONLY on off->on, mode change, connector change, or bpc change).
 	 * Programming Core FIRST guarantees window ownership, format/usage bounds, SOR crossbar,
@@ -6667,7 +6675,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			  ((m->flags & (1U << 3)) ? (1U << 3) : 0U) |
 			  ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
-			return -EBUSY;
+			return kms_fail(-EBUSY, "head %u: other heads did not quiesce for dpy 0x%x", head, commit->dpy_id);
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
 		/* Tear down prior audio only after mode validation, Core quiesce, and
@@ -6736,7 +6744,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_active = false;
 			hs->hw_dsc_enabled = false;
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			return -EIO;
+			return kms_fail(-EIO, "head %u: link training failed for dpy 0x%x (sor %u)", head, commit->dpy_id, sor);
 		}
 		if (!hs->pending_dsc_plan.dsc_enabled &&
 		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
@@ -6746,7 +6754,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hs->hw_active = false;
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-				return -EIO;
+				return kms_fail(-EIO, "head %u: DSC teardown of dpy 0x%x failed", head, commit->dpy_id);
 			}
 			hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
 		}
@@ -6756,7 +6764,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_active = false;
 			hs->hw_dsc_enabled = false;
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			return -EBUSY;
+			return kms_fail(-EBUSY, "head %u: core push buffer full", head);
 		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -6901,7 +6909,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (cursor_changed) {
 			/* Fast Core update for cursor image/enable change without modeset or link retrain. */
 			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
-				return -EBUSY;
+				return kms_fail(-EBUSY, "head %u: core push buffer full (cursor)", head);
 			kms_hw_push_cursor_core(dev, hbase, commit);
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					NVDISP_CORE_UPDATE, 0x1U);

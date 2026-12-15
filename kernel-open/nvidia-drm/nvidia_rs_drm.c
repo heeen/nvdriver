@@ -68,6 +68,7 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
@@ -3596,21 +3597,28 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 
 	if (!crtc_state)
 		return 0;
-	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
+	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state)) {
+		drm_dbg_atomic(crtc->dev, "[CRTC:%d] async flip needs a modeset\n", crtc->base.id);
 		return -EINVAL;
+	}
 	if (!crtc_state->enable)
 		return 0;
 	if (crtc_state->active &&
 	    (crtc_state->adjusted_mode.hdisplay == 0 ||
 	     crtc_state->adjusted_mode.vdisplay == 0 ||
-	     crtc_state->adjusted_mode.clock <= 0))
+	     crtc_state->adjusted_mode.clock <= 0)) {
+		drm_dbg_atomic(crtc->dev, "[CRTC:%d] active with an empty mode\n", crtc->base.id);
 		return -EINVAL;
+	}
 	if (crtc_state->active) {
 		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
-						       crtc_state->adjusted_mode.clock))
+						       crtc_state->adjusted_mode.clock)) {
+			drm_dbg_atomic(crtc->dev, "[CRTC:%d] pixel clock %d kHz over the limit\n",
+				       crtc->base.id, crtc_state->adjusted_mode.clock);
 			return -EINVAL;
+		}
 		if (crtc_state->async_flip) {
 			struct drm_plane_state *aps = crtc->primary ?
 				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
@@ -3663,8 +3671,13 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				}
 				nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
 				if (nv_kms.validate_mode(nv_dev->kms_dev, dpy_id, conn_type,
-							 sor_index, &tm, fb_format) != 0)
+							 sor_index, &tm, fb_format) != 0) {
+					drm_dbg_atomic(crtc->dev,
+						       "[CRTC:%d] mode %ux%u@%d kHz format %p4cc rejected for dpy 0x%x\n",
+						       crtc->base.id, tm.hdisplay, tm.vdisplay,
+						       crtc_state->adjusted_mode.clock, &fb_format, dpy_id);
 					return -EINVAL;
+				}
 			}
 		}
 	}
