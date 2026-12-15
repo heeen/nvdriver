@@ -9,8 +9,7 @@ Two record formats exist. LibOS3 GSP-RM packs [63:56] task id and [55:48] record
 word (`LIBOS_LOG_METADATA_TOTAL_ARGS`, the walk of `gsp_boot::LibosLogCursor::drain`). LibOS2 (580 GSP-RM on
 TU10x) writes the bare metadata VA and keeps the argument count in the stripped metadata
 (`gsp_log_*.bin`, not shipped). For that format the walk finds the previous record's
-(metadata VA, timestamp) pair: timestamps are monotonic (GSP timer ticks, not ns: a 64 KiB LOGRM ring spans ~4 s of wall time
-but ~0.1 s of these units) and metadata VAs lie in the image's logging
+(metadata VA, timestamp) pair: timestamps are monotonic ns and metadata VAs lie in the image's logging
 range. A call site always has the same argument count, so each site takes its most frequent count.
 
 Without `gsp_log_*.bin` a record prints as its call site and raw arguments; `--sites` groups them.
@@ -188,7 +187,7 @@ def main():
         for ts, task, site, args in recs:
             flag = " ?" if task == 0xFF else ""
             note = f"  # {guess[site]}" if site in guess else ""
-            print(f"  t={ts:<14} site 0x{site:09x}{flag} " + " ".join(show(x) for x in args) + note)
+            print(f"  {ts / 1e9:14.6f}s site 0x{site:09x}{flag} " + " ".join(show(x) for x in args) + note)
     return 0
 
 
