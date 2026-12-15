@@ -24,7 +24,6 @@ pub const MAX_SWAP_GROUP_GRANTS: usize = 32;
 pub const MAX_SWAP_GROUP_ACQUIRES: usize = 64;
 pub const MAX_SWAP_GROUP_MEMBERS: usize = 64;
 pub const MAX_VBLANK_SYNC_OBJS: usize = 32;
-pub const MAX_VBLANK_SEM_CTRLS: usize = 32;
 pub const MAX_DPY_ATTR_ID: u32 = 34; // 0x22 verified from `_nv002969kms`
 pub const MAX_DISP_ATTR_ID: u32 = 8;
 pub const MAX_EVENTS_PER_QUEUE: usize = 16;
@@ -1610,8 +1609,6 @@ struct VblankEntry {
     rm_device_id: u32,
     head: u32,
     handle: u32,
-    /// Set only for semaphore controls (`accel_vblank_sems`); always false for sync objects.
-    accelerated: bool,
 }
 
 /// Decoded CRC32 notifier values matching stock 580.178.04 `nvkms-dma.c:nvEvoReadCRC32Notifier`.
@@ -1703,8 +1700,6 @@ pub struct DisplayControlState {
     disp_attrs: [DispAttrOverride; 32],
     next_vblank_sync_handle: u32,
     vblank_syncs: [VblankEntry; MAX_VBLANK_SYNC_OBJS],
-    next_vblank_sem_handle: u32,
-    vblank_sems: [VblankEntry; MAX_VBLANK_SEM_CTRLS],
     fliplock_group: [[u32; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
     mux_state: [u32; MAX_RM_DEVICES as usize],
     cmd64_marks: [[u8; 32]; MAX_RM_DEVICES as usize], // 256-bit bitmap per device
@@ -1741,18 +1736,7 @@ impl DisplayControlState {
                 rm_device_id: 0,
                 head: 0,
                 handle: 0,
-                accelerated: false,
             }; MAX_VBLANK_SYNC_OBJS],
-            next_vblank_sem_handle: 1,
-            vblank_sems: [VblankEntry {
-                in_use: false,
-                file_id: 0,
-                device_handle: 0,
-                rm_device_id: 0,
-                head: 0,
-                handle: 0,
-                accelerated: false,
-            }; MAX_VBLANK_SEM_CTRLS],
             fliplock_group: [[0; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
             mux_state: [1; MAX_RM_DEVICES as usize], // 1 = discrete GPU active
             cmd64_marks: [[0; 32]; MAX_RM_DEVICES as usize],
@@ -1873,7 +1857,6 @@ impl DisplayControlState {
         device_handle: u32,
         rm_device_id: u32,
         head: u32,
-        accelerated: bool,
     ) -> Result<u32, i32> {
         if file_id == 0
             || device_handle == 0
@@ -1895,7 +1878,6 @@ impl DisplayControlState {
             rm_device_id,
             head,
             handle,
-            accelerated,
         };
         Ok(handle)
     }
@@ -1938,7 +1920,6 @@ impl DisplayControlState {
             device_handle,
             rm_device_id,
             head,
-            false,
         )
     }
 
@@ -1960,48 +1941,6 @@ impl DisplayControlState {
             }
         }
         count
-    }
-
-    pub fn enable_vblank_sem(
-        &mut self,
-        file_id: u64,
-        device_handle: u32,
-        rm_device_id: u32,
-        head: u32,
-    ) -> Result<u32, i32> {
-        Self::enable_vblank_entry(
-            &mut self.vblank_sems,
-            &mut self.next_vblank_sem_handle,
-            file_id,
-            device_handle,
-            rm_device_id,
-            head,
-            false,
-        )
-    }
-
-    pub fn disable_vblank_sem(
-        &mut self,
-        file_id: u64,
-        device_handle: u32,
-        head: u32,
-        handle: u32,
-    ) -> Result<(), i32> {
-        Self::disable_vblank_entry(&mut self.vblank_sems, file_id, device_handle, head, handle)
-    }
-
-    pub fn accel_vblank_sems(&mut self, rm_device_id: u32, head_mask: u32) -> Result<u32, i32> {
-        if rm_device_id >= MAX_RM_DEVICES {
-            return Err(EINVAL);
-        }
-        let mut count = 0u32;
-        for e in &mut self.vblank_sems {
-            if e.in_use && e.rm_device_id == rm_device_id && ((head_mask & (1u32 << e.head)) != 0) {
-                e.accelerated = true;
-                count += 1;
-            }
-        }
-        Ok(count)
     }
 
     pub fn set_fliplock_group(
@@ -2063,20 +2002,10 @@ impl DisplayControlState {
                 e.in_use = false;
             }
         }
-        for e in &mut self.vblank_sems {
-            if e.in_use && e.file_id == file_id && e.device_handle == device_handle {
-                e.in_use = false;
-            }
-        }
     }
 
     pub fn release_file(&mut self, file_id: u64) {
         for e in &mut self.vblank_syncs {
-            if e.in_use && e.file_id == file_id {
-                e.in_use = false;
-            }
-        }
-        for e in &mut self.vblank_sems {
             if e.in_use && e.file_id == file_id {
                 e.in_use = false;
             }
@@ -2341,9 +2270,6 @@ mod tests {
 
         let vs = st.enable_vblank_sync(10, 1, 0, 0).unwrap();
         assert_eq!(st.disable_vblank_sync(10, 1, 0, vs), Ok(()));
-        let vsem = st.enable_vblank_sem(10, 1, 0, 0).unwrap();
-        assert_eq!(st.accel_vblank_sems(0, 0x1), Ok(1));
-        assert_eq!(st.disable_vblank_sem(10, 1, 0, vsem), Ok(()));
 
         assert_eq!(st.set_fliplock_group(0, 0, 3), Ok(()));
         assert_eq!(st.get_mux_state(0), Ok(1));
@@ -2434,12 +2360,6 @@ mod tests {
         assert_eq!(state.active_vblank_syncs_for_head(0, 3), 2);
         assert_eq!(state.disable_vblank_sync(1, 2, 3, 1), Ok(()));
         assert_eq!(state.active_vblank_syncs_for_head(0, 3), 1);
-
-        // Sem: same rules; a disabled handle is not accepted twice.
-        assert_eq!(state.enable_vblank_sem(4, 5, 1, 6), Ok(1));
-        assert_eq!(state.enable_vblank_sem(4, 5, 1, 6), Ok(2));
-        assert_eq!(state.disable_vblank_sem(4, 5, 6, 2), Ok(()));
-        assert_eq!(state.disable_vblank_sem(4, 5, 6, 2), Err(EINVAL));
     }
 
     #[test]
@@ -2452,10 +2372,5 @@ mod tests {
             assert!(state.enable_vblank_sync(1, 2, 0, 0).is_ok());
         }
         assert_eq!(state.enable_vblank_sync(1, 2, 0, 0), Err(ENOSPC));
-
-        let mut state = DisplayControlState::new();
-        state.next_vblank_sem_handle = u32::MAX;
-        assert_eq!(state.enable_vblank_sem(1, 2, 0, 0), Ok(u32::MAX));
-        assert_eq!(state.enable_vblank_sem(1, 2, 0, 0), Ok(1));
     }
 }

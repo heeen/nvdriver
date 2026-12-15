@@ -621,35 +621,35 @@ impl SurfaceRegistry {
 
     /// Returns `true` if `surface_handle` is a live owned or acquired surface for `(file_id, device_handle)`.
     pub fn exists(&self, file_id: u64, device_handle: u32, surface_handle: u32) -> bool {
+        self.backing(file_id, device_handle, surface_handle)
+            .is_some()
+    }
+
+    /// The backing token of the live owned or acquired surface `surface_handle` of
+    /// `(file_id, device_handle)`.
+    pub fn backing(&self, file_id: u64, device_handle: u32, surface_handle: u32) -> Option<u64> {
         if file_id == 0 || device_handle == 0 || surface_handle == 0 {
-            return false;
+            return None;
         }
-        let mut i = 0;
-        while i < MAX_SURFACES {
-            let s = &self.surfaces[i];
-            if s.in_use
+        if let Some(s) = self.surfaces.iter().find(|s| {
+            s.in_use
                 && !s.orphaned
                 && s.owner_file_id == file_id
                 && s.owner_device_handle == device_handle
                 && s.owner_surface_handle == surface_handle
-            {
-                return true;
-            }
-            i += 1;
+        }) {
+            return Some(s.backing_token);
         }
-        let mut a = 0;
-        while a < MAX_SURFACE_ACQUIRES {
-            let ac = &self.acquires[a];
-            if ac.in_use
+        let ac = self.acquires.iter().find(|ac| {
+            ac.in_use
                 && ac.acquirer_file_id == file_id
                 && ac.acquirer_device_handle == device_handle
                 && ac.acquirer_surface_handle == surface_handle
-            {
-                return true;
-            }
-            a += 1;
-        }
-        false
+        })?;
+        self.surfaces
+            .iter()
+            .find(|s| s.in_use && s.surface_id == ac.surface_id)
+            .map(|s| s.backing_token)
     }
 
     /// Unregisters a surface owned by `(file_id, device_handle, surface_handle)`.
@@ -1741,61 +1741,65 @@ pub const fn validate_set_fliplock_group(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL` (`cmd = 60`, 328 bytes).
-pub const fn validate_enable_vblank_sem_control(
+/// Stock 580 `NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL` (61), `DISABLE_VBLANK_SEM_CONTROL` (62)
+/// and `ACCEL_VBLANK_SEM_CONTROLS` (63); 620 numbers them 59..61 with the same params.
+pub const CMD_ENABLE_VBLANK_SEM_CONTROL: u32 = 61;
+pub const CMD_DISABLE_VBLANK_SEM_CONTROL: u32 = 62;
+pub const CMD_ACCEL_VBLANK_SEM_CONTROLS: u32 = 63;
+
+/// Validates the three vblank-semaphore-control commands: each request starts with
+/// `deviceHandle`, `dispHandle`.
+pub const fn validate_vblank_sem_control(
     address: u64,
     size: u32,
+    cmd: u32,
     device_handle: u32,
     disp_handle: u32,
-    head: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 328).is_err()
+    if cmd < CMD_ENABLE_VBLANK_SEM_CONTROL
+        || cmd > CMD_ACCEL_VBLANK_SEM_CONTROLS
+        || check_addr_and_size(address, size, param_size_580(cmd)).is_err()
         || device_handle == 0
         || disp_handle == 0
-        || head >= MAX_HEADS_PER_DISP
     {
         return Err(EINVAL);
     }
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL` (`cmd = 61`, 32 bytes).
-pub const fn validate_disable_vblank_sem_control(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 32).is_err()
-        || device_handle == 0
-        || disp_handle == 0
-        || head >= MAX_HEADS_PER_DISP
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
+/// `sizeof(struct NvKmsVblankSemControlData)`: `NV_MAX_HEADS` x 24-byte per-head records.
+pub const VBLANK_SEM_CONTROL_DATA_SIZE: u64 = 96;
+
+/// Stock `EnableVblankSemControlValidate`: the data fits in the surface and is 8-byte aligned.
+pub const fn vblank_sem_offset_ok(offset: u64, surface_size: u64) -> bool {
+    offset.is_multiple_of(8)
+        && offset <= surface_size
+        && surface_size - offset >= VBLANK_SEM_CONTROL_DATA_SIZE
 }
 
-/// Validates `NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS` (`cmd = 62`, 16 bytes).
-pub const fn validate_accel_vblank_sem_controls(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 16).is_err() || device_handle == 0 || disp_handle == 0 {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
+/// What stock `VblankSemControlCallback` does with one head record at a vblank.
+pub const VBLANK_SEM_UPDATE_COUNT: u32 = 0;
+pub const VBLANK_SEM_SKIP: u32 = 1;
+pub const VBLANK_SEM_RELEASE: u32 = 2;
 
-/// Validates `NVKMS_IOCTL_580_CMD_63` (`cmd = 63`, 16 bytes).
-pub const fn validate_580_cmd_63(address: u64, size: u32, device_handle: u32) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 16).is_err() || device_handle == 0 {
-        return Err(EINVAL);
+/// Stock `VblankSemControlCallback` for one entry: no new request only refreshes
+/// `vblankCount`; a request waits until `swapInterval` (flags bits 15:0) vblanks have
+/// passed since the last release.
+pub const fn vblank_sem_action(
+    request_counter: u32,
+    previous_request_counter: u32,
+    flags: u32,
+    vblank_count: u64,
+    previous_vblank_count: u64,
+) -> u32 {
+    if request_counter == previous_request_counter {
+        return VBLANK_SEM_UPDATE_COUNT;
     }
-    Ok(())
+    let swap_interval = (flags & 0xffff) as u64;
+    if swap_interval != 0 && vblank_count < previous_vblank_count.wrapping_add(swap_interval) {
+        return VBLANK_SEM_SKIP;
+    }
+    VBLANK_SEM_RELEASE
 }
 
 /// Validates `NVKMS_IOCTL_580_CMD_64` (`cmd = 64`, 12 bytes).
@@ -2554,42 +2558,50 @@ mod tests {
     }
 
     #[test]
-    fn test_enable_vblank_sem_control() {
+    fn vblank_sem_control_validation_uses_stock_sizes() {
+        assert_eq!(validate_vblank_sem_control(0x1000, 32, 61, 1, 1), Ok(()));
+        assert_eq!(validate_vblank_sem_control(0x1000, 16, 62, 1, 1), Ok(()));
+        assert_eq!(validate_vblank_sem_control(0x1000, 16, 63, 1, 1), Ok(()));
         assert_eq!(
-            validate_enable_vblank_sem_control(0x1000, 328, 1, 1, 0),
-            Ok(())
+            validate_vblank_sem_control(0x1000, 328, 61, 1, 1),
+            Err(EINVAL)
         );
         assert_eq!(
-            validate_enable_vblank_sem_control(0x1000, 324, 1, 1, 0),
+            validate_vblank_sem_control(0x1000, 16, 60, 1, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vblank_sem_control(0x1000, 32, 61, 1, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vblank_sem_control(0x1000, 32, 61, 0, 1),
             Err(EINVAL)
         );
     }
 
     #[test]
-    fn test_disable_vblank_sem_control() {
-        assert_eq!(
-            validate_disable_vblank_sem_control(0x1000, 32, 1, 1, 0),
-            Ok(())
-        );
-        assert_eq!(
-            validate_disable_vblank_sem_control(0x1000, 28, 1, 1, 0),
-            Err(EINVAL)
-        );
+    fn vblank_sem_offset_matches_stock_validate() {
+        // stock 620 kmscube: 512 KiB surface, data at 0x7fe00
+        assert!(vblank_sem_offset_ok(0x7fe00, 0x80000));
+        assert!(vblank_sem_offset_ok(0x80000 - 96, 0x80000));
+        assert!(!vblank_sem_offset_ok(0x80000 - 88, 0x80000));
+        assert!(!vblank_sem_offset_ok(0x7fe04, 0x80000));
+        assert!(!vblank_sem_offset_ok(u64::MAX - 7, 0x80000));
     }
 
     #[test]
-    fn test_accel_vblank_sem_controls() {
-        assert_eq!(validate_accel_vblank_sem_controls(0x1000, 16, 1, 1), Ok(()));
+    fn vblank_sem_action_follows_stock_callback() {
+        assert_eq!(vblank_sem_action(5, 5, 1, 100, 10), VBLANK_SEM_UPDATE_COUNT);
+        assert_eq!(vblank_sem_action(6, 5, 0, 11, 10), VBLANK_SEM_RELEASE);
+        assert_eq!(vblank_sem_action(6, 5, 2, 11, 10), VBLANK_SEM_SKIP);
+        assert_eq!(vblank_sem_action(6, 5, 2, 12, 10), VBLANK_SEM_RELEASE);
+        // only bits 15:0 are the swap interval
         assert_eq!(
-            validate_accel_vblank_sem_controls(0x1000, 12, 1, 1),
-            Err(EINVAL)
+            vblank_sem_action(6, 5, 0x1_0000, 10, 10),
+            VBLANK_SEM_RELEASE
         );
-    }
-
-    #[test]
-    fn test_580_cmd_63() {
-        assert_eq!(validate_580_cmd_63(0x1000, 16, 1), Ok(()));
-        assert_eq!(validate_580_cmd_63(0x1000, 16, 0), Err(EINVAL));
+        assert_eq!(vblank_sem_action(6, 5, 1, 0, u64::MAX), VBLANK_SEM_RELEASE);
     }
 
     #[test]

@@ -1235,6 +1235,8 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
 
 /// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem/user-pages
 /// handle (`Backing::System` or `Backing::UserPages`) imported via `0x00003d06`.
+/// Pages whose kernel linear map is uncached are refused unless `allow_uncached`;
+/// `out_uncached` (may be null) then reports whether they are.
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
 #[unsafe(no_mangle)]
@@ -1246,6 +1248,8 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
     out_page_count: *mut u32,
     out_size: *mut u64,
     out_pin_token: *mut u64,
+    allow_uncached: u8,
+    out_uncached: *mut u8,
 ) -> i32 {
     unsafe {
         if out_pages.is_null()
@@ -1266,11 +1270,13 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
                 out_page_count,
                 out_size,
                 out_pin_token,
+                allow_uncached != 0,
+                out_uncached,
             )
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            let _ = (h_client, h_memory);
+            let _ = (h_client, h_memory, allow_uncached, out_uncached);
             *out_pages = ptr::null_mut();
             *out_page_count = 0;
             *out_size = 0;
@@ -2254,59 +2260,37 @@ pub extern "C" fn nv_rs_nvkms_validate_set_fliplock_group(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_enable_vblank_sem_control(
+pub extern "C" fn nv_rs_nvkms_validate_vblank_sem_control(
     address: u64,
     size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_enable_vblank_sem_control(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        head,
-    )
-    .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_disable_vblank_sem_control(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_disable_vblank_sem_control(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        head,
-    )
-    .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_accel_vblank_sem_controls(
-    address: u64,
-    size: u32,
+    cmd: u32,
     device_handle: u32,
     disp_handle: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_accel_vblank_sem_controls(address, size, device_handle, disp_handle)
+    nv_rs_core::nvkms::validate_vblank_sem_control(address, size, cmd, device_handle, disp_handle)
         .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_580_cmd_63(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_580_cmd_63(address, size, device_handle).map_or_else(|e| e, |()| 0)
+pub extern "C" fn nv_rs_nvkms_vblank_sem_offset_ok(offset: u64, surface_size: u64) -> u8 {
+    u8::from(nv_rs_core::nvkms::vblank_sem_offset_ok(offset, surface_size))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_vblank_sem_action(
+    request_counter: u32,
+    previous_request_counter: u32,
+    flags: u32,
+    vblank_count: u64,
+    previous_vblank_count: u64,
+) -> u32 {
+    nv_rs_core::nvkms::vblank_sem_action(
+        request_counter,
+        previous_request_counter,
+        flags,
+        vblank_count,
+        previous_vblank_count,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2900,6 +2884,17 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
 }
 
+/// The backing token of a live owned or acquired surface, or 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_backing(
+    file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+) -> u64 {
+    let reg = unsafe { &*core::ptr::addr_of!(NVKMS_SURFACES) };
+    reg.backing(file_id, device_handle, surface_handle).unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_surface_exists(
     file_id: u64,
@@ -3441,52 +3436,6 @@ pub unsafe extern "C" fn nv_rs_nvkms_vblank_sync_dis(
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
     match st.disable_vblank_sync(file_id, device_handle, head, handle) {
         Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_en(
-    file_id: u64,
-    device_handle: u32,
-    rm_device_id: u32,
-    head: u32,
-    out_handle: *mut u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.enable_vblank_sem(file_id, device_handle, rm_device_id, head) {
-        Ok(h) => {
-            if !out_handle.is_null() {
-                unsafe { *out_handle = h };
-            }
-            0
-        }
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_dis(
-    file_id: u64,
-    device_handle: u32,
-    head: u32,
-    handle: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.disable_vblank_sem(file_id, device_handle, head, handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_accel(
-    rm_device_id: u32,
-    head_mask: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.accel_vblank_sems(rm_device_id, head_mask) {
-        Ok(_) => 0,
         Err(e) => e,
     }
 }
