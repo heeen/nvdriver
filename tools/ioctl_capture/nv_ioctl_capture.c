@@ -7,7 +7,10 @@
 // Per record: seq, tid, dev, request, nr, rc, errno, "in" (top-level struct before), "out" (after),
 // and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b) the nested parameter buffer "pin"/"pout".
 // Nested pointers inside a parameter buffer are not followed. UVM requests carry no size in the
-// request number, so up to 512 readable bytes are dumped.
+// request number, so up to 512 readable bytes are dumped; so is an RM_ALLOC whose paramsSize is 0
+// (R620 clients leave it 0 and RM sizes the params by class), with bytes past the class's params.
+// In NV_CAPTURE_OUT "%p" becomes the process id and "%c" its name, and a forked child opens its own
+// file, so one setting can cover a whole desktop session.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -33,8 +36,52 @@ static void resolve_real_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
 }
 
+static void flush_before_fork(void) {
+    pthread_mutex_lock(&lock);
+    if (out) fflush(out);
+}
+
+static void unlock_after_fork(void) {
+    pthread_mutex_unlock(&lock);
+}
+
+static void reset_after_fork(void) {
+    out = NULL;
+    seq = 0;
+    out_once = (pthread_once_t)PTHREAD_ONCE_INIT;
+    pthread_mutex_unlock(&lock);
+}
+
+__attribute__((constructor)) static void register_fork_handlers(void) {
+    pthread_atfork(flush_before_fork, unlock_after_fork, reset_after_fork);
+}
+
 static void open_capture_out(void) {
     const char *path = getenv("NV_CAPTURE_OUT");
+    char name[4096], comm[32] = "unknown";
+    if (path && strchr(path, '%')) {
+        FILE *c = fopen("/proc/self/comm", "r");
+        if (c) {
+            if (fgets(comm, sizeof comm, c)) comm[strcspn(comm, "\n/")] = 0;
+            fclose(c);
+        }
+        size_t n = 0;
+        for (const char *s = path; *s && n + 1 < sizeof name; s++) {
+            int w = 0;
+            if (s[0] == '%' && s[1] == 'p')
+                w = snprintf(name + n, sizeof name - n, "%d", (int)getpid());
+            else if (s[0] == '%' && s[1] == 'c')
+                w = snprintf(name + n, sizeof name - n, "%s", comm);
+            else {
+                name[n++] = *s;
+                continue;
+            }
+            n += (size_t)w < sizeof name - n ? (size_t)w : sizeof name - n - 1;
+            s++;
+        }
+        name[n] = 0;
+        path = name;
+    }
     out = fopen(path ? path : "/dev/stderr", "a");
     if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
 }
@@ -125,6 +172,8 @@ int ioctl(int fd, unsigned long req, ...) {
                 memcpy(&pptr, top_in + 16, 8);
                 memcpy(&l, top_in + 24, 4);
             }
+            if (nr == 0x2b && l == 0)
+                l = 512;
             if (pptr != 0) {
                 plen = l > sizeof pin ? sizeof pin : l;
             }
