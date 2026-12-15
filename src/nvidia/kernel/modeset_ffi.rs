@@ -1569,6 +1569,12 @@ pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
     nv_rs_core::nvkms::param_size_580(cmd)
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: the 580 command serving a 620 command, or `-EINVAL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_cmd_from_620(cmd: u32) -> i32 {
+    nv_rs_core::nvkms::cmd_from_620(cmd).map_or_else(|e| e, |c| c as i32)
+}
+
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_alloc_device(
@@ -1921,6 +1927,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
 pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
@@ -1928,6 +1935,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     nv_rs_core::nvkms::validate_query_dpy_dynamic_data(
         address,
         size,
+        abi_620,
         device_handle,
         disp_handle,
         dpy_id,
@@ -1939,11 +1947,12 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
 pub extern "C" fn nv_rs_nvkms_validate_mode_index(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_mode_index(address, size, device_handle, disp_handle, dpy_id)
+    nv_rs_core::nvkms::validate_mode_index(address, size, abi_620, device_handle, disp_handle, dpy_id)
         .map_or_else(|e| e, |()| 0)
 }
 

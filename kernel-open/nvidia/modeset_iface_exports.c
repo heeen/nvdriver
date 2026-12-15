@@ -89,6 +89,7 @@ extern int nv_rs_modeset_calc_dp_sst_watermark(const u8 *dp_caps_raw, u32 dp_cap
                                                u32 *out_tu_size, u32 *out_watermark,
                                                u32 *out_hblank_sym, u32 *out_vblank_sym);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
+extern int nv_rs_nvkms_cmd_from_620(u32 cmd);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
                                              u32 mig_device);
 extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
@@ -162,9 +163,11 @@ extern int nv_rs_nvkms_validate_query_connector_dynamic_data(u64 address, u32 si
                                                              u32 disp_handle, u32 connector_handle);
 extern int nv_rs_nvkms_validate_query_dpy_static_data(u64 address, u32 size, u32 device_handle,
                                                       u32 disp_handle, u32 dpy_id);
-extern int nv_rs_nvkms_validate_query_dpy_dynamic_data(u64 address, u32 size, u32 device_handle,
+extern int nv_rs_nvkms_validate_query_dpy_dynamic_data(u64 address, u32 size, bool abi_620,
+                                                       u32 device_handle,
                                                        u32 disp_handle, u32 dpy_id);
-extern int nv_rs_nvkms_validate_mode_index(u64 address, u32 size, u32 device_handle,
+extern int nv_rs_nvkms_validate_mode_index(u64 address, u32 size, bool abi_620,
+                                           u32 device_handle,
                                            u32 disp_handle, u32 dpy_id);
 extern int nv_rs_nvkms_validate_mode(u64 address, u32 size, u32 device_handle,
                                      u32 disp_handle, u32 dpy_id);
@@ -851,6 +854,7 @@ EXPORT_SYMBOL(nv_rs_modeset_gsp_detach_pushbuf);
 EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
 EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
+EXPORT_SYMBOL(nv_rs_nvkms_cmd_from_620);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_swap_group);

@@ -37,6 +37,35 @@ pub const fn param_size_580(cmd: u32) -> u32 {
     }
 }
 
+/// The 580.178.04 command number for each 620.73.04 command that keeps the 580 params
+/// layout and enum values, so the 580 handler serves it unchanged. Taken by name from the
+/// `enum NvKmsIoctlCommand` of both `nvkms-api.h` releases. `NONE` marks a command with no
+/// 580 equivalent, or one whose layout or enums changed and that is not ported yet:
+/// VALIDATE_MODE, SET_MODE, FLIP, QUERY_DPY_STATIC_DATA, the three
+/// DPY_ATTRIBUTE commands (dpy attribute enum renumbered), GET_NEXT_EVENT, the three
+/// PERMISSIONS commands, ALLOC_SWAP_GROUP, SET_FLIPLOCK_GROUP and the two new
+/// VBLANK_INTR_CALLBACK commands. Also refused until checked: DECLARE_EVENT_INTEREST (events
+/// cannot be drained while GET_NEXT_EVENT is refused), the two 3DVISION commands (620 sizes not
+/// derived), and ENABLE/DISABLE_VBLANK_SYNC_OBJECT and NOTIFY_VBLANK, whose nvdriver handlers at
+/// 580 commands 57..59 do not consistently implement the stock command of that number. ALLOC_DEVICE, QUERY_DPY_DYNAMIC_DATA and
+/// VALIDATE_MODE_INDEX changed layout too; their handlers take the 620 layout from the fd's ABI.
+const NONE: u8 = u8::MAX;
+const CMD_620_TO_580: [u8; 65] = [
+    0, 1, 2, 3, 4, NONE, 6, 7, NONE, NONE, 10, 11, 12, 14, NONE, 16, 17, 18, 19, 20, 21, NONE,
+    NONE, NONE, 25, 26, 27, 28, 29, 30, 31, NONE, NONE, 34, NONE, NONE, 37, 38, 39, NONE, NONE,
+    NONE, 43, 44, 45, NONE, 47, 48, 49, 50, 51, 52, 53, 54, 55, NONE, NONE, NONE, NONE, 61, 62, 63,
+    65, NONE, NONE,
+];
+
+/// Maps a 620.73.04 NVKMS command to the 580.178.04 command that serves it, or `EINVAL`.
+pub const fn cmd_from_620(cmd: u32) -> Result<u32, i32> {
+    if (cmd as usize) < CMD_620_TO_580.len() && CMD_620_TO_580[cmd as usize] != NONE {
+        Ok(CMD_620_TO_580[cmd as usize] as u32)
+    } else {
+        Err(EINVAL)
+    }
+}
+
 /// Validates `NVKMS_IOCTL_ALLOC_DEVICE` (`cmd = 0`) request parameters.
 pub const fn validate_alloc_device(
     address: u64,
@@ -1305,11 +1334,13 @@ pub const fn validate_query_dpy_static_data(
 pub const fn validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 37_160).is_err()
+    let expected = if abi_620 { 37_168 } else { 37_160 };
+    if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
         || disp_handle == 0
         || dpy_id == 0
@@ -1323,11 +1354,13 @@ pub const fn validate_query_dpy_dynamic_data(
 pub const fn validate_mode_index(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 720).is_err()
+    let expected = if abi_620 { 736 } else { 720 };
+    if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
         || disp_handle == 0
         || dpy_id == 0
@@ -2243,6 +2276,47 @@ mod tests {
         );
     }
 
+    /// `sizeof` of every 620.73.04 `NvKms*Params`, compiled from that release's
+    /// `nvkms-api.h` (the same method reproduces `NVKMS_PARAM_SIZES_580` exactly).
+    const NVKMS_PARAM_SIZES_620: [u32; 65] = [
+        1440, 8, 172, 44, 20, 96, 37168, 736, 664, 190880, 52, 20, 72, 36, 3104, 20, 152, 16, 16,
+        12, 12, 32, 24, 40, 32, 24, 40, 20, 24, 16, 32, 48, 8, 8, 32, 24, 1196, 8, 8, 32, 28, 32,
+        36, 12, 12, 12, 12, 2568, 1032, 32, 16, 12, 12, 24, 16, 20, 20, 20, 72, 32, 16, 16, 8, 40,
+        20,
+    ];
+
+    #[test]
+    fn cmd_from_620_serves_only_unchanged_sizes() {
+        for (cmd, &size) in NVKMS_PARAM_SIZES_620.iter().enumerate() {
+            let Ok(cmd580) = cmd_from_620(cmd as u32) else {
+                continue;
+            };
+            // These handlers read the 620 layout themselves.
+            if matches!(cmd580, 0 | 6 | 7) {
+                continue;
+            }
+            assert_eq!(
+                param_size_580(cmd580),
+                size,
+                "620 cmd {cmd} -> 580 cmd {cmd580}"
+            );
+        }
+        assert_eq!(cmd_from_620(13), Ok(14)); // IDLE_BASE_CHANNEL
+        assert_eq!(cmd_from_620(16), Ok(17)); // REGISTER_SURFACE
+        assert_eq!(cmd_from_620(62), Ok(65)); // FRAMEBUFFER_CONSOLE_DISABLED
+        assert_eq!(cmd_from_620(9), Err(EINVAL)); // SET_MODE: layout changed
+        assert_eq!(cmd_from_620(63), Err(EINVAL)); // REGISTER_VBLANK_INTR_CALLBACK: new
+        assert_eq!(cmd_from_620(65), Err(EINVAL));
+        assert_eq!(
+            validate_query_dpy_dynamic_data(0x1000, 37_168, true, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_query_dpy_dynamic_data(0x1000, 37_160, true, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
     #[test]
     fn test_query_connector_dynamic_data() {
         assert_eq!(
@@ -2267,19 +2341,24 @@ mod tests {
     #[test]
     fn test_query_dpy_dynamic_data() {
         assert_eq!(
-            validate_query_dpy_dynamic_data(0x1000, 37_160, 1, 1, 1),
+            validate_query_dpy_dynamic_data(0x1000, 37_160, false, 1, 1, 1),
             Ok(())
         );
         assert_eq!(
-            validate_query_dpy_dynamic_data(0x1000, 37_156, 1, 1, 1),
+            validate_query_dpy_dynamic_data(0x1000, 37_156, false, 1, 1, 1),
             Err(EINVAL)
         );
     }
 
     #[test]
     fn test_validate_mode_index() {
-        assert_eq!(validate_mode_index(0x1000, 720, 1, 1, 1), Ok(()));
-        assert_eq!(validate_mode_index(0x1000, 716, 1, 1, 1), Err(EINVAL));
+        assert_eq!(validate_mode_index(0x1000, 720, false, 1, 1, 1), Ok(()));
+        assert_eq!(
+            validate_mode_index(0x1000, 716, false, 1, 1, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(validate_mode_index(0x1000, 736, true, 1, 1, 1), Ok(()));
+        assert_eq!(validate_mode_index(0x1000, 720, true, 1, 1, 1), Err(EINVAL));
     }
 
     #[test]
