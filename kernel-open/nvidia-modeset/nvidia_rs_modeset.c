@@ -947,6 +947,7 @@ struct nv_rs_kms_device {
 	 * client cascade is exactly what wedged the display engine. */
 	bool core_ch_ready;
 	bool has_physical_connectors;
+	u32 dp_dpy_mask;                 /* DP/eDP displayIds from the last connector probe */
 	bool connector_probe_ok;
 	bool dp_manual_enabled;
 	bool dp_uhbr_capable;
@@ -3498,7 +3499,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	u32 connected_mask = 0;
 	u32 count = 0;
 	u32 head_mask;
-	u32 bit;
+	u32 bit, dp_mask = 0;
 	bool probe_ok = false;
 
 	if (!dev || !out_conns || !out_count || max_conns == 0)
@@ -3629,12 +3630,15 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->type = kms_map_nv0073_connector_type(nv_conn_type,
 							tp.display_type,
 							&c->internal);
+		if (c->type == NV_RS_KMS_CONN_DP || c->type == NV_RS_KMS_CONN_EDP)
+			dp_mask |= dpy_id;
 		count++;
 	}
 
 	if (!dev->rm_disp_ready || probe_ok) {
 		mutex_lock(&dev->conn_probe_lock);
 		dev->has_physical_connectors = (count > 0);
+		dev->dp_dpy_mask = dp_mask;
 		dev->connector_probe_ok = true;
 		mutex_unlock(&dev->conn_probe_lock);
 	}
@@ -6327,11 +6331,20 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return -ENODEV;
+	/* Stock nvRmSetDpmsEvo hands DP sinks to DPLib and never sends this control
+	 * for them; GSP-RM refuses it there and a refused head disable stayed -EBUSY.
+	 * shortcut: no DPCD 0x600 D0/D3 (DPLib setPanelPowerParams) and no link
+	 * power-down (powerdownLink), add both if a DP sink needs them. */
+	if (dev->dp_dpy_mask & dpy_id)
+		return 0;
 	memset(params, 0, sizeof(params));
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	memcpy(params + 8, &pwr, sizeof(pwr));
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_SPECIFIC_SET_MONITOR_POWER, params, sizeof(params));
+	if (st != 0)
+		pr_warn("nvidia_rs_modeset: SET_MONITOR_POWER dpy 0x%x %s: st=0x%x\n",
+			dpy_id, on ? "on" : "off", st);
 	return st == 0 ? 0 : -EIO;
 }
 
