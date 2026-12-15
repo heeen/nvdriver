@@ -241,4 +241,17 @@ fn the_615_profile_equals_the_former_constants() {
     assert_eq!(tu.gsp, p.firmware.tu10x.gsp);
     assert!(p.firmware.gsp_fmc_gb20x.is_empty());
     assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
+    // 615's Turing Booters are the bundled 580.178.04 ones; 620's and 621's are new
+    let bundled = |v: &str| {
+        crate::profile::PROFILES
+            .iter()
+            .find(|p| p.version == v)
+            .unwrap()
+            .firmware
+            .tu_booters_bundled
+    };
+    assert!(bundled("615.71.09"));
+    assert!(!bundled("620.73.04"));
+    assert!(!bundled("620.85.02"));
+    assert!(!bundled("621.73.03"));
 }

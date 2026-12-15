@@ -171,7 +171,7 @@ const RPC_TIMEOUTS_FATAL: u32 = 3;
 const RPC_SIGNAL_POLL_US: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
 
-// ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x, boot and unload only) ----
+// ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x and TU10x/TU11x, boot and unload only) ----
 /// A firmware name of the active driver profile (`nvidia/<release>/...`, stored NUL-terminated) as `request_fw_path`
 /// takes it. Empty profile fields (absent GB20x FMC/bootloader names) stay empty.
 fn profile_fw(z: &'static [u8]) -> &'static [u8] {
@@ -183,7 +183,7 @@ fn profile_fw(z: &'static [u8]) -> &'static [u8] {
 /// 615: the LibOS log regions stock 615.71.09 maps on AD10x (LibOS 3), in its order
 /// (`_kgspInitLibosLoggingStructures`: task logs with the default registry sizes, then `LOGKRNL`;
 /// `nv_firmware_get_task_log_infos`). The 580 path keeps its three.
-const LOGS_GMC: [(&[u8], u64); 8] = [
+const LOGS_GMC_LIBOS3: [(&[u8], u64); 8] = [
     (b"LOGINIT", 0x1_0000),
     (b"LOGINTR", 0x1_0000),
     (b"LOGRM", 0x1_0000),
@@ -202,6 +202,9 @@ const LOGS_580: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
 /// Stock divergence SD-13 (stock decodes into the RM log).
 const LOG_MIRROR_RINGS: u64 = 128;
 const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 8) as usize;
+/// 615 on TU10x/TU11x/GA100 (`kgspGetLibosVersion` 2): the tasks without `NV_FIRMWARE_LIBOS2_SUPPORTED` are skipped
+/// and `kgspHasLibosKernelLogging` is false, which leaves `LOGINIT` and `LOGRM`.
+const LOGS_GMC_LIBOS2: [(&[u8], u64); 2] = [(b"LOGINIT", 0x1_0000), (b"LOGRM", 0x1_0000)];
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
@@ -979,7 +982,7 @@ impl Ga10xGsp {
 
     fn log_name(&self, i: usize) -> Option<&'static [u8]> {
         if self.gmc {
-            LOGS_GMC.get(i).map(|l| l.0)
+            self.logs_gmc().get(i).map(|l| l.0)
         } else if self.tu_falcons() {
             LOGS_TU.get(i).copied()
         } else {
@@ -1066,6 +1069,15 @@ impl Ga10xGsp {
             }
         }
         done
+    }
+
+    /// 615: the LibOS log regions of this GPU's LibOS version.
+    fn logs_gmc(&self) -> &'static [(&'static [u8], u64)] {
+        if self.tu_falcons() {
+            &LOGS_GMC_LIBOS2
+        } else {
+            &LOGS_GMC_LIBOS3
+        }
     }
 
     // ---- Turing falcons (580.178.04 kernel_falcon_tu102.c, kernel_gsp_falcon_tu102.c, kernel_gsp_booter_tu102.c) ----
@@ -1955,8 +1967,13 @@ impl Ga10xGsp {
             let zero_page = unsafe {
                 core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
             };
-            for (i, (name, size)) in LOGS_GMC.iter().enumerate() {
+            for (i, (name, size)) in self.logs_gmc().iter().enumerate() {
                 self.logs[i].alloc_into(&mut self.dma, *size)?;
+                // same host mirror as the 580 path: debugfs gsp_logs outlives a failed GMCAPI boot
+                if self.log_mirror[i].is_null() {
+                    self.log_mirror[i] = alloc_zeroed(LOG_MIRROR_BYTES);
+                }
+                self.log_seen[i] = 0;
                 let log_dma = self.logs[i].addr();
                 fw::write_libos_arg(args, i, fw::libos_id8(name), log_dma, *size)
                     .map_err(fw_errno)?;
@@ -2012,7 +2029,7 @@ impl Ga10xGsp {
         fw::write_libos_arg(
             args,
             if self.gmc {
-                LOGS_GMC.len()
+                self.logs_gmc().len()
             } else {
                 names.len()
             },
@@ -2021,7 +2038,7 @@ impl Ga10xGsp {
             GSP_PAGE,
         )
         .map_err(fw_errno)?;
-        self.append_oom_report(args, LOGS_GMC.len() + 1)?;
+        self.append_oom_report(args, self.logs_gmc().len() + 1)?;
         self.libos.write(&mut self.dma, 0, args)?;
         if self.gmc {
             return self.queues_init_gmc();
@@ -3700,16 +3717,19 @@ impl Ga10xGsp {
         );
         // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
         // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
-        if self.gmc
-            && !matches!(
-                self.fw_family,
-                GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x
-            )
-        {
+        // A GMCAPI driver profile boots AD10x, GB20x, and TU10x/TU11x when the release's Turing Booters
+        // are available for the Turing path (bundled 580.178.04 ones today; see Firmware::tu_booters_bundled).
+        let tu_booters = nv_rs_core::profile::current().firmware.tu_booters_bundled;
+        let gmc_ok = match self.fw_family {
+            GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x => true,
+            GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => tu_booters,
+            _ => false,
+        };
+        if self.gmc && !gmc_ok {
             self.error(
-                b"gmc: a GMCAPI driver profile is for AD10x or GB20x only (PMC_BOOT_0)\0",
+                b"gmc: this driver profile does not boot this GPU: AD10x/GB20x, or TU10x/TU11x with bundled Booters (PMC_BOOT_0, Turing Booters bundled)\0",
                 u64::from(boot0),
-                0,
+                u64::from(tu_booters),
                 0,
                 0,
             );
@@ -5387,10 +5407,11 @@ impl Ga10xGsp {
         self.event(&m)
     }
 
-    /// A GMCAPI request from GSP-RM (`gmcapiCommand(pGpu, cmd, data, size, NULL, NULL)`): `EXEC_HS_BINARY` runs; other
-    /// kernel-side commands are only logged in this boot-only mode; refusals are logged as the reference does.
+    /// A GMCAPI request from GSP-RM (`gmcapiCommand(pGpu, cmd, data, size, NULL, NULL)`): `EXEC_HS_BINARY` (AD10x) and
+    /// `EXEC_GENERIC_BOOTLOADER` (Turing) run; other kernel-side commands are only logged in this boot-only mode;
+    /// refusals are logged as the reference does.
     ///
-    /// A failed `EXEC_HS_BINARY` takes the GSP-RM transport out of service (`running = false`, `Err(ENODEV)`), as a
+    /// A failed falcon command takes the GSP-RM transport out of service (`running = false`, `Err(ENODEV)`), as a
     /// message that cannot be skipped does: GSP-RM may sit suspended waiting for the binary (the core is resumed
     /// only at its end), so no later RPC may be sent to it. The reference only logs here ("GMCAPI event failed") and
     /// relies on its RPC timeout and GPU recovery handling, which nvidia_rs does not have; every later request would
@@ -5527,7 +5548,7 @@ impl Ga10xGsp {
                 w[i * 8 + 7],
             ])
         };
-        for i in 0..LOGS_GMC.len() {
+        for i in 0..self.logs_gmc().len() {
             if !self.logs[i].live || self.logs[i].read(&mut self.dma, 0, &mut w).is_err() {
                 continue;
             }
@@ -5942,7 +5963,7 @@ impl Ga10xGsp {
         // first. GSP-RM posts its events before it sets the bit, so the bit is sampled before the drain, and the wait
         // ends only when it was set before a drain that took no record and ended on an empty queue (not on a record
         // still being published, nor on the deadline): every event posted before the bit has then been handled, and
-        // none of them (an HS binary run) has woken GSP-RM again since the sample.
+        // none of them (an HS binary or generic bootloader run) has woken GSP-RM again since the sample.
         let end = now_ns() + RPC_POLL_TIMEOUT_US * 1000;
         loop {
             let suspended = self.gsp_suspended();

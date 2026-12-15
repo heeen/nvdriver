@@ -52,6 +52,7 @@ pub static PROFILE: DriverProfile = DriverProfile {
         },
         gsp_fmc_gb20x: b"",
         gsp_bootloader_gb20x: b"",
+        tu_booters_bundled: false,
     },
     layout: Layout {
         gmc: Gmc {

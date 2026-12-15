@@ -27,18 +27,34 @@ BOOTERS = {
     "booter_load_tu116.bin": "BooterLoadUcode_TU116",
     "booter_unload_tu116.bin": "BooterUnloadUcode_TU116",
 }
+# a label's array: NvU8 bytes (580), or 8-byte aligned NvU64 words (615 on) whose stored length is the compressed
+# size, or for an uncompressed label the data size
 ENTRY = re.compile(
     r'// FUNCTION: \w+\("(\w+)"\)\n(?://.*\n)*?// COMPRESSION: (\w+)\n(?://.*\n)*?'
-    r'static BINDATA_CONST NvU8 \w+\[\] = \s*\{([^}]*)\}'
+    r'// DATA SIZE \(bytes\): (\d+)\n// COMPRESSED SIZE \(bytes\): (\S+)\n(?://.*\n)*?'
+    r'static BINDATA_CONST (NvU8|NV_DECLARE_ALIGNED\(NvU64, 8\)) \w+\[\] = \s*\{([^}]*)\}'
 )
 
 
 def labels(path):
     out = {}
     for m in ENTRY.finditer(path.read_text()):
-        raw = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", m.group(3)))
-        out[m.group(1)] = zlib.decompress(raw, -15) if m.group(2) == "YES" else raw
+        name, compressed, size, csize, kind, body = m.groups()
+        if kind == "NvU8":
+            raw = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", body))
+        else:
+            raw = b"".join(struct.pack("<Q", int(x, 16)) for x in re.findall(r"0x([0-9a-fA-F]+)ULL", body))
+            raw = raw[:int(csize if compressed == "YES" else size)]
+        out[name] = zlib.decompress(raw, -15) if compressed == "YES" else raw
     return out
+
+
+def turing_booters_bundled(ogkm) -> bool:
+    """Whether the TU102 and TU116 Booter Load/Unload of an open-gpu-kernel-modules checkout are the bundled
+    580.178.04 images in ucode/ (the Turing boot of a driver profile runs those)."""
+    gen = pathlib.Path(ogkm) / "src/nvidia/generated"
+    return all((UCODE / name).read_bytes() == booter(gen / f"g_bindata_kgspGetBinArchive{src}.c")
+               for name, src in BOOTERS.items() if "_tu1" in name)
 
 
 def booter(path):

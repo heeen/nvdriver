@@ -51,6 +51,7 @@ import tempfile
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+import extract_gsp_bindata  # noqa: E402
 import gmc_class_db  # noqa: E402
 import gmc_facts  # noqa: E402
 import gmc_keys  # noqa: E402
@@ -544,6 +545,7 @@ def cmd_add(args) -> int:
                 "(AGENTS.md section 1) and extend tools/gmc_facts.py")
         (out / "facts.json").write_text(json.dumps({
             "facts": facts, "profile": values, "identity": gmc_facts.identity(tree),
+            "tu_booters_bundled": extract_gsp_bindata.turing_booters_bundled(tree),
             "invariant_diffs": gmc_facts.check_invariants(facts)}, indent=1, sort_keys=True) + "\n")
         print("  GMCAPI keys, engine map, command table")
         keys = gmc_keys.extract(tree)
@@ -1033,6 +1035,7 @@ def render_profile(version: str) -> str:
     # GB20x FSP/FMC names live under nvidia/gb202/gsp/; only 620.73.04 ships that path today.
     lines += [f"        gsp_fmc_gb20x: {rust_bytes(f'nvidia/gb202/gsp/fmc-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
               f"        gsp_bootloader_gb20x: {rust_bytes(f'nvidia/gb202/gsp/bootloader-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
+              f"        tu_booters_bundled: {str(facts['tu_booters_bundled']).lower()},",
               "    },",
               "    layout: Layout {"]
     lines += render_struct("layout", values["layout"], 8)

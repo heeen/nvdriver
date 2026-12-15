@@ -90,6 +90,10 @@ pub struct Firmware {
     pub ga10x: FirmwareSet,
     pub gsp_fmc_gb20x: &'static [u8],
     pub gsp_bootloader_gb20x: &'static [u8],
+    /// The release's TU102/TU116 Booter Load and Unload (`g_bindata_kgspGetBinArchiveBooter*Ucode_TU1*.c`) are the
+    /// bundled 580.178.04 images (`gsp_ucode::BOOTER_*_TU1*`), which the Turing boot runs: without it a Turing GPU
+    /// cannot boot the release (`tools/extract_gsp_bindata.py::turing_booters_bundled`).
+    pub tu_booters_bundled: bool,
 }
 
 impl Firmware {
