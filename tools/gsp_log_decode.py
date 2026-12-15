@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Decode the debugfs GSP-RM log stream (/sys/kernel/debug/nvidia_rs/<bdf>/gsp_logs).
 
-The stream is what `Ga10xGsp::log_read` emits: per live LibOS log ring a 16-byte header (name NUL-padded
-to 8 bytes, ring byte size LE) and the ring: `put: u64` (qwords ever written), then a circular
-`data[(size >> 3) - 1]`. A record is `args..., metadata VA, timestamp` (liblogdecode.c, libos_log.h).
+The stream is what `Ga10xGsp::log_read` emits: per LibOS log ring a 24-byte header (name NUL-padded
+to 8 bytes, ring byte size LE, qwords lost LE) and the ring: `put: u64` (qwords ever written), then a
+circular `data[(size >> 3) - 1]`. The kernel serves its host mirror of each ring (128 GSP rings long,
+copied at every RPC wait and event drain), so a read holds minutes of records, not one burst; `lost`
+counts qwords GSP-RM overwrote before the driver copied them (their slots are zeroed, which ends a walk). A record is `args..., metadata VA, timestamp` (liblogdecode.c, libos_log.h).
 
 Two record formats exist. LibOS3 GSP-RM packs [63:56] task id and [55:48] record qwords into the metadata
 word (`LIBOS_LOG_METADATA_TOTAL_ARGS`, the walk of `gsp_boot::LibosLogCursor::drain`). LibOS2 (580 GSP-RM on
@@ -30,11 +32,11 @@ import sys
 
 def rings(data):
     off = 0
-    while off + 16 <= len(data):
+    while off + 24 <= len(data):
         name = data[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
-        size = struct.unpack_from("<Q", data, off + 8)[0]
-        yield name, data[off + 16:off + 16 + size]
-        off += 16 + size
+        size, lost = struct.unpack_from("<QQ", data, off + 8)
+        yield name, data[off + 24:off + 24 + size], lost
+        off += 24 + size
 
 
 # The stripped logging metadata sits above every section the GSP-RM image keeps (.fwimage ELF ends near
@@ -172,13 +174,13 @@ def main():
     guess = site_guesses(SITES_DB, firmware_version(a.fw)) if a.fw else {}
     show = lambda x: f'"{text(x)}"' if text(x) else f"0x{x:x}"
     data = open(a.stream, "rb").read()
-    for name, ring in rings(data):
+    for name, ring, lost in rings(data):
         if a.ring and name != a.ring:
             continue
         recs = records(ring)
         if a.last:
             recs = recs[-a.last:]
-        print(f"== {name}: {len(recs)} records")
+        print(f"== {name}: {len(recs)} records" + (f", {lost} qwords lost before the driver copied them" if lost else ""))
         if a.sites:
             for site, counts in sorted(_counts(recs).items(), key=lambda kv: -sum(kv[1].values())):
                 shape = ", ".join(f"{n} args x{c}" for n, c in counts.most_common())
