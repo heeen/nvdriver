@@ -104,7 +104,7 @@ The report lists, per section, what changed:
 2. **Invariants**: constants the GMCAPI code is written against (MCTP/NVDM framing, RPC function and event numbers,
    GMCAPI command IDs, the shared 620 constants) changed: code needed.
 3. **Oracle vectors**: NVIDIA's reference code behaves differently on the scripted inputs (msgq, element framing,
-   NVKV, static info, system info, GMCAPI dispatch, HS binary handler): compare, REA, port.
+   NVKV, static info, system info, GMCAPI dispatch, HS binary and generic bootloader handlers): compare, REA, port.
 4. **GMCAPI keys and commands**: keys nvdriver uses that were dropped or changed, new system-info keys (does stock
    send them?), changed GMCAPI commands.
 5. **RM controls nvdriver answers itself** whose table entry changed.

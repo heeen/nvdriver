@@ -677,9 +677,7 @@ struct Hs {
     patched: bool,
 }
 
-use nv_rs_core::gpu::gsp_ucode::{
-    booters_for, FALCON_BL_CODE_SIZE, FALCON_BL_START_TAG, FALCON_BL_TU102,
-};
+use nv_rs_core::gpu::gsp_ucode::booters_for;
 
 const HS_NAMES: [&[u8]; 4] = [
     b"booter-load (halted, mbox0, mbox1, falcon)\0",
@@ -1108,31 +1106,12 @@ impl Ga10xGsp {
     /// `s_imemCopyTo_TU102`: `src` into IMEM at `dst` through port 0 (auto-increment), each 256-byte block tagged from
     /// `tag >> 8` on.
     fn pio_imem(&self, b: u32, dst: u32, src: &[u8], secure: bool, tag: u32) -> Result<(), i32> {
-        if dst & 0xff != 0 || src.len() & 3 != 0 {
-            return Err(EINVAL);
-        }
-        self.fwr(b, 0x180, (dst & 0xfffc) | 1 << 24 | u32::from(secure) << 28);
-        let mut tag = tag >> 8;
-        for (i, w) in src.chunks_exact(4).enumerate() {
-            if i & 63 == 0 {
-                self.fwr(b, 0x188, tag & 0xffff);
-                tag += 1;
-            }
-            self.fwr(b, 0x184, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
-        }
-        Ok(())
+        gsp_gmc::imem_copy_tu102(&mut |o, v| self.fwr(b, o, v), dst, src, secure, tag).map_err(|_| EINVAL)
     }
 
     /// `s_dmemCopyTo_TU102`: `src` into DMEM at `dst` through port 0 (auto-increment).
     fn pio_dmem(&self, b: u32, dst: u32, src: &[u8]) -> Result<(), i32> {
-        if dst & 3 != 0 || src.len() & 3 != 0 {
-            return Err(EINVAL);
-        }
-        self.fwr(b, 0x1c0, (dst & 0xfffc) | 1 << 24);
-        for w in src.chunks_exact(4) {
-            self.fwr(b, 0x1c4, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
-        }
-        Ok(())
+        gsp_gmc::dmem_copy_tu102(&mut |o, v| self.fwr(b, o, v), dst, src).map_err(|_| EINVAL)
     }
 
     /// The end of `kgspExecuteHsFalcon_TU102`: the mailboxes if given, `kflcnStartCpu_TU102`, then wait for HALTED.
@@ -1212,8 +1191,8 @@ impl Ga10xGsp {
     }
 
     /// FWSEC (`which` 2 SB, 3 FRTS) on the GSP falcon through the generic bootloader (`kgspExecuteFwsec_TU102`,
-    /// `s_prepareHsFalconWithLoader`): GSP reset, its DMEM descriptor at DMEM 0, FBIF aperture `ctxDma` on coherent
-    /// system memory, the bootloader's code at the top of IMEM, BOOTVEC at its start tag; no mailboxes.
+    /// `s_prepareHsFalconWithLoader`): GSP reset, then [`gsp_gmc::setup_loader`] with the descriptor on coherent
+    /// system memory; no mailboxes.
     #[inline(never)]
     fn tu_fwsec(&mut self, which: u8) -> Result<(u32, u32), i32> {
         let f = self.fwsec2;
@@ -1222,19 +1201,9 @@ impl Ga10xGsp {
         fw::write_bl_dmem_desc(&mut desc, code, code + u64::from(f.code_bytes()), &f)
             .map_err(fw_errno)?;
         self.tu_reset(GSP)?;
-        self.disable_ctx_req(GSP);
-        // FBIF_TRANSCFG(ctxDma): TARGET COHERENT_SYSMEM, MEM_TYPE PHYSICAL
-        self.fmask(GSP, 0x600 + 4 * fw::BL_CTX_DMA, 0x7, 0x5);
-        self.pio_dmem(GSP, 0, &desc)?;
-        let blocks = self.frd(GSP, 0x108) & 0x1ff;
-        let dst = blocks
-            .checked_sub(FALCON_BL_CODE_SIZE / 256)
-            .ok_or(EINVAL)?
-            << 8;
-        let tag = FALCON_BL_START_TAG << 8;
-        let bl = &FALCON_BL_TU102[..FALCON_BL_CODE_SIZE as usize];
-        self.pio_imem(GSP, dst, bl, false, tag)?;
-        self.fwr(GSP, 0x104, tag);
+        // ADDR_SYSMEM, NV_MEMORY_CACHED: COHERENT_SYSMEM
+        gsp_gmc::setup_loader(&mut GspHs(self), &desc, fw::BL_CTX_DMA, 1, 0, &gsp_gmc::GenericBl::TU102)
+            .map_err(|_| EINVAL)?;
         self.tu_start(GSP, which, None)
     }
 
@@ -3498,8 +3467,8 @@ impl Ga10xGsp {
             );
             return Err(EIO);
         }
-        // FALCON_OS: kgspExecuteSequencerCommand_GA102 only
-        if !self.tu_falcons() {
+        // FALCON_OS: 580's kgspExecuteSequencerCommand_GA102, and 615's kgspExecuteCoreResume_TU102 on every chip
+        if self.gmc || !self.tu_falcons() {
             self.fwr(GSP, 0x080, 0);
         }
         if !self.riscv_active() {
@@ -5004,7 +4973,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         }
     }
     fn falcon_reset(&mut self) -> Result<(), u32> {
-        self.0.flcn_reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
+        self.0.reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
     }
     fn start_cpu(&mut self) {
         if self.0.frd(GSP, 0x100) & 0x40 != 0 {
@@ -5453,21 +5422,29 @@ impl Ga10xGsp {
                     u64::from(p.ucode_imem_size) << 32 | u64::from(p.ucode_dmem_size),
                     u64::from(p.engine_id_mask) << 32 | u64::from(p.ucode_id),
                 );
-                match gsp_gmc::exec_hs_binary(&mut GspHs(self), &p) {
-                    Ok(()) => self.note(
-                        b"gmc: EXEC_HS_BINARY done, GSP core resumed (mailbox0)\0",
-                        u64::from(self.frd(GSP, 0x040)),
-                        0,
-                        0,
-                        0,
-                    ),
-                    Err(s) => {
-                        self.error(b"gmc: EXEC_HS_BINARY failed: GSP-RM transport stopped (NV_STATUS, GSP mailbox0, SEC2 mailbox0)\0", u64::from(s), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
-                        self.dump(b"gmc: EXEC_HS_BINARY\0");
-                        self.running = false;
-                        return Err(ENODEV);
-                    }
-                }
+                // kgspLoadAndExecuteHsBinary_HAL: NOT_SUPPORTED on TU10x/TU11x/GA100
+                let r = if self.tu_falcons() {
+                    Err(0x56)
+                } else {
+                    gsp_gmc::exec_hs_binary(&mut GspHs(self), &p)
+                };
+                self.gmc_falcon_result(b"gmc: EXEC_HS_BINARY done, GSP core resumed (mailbox0)\0", r)?;
+            }
+            Ok(gsp_gmc::GmcEvent::ExecGenericBootloader(p)) => {
+                self.note(
+                    b"gmc: EXEC_GENERIC_BOOTLOADER (ctxDma, addrSpace, cpuCacheAttrib, dmemDescSize)\0",
+                    u64::from(p.ctx_dma()),
+                    u64::from(p.addr_space),
+                    u64::from(p.cpu_cache_attrib),
+                    u64::from(p.dmem_desc_size),
+                );
+                // kgspLoadAndExecuteGenericBootloader_HAL: TU10x/TU11x/GA100 only, NOT_SUPPORTED elsewhere
+                let r = if self.tu_falcons() {
+                    gsp_gmc::exec_generic_bootloader(&mut GspHs(self), &p, &gsp_gmc::GenericBl::TU102)
+                } else {
+                    Err(0x56)
+                };
+                self.gmc_falcon_result(b"gmc: EXEC_GENERIC_BOOTLOADER done, GSP core resumed (mailbox0)\0", r)?;
             }
             Ok(gsp_gmc::GmcEvent::Kernel(e)) => self.note(
                 b"gmc: GMCAPI event not handled in boot-only mode (command, size)\0",
@@ -5495,6 +5472,23 @@ impl Ga10xGsp {
             }
         }
         Ok(())
+    }
+
+    /// The end of a GMCAPI falcon command (`EXEC_HS_BINARY`, `EXEC_GENERIC_BOOTLOADER`): `done` with GSP's mailbox0,
+    /// or, on failure, the transport taken out of service (see [`Self::gmc_event_gmc`]).
+    fn gmc_falcon_result(&mut self, done: &'static [u8], r: Result<(), u32>) -> Result<(), i32> {
+        match r {
+            Ok(()) => {
+                self.note(done, u64::from(self.frd(GSP, 0x040)), 0, 0, 0);
+                Ok(())
+            }
+            Err(s) => {
+                self.error(b"gmc: GMCAPI falcon command failed: GSP-RM transport stopped (NV_STATUS, GSP mailbox0, SEC2 mailbox0)\0", u64::from(s), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
+                self.dump(b"gmc: GMCAPI falcon command\0");
+                self.running = false;
+                Err(ENODEV)
+            }
+        }
     }
 
     /// 615: what GSP-RM left behind when it did not come up: its mailboxes, the CrashCat wayfinder

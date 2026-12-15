@@ -63,7 +63,8 @@ REPORTS = ROOT / "reports/driver-profiles"
 IOCTL_RS = ROOT / "src/nvidia/src/uvm/ioctl.rs"
 # the oracle tools and the vectors file each writes (name under v<release>/vectors/)
 ORACLES = {"msgq": "msgq.rs", "msgq_elem": "msgq_elem.rs", "nvkv": "nvkv.rs", "gmcapi": "gmcapi.rs",
-           "static_info": "static_info.rs", "sysinfo": "sysinfo.rs", "hs_binary": "hs_binary.rs"}
+           "static_info": "static_info.rs", "sysinfo": "sysinfo.rs", "hs_binary": "hs_binary.rs",
+           "generic_bl": "generic_bl.rs"}
 # the data files of a release's generation besides facts.json, which records them
 GENERATION_DATA = ["class-db.json", "keys.json", "references.json", "rmapi-tables-open.json", "sources.json",
                    "uvm.json"]
