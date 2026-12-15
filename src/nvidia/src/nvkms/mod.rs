@@ -273,8 +273,6 @@ pub const MAX_SURFACES: usize = 64;
 pub const MAX_SURFACE_GRANTS: usize = 64;
 /// Maximum simultaneous acquired client surface handles.
 pub const MAX_SURFACE_ACQUIRES: usize = 128;
-/// Maximum NVKMS surface width/height in pixels.
-pub const MAX_SURFACE_DIM_PX: u32 = 32768;
 /// Stock 580.178.04 `NvKmsSurfaceMemoryFormatMax` (`NvKmsSurfaceMemoryFormatRF16GF16BF16XF16 = 35`).
 pub const MAX_SURFACE_FORMAT: u32 = 35;
 
@@ -479,10 +477,9 @@ impl SurfaceRegistry {
         if !use_fd || plane0_fd < 0 {
             return Err(EINVAL);
         }
-        if (width == 0) != (height == 0)
-            || width > MAX_SURFACE_DIM_PX
-            || height > MAX_SURFACE_DIM_PX
-        {
+        // Stock `ValidatePlaneProperties` has no upper bound: Vulkan registers its
+        // 512 KiB semaphore buffer as a 524288x1 surface.
+        if (width == 0) != (height == 0) {
             return Err(EINVAL);
         }
         if layout > 1 {
