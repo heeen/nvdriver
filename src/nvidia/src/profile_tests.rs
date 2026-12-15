@@ -255,3 +255,51 @@ fn the_615_profile_equals_the_former_constants() {
     assert!(!bundled("620.85.02"));
     assert!(!bundled("621.73.03"));
 }
+
+/// What a Turing boot under the 615 profile loads (ga10x_gsp.rs `init`, `gsprm_load_gmc`): the profile's release maps
+/// to `GspFwRelease::V580_178_04`, so the Booters are the bundled 580.178.04 TU102/TU116 ones, and GSP-RM comes from
+/// the profile's tu10x container.
+#[test]
+fn turing_615_boot_uses_bundled_booters_and_tu10x_container() {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    use crate::gpu::gsp_image::GspFwRelease;
+    use crate::gpu::gsp_ucode as u;
+    let p = crate::profile::PROFILES
+        .iter()
+        .find(|p| p.version == "615.71.09")
+        .unwrap();
+    let release = GspFwRelease::for_driver_version(p.version.as_bytes());
+    assert_eq!(
+        u::booters_for(F::Tu10x, release),
+        Some((u::BOOTER_LOAD_TU102, u::BOOTER_UNLOAD_TU102))
+    );
+    assert_eq!(
+        u::booters_for(F::Tu11x, release),
+        Some((u::BOOTER_LOAD_TU116, u::BOOTER_UNLOAD_TU116))
+    );
+    assert_eq!(p.firmware.tu10x.gsp, b"nvidia/615.71.09/gsp_tu10x.bin\0");
+    assert_eq!(
+        p.firmware.tu10x.ucodes,
+        b"nvidia/615.71.09/ucodes_tu10x.bin\0"
+    );
+}
+
+/// Opt-in check of a real GMCAPI Turing container, e.g.
+/// `NV_RS_GMC_TU_CONTAINER=/lib/firmware/nvidia/615.71.09/gsp_tu10x.bin`: its `.fwversion` is a profile's release and
+/// it carries the TU104 signature. Skipped when unset.
+#[test]
+fn real_gmc_turing_container_has_profile_version_and_tu104_signature() {
+    use crate::gpu::gsp_image::GspFirmware;
+    let Ok(path) = std::env::var("NV_RS_GMC_TU_CONTAINER") else {
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read container");
+    let fw = GspFirmware::parse(&bytes).expect("parse container");
+    assert!(crate::profile::PROFILES
+        .iter()
+        .any(|p| fw.validate_version(p.version)));
+    let tu104 = crate::gpu::chip_arch::profile_for(0x16, 0x4).unwrap();
+    assert!(fw
+        .signature_for(&tu104, false)
+        .is_some_and(|s| !s.is_empty()));
+}

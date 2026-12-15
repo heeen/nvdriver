@@ -44,6 +44,14 @@ status record length) are checked offline only; a second 615 boot after suspend/
 The form on master (the driver-profile framework, #692 and later, with the CodeRabbit review changes made while
 upstreaming it) has not run on hardware: every trial above used a build of the `nv615` / `nv615-renew` branches.
 
+**GSP-RM 615.71.09 on Turing (TU10x/TU11x, `ga10x_gsp_rm=615`): offline only.** The `turing-615` branch admits
+Turing to the GMCAPI path when the profile's Turing Booters are the bundled 580.178.04 ones (615 yes, 620/621 no),
+and adds `EXEC_GENERIC_BOOTLOADER` (`kgspLoadAndExecuteGenericBootloader_TU102`, register trace equal to the compiled
+615 reference in 16 cases), the TU10x/TU11x CPU-RM class databases and the LibOS2 log set. Nothing of it has run on a
+Turing card. Not checked against 615: the class list against a stock capture, the kernel-side channel doorbell
+(615 moved `kfifoUpdateUsermodeDoorbell` from the `_TU102` HAL to a common `_IMPL`), and the reserved heap
+(`fb_heap_gmc`) against a stock total on Turing.
+
 ---
 
 ## Verified Workloads & Subsystem Parity (GV100 Tesla V100)
