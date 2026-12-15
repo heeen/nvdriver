@@ -3372,6 +3372,12 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
+	if (to_nv_fb(new_state->fb)->nv_gem && to_nv_fb(new_state->fb)->nv_gem->kms_mem &&
+	    to_nv_fb(new_state->fb)->nv_gem->kms_mem->no_scanout) {
+		pr_warn_ratelimited("nvidia_rs_drm: plane %u: fb %u memory cannot be scanned out\n",
+				    plane->base.id, new_state->fb->base.id);
+		return -EINVAL;
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
