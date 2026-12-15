@@ -1481,6 +1481,24 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
+/* Hardware state of the core channel, which GSP-RM's channel grab and free wait on:
+ * NV_PDISP_FE_CHNCTL_CORE 0x6104e0 (0:0 ALLOCATION, 1:1 CONNECTION) and
+ * NV_PDISP_FE_CHNSTATUS_CORE 0x610630 (STATE 20:16: 0 DEALLOC, 8 UNCONNECTED,
+ * 0xb IDLE, 0xc BUSY, 0xd/0xe SHUTDOWN), dev_disp.h v03_00. */
+static void kms_log_core_chn(struct nv_rs_kms_device *dev, const char *what, u32 rc)
+{
+	void __iomem *fe = ioremap(dev->caps.bar0_phys + 0x610000U, 0x1000U);
+	u32 ctl, sts;
+
+	if (!fe)
+		return;
+	ctl = readl(fe + 0x4e0U);
+	sts = readl(fe + 0x630U);
+	iounmap(fe);
+	pr_warn("nvidia_rs_modeset: %s rc=0x%x: core chnctl=0x%08x chnstatus=0x%08x (state 0x%x)\n",
+		what, rc, ctl, sts, (sts >> 16) & 0x1fU);
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1787,7 +1805,8 @@ win_crc_notifier:
 				 * every object that was allocated. */
 				dev->hw_channels_ready = core_init_ok;
 			} else {
-				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
+				/* GSP-RM's grab waits for the hardware channel to be free. */
+				kms_log_core_chn(dev, "core channel alloc failed", st);
 			}
 		} else {
 			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed\n");
@@ -2717,6 +2736,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		 * behind (SOR still clocking, head raster armed, PUT/GET skew). */
 		pr_info("nvidia_rs_modeset: teardown core put=%u get=0x%08x\n",
 			dev->core_put, readl(dev->disp_bar0 + 0x004U));
+		kms_log_core_chn(dev, "teardown", 0);
 		for (hh = 0; hh < NV_RS_KMS_MAX_HEADS; hh++) {
 			void __iomem *wctrl = dev->disp_bar0 + 0x10000U +
 					      hh * NV_UDISP_CHANNEL_STRIDE;
