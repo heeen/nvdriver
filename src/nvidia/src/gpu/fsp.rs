@@ -182,7 +182,10 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
     wr64(out, 48, libos_dma)
 }
 
-/// Writes `GSP_FMC_BOOT_PARAMS` (R620 / GMCAPI layout, 256 bytes, `gspifpub.h`):
+/// `sizeof(GSP_FMC_BOOT_PARAMS)` on R620 / GMCAPI (`gspifpub.h`).
+pub const FMC_ARGS_GMC_BYTES: usize = 256;
+
+/// Writes `GSP_FMC_BOOT_PARAMS` (R620 / GMCAPI layout, [`FMC_ARGS_GMC_BYTES`], `gspifpub.h`):
 /// includes `magic = 'FMC '` (`0x20434d46`), `size = 256`, `bootGspRmParams` at +64,
 /// `gspRmParams` at +128, and `gspRmMemParams.flushSysmemAddrValLo/Hi` at +192.
 pub fn write_fmc_args_gmc(
@@ -191,7 +194,6 @@ pub fn write_fmc_args_gmc(
     libos_dma: u64,
     sysmem_flush_dma: u64,
 ) -> Result<()> {
-    const FMC_ARGS_GMC_BYTES: usize = 256;
     const MAGIC_FMC: u32 = 0x2043_4d46; // (' ' << 24 | 'C' << 16 | 'M' << 8 | 'F')
     let out = span_mut(out, 0, FMC_ARGS_GMC_BYTES)?;
     zero(out);
