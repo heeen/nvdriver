@@ -1116,13 +1116,16 @@ static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
  * When a bind fails the ContextDma is freed; *freed (if given) says whether RM
  * confirmed it, so the caller can retry the same handle. */
 static bool kms_alloc_bind_ctxdma(struct nv_rs_kms_device *dev, u32 h_ctx, u32 h_mem,
-				  u64 limit, bool *freed)
+				  u64 limit, bool block_linear, bool *freed)
 {
+	/* Stock nvRmAllocAndBindSurfaceDescriptor: NVOS03 HASH_TABLE_DISABLE (29) and the
+	 * surface's PTE_KIND (17:16, 1 = BL, 2 = PITCH) instead of RM guessing from the PTE. */
+	u32 flags = (1U << 29) | ((block_linear ? 1U : 2U) << 16);
 	bool bind_ok = true;
 	u32 h, st;
 
 	st = nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
-					    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, 0, 0, limit);
+					    NV_KMS_H_SUBDEVICE, h_ctx, h_mem, flags, 0, limit);
 	if (st != 0)
 		return kms_fail(false, "ContextDma 0x%x over mem 0x%x: alloc status 0x%x",
 				h_ctx, h_mem, st);
@@ -3393,7 +3396,8 @@ static bool kms_bind_fb_ctxdma(struct nv_rs_kms_device *dev,
 			       u32 h_mem, u32 h_ctx, bool *ctx_freed_out)
 {
 	if (dev->caps.window_channel_class >= 0xc97eU ||
-	    !kms_alloc_bind_ctxdma(dev, h_ctx, h_mem, entry->mem.size - 1, ctx_freed_out))
+	    !kms_alloc_bind_ctxdma(dev, h_ctx, h_mem, entry->mem.size - 1,
+				   entry->mem.block_linear, ctx_freed_out))
 		return false;
 	entry->mem.rm_ctxdma_handle = h_ctx;
 	return true;
@@ -4162,7 +4166,8 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 	{
 		bool freed = true;
 
-		if (!kms_alloc_bind_ctxdma(dev, h_ctx, mem->rm_mem_handle, mem->size - 1, &freed)) {
+		if (!kms_alloc_bind_ctxdma(dev, h_ctx, mem->rm_mem_handle, mem->size - 1,
+					   mem->block_linear, &freed)) {
 			if (!freed)
 				entry->unconfirmed_ctxdma_handle = h_ctx;
 			mutex_unlock(&dev->scanout_bind_lock);
