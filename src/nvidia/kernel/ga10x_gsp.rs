@@ -4370,16 +4370,14 @@ impl Ga10xGsp {
             self.system_info()?;
         }
         let boot_len = self.boot.backing.bytes;
-        let heap = match nv_rs_core::profile::active() {
-            Some(dp) => nv_rs_core::gpu::gsp_boot::FwHeapSizeParams::from_profile(
-                &dp.layout.fw_heap,
-                self.tu_falcons(),
-                false,
-            ),
-            None => nv_rs_core::gpu::gsp_boot::FwHeapSizeParams::stock_580(self.tu_falcons()),
-        };
+        let heap = nv_rs_core::gpu::gsp_boot::FwHeapSizeParams::for_fw_family(self.fw_family);
         self.layout
-            .place_wpr2(boot_len, self.image_len, &heap)
+            .place_wpr2(
+                boot_len,
+                self.image_len,
+                &heap,
+                self.fw_family.scrubber_ucode(),
+            )
             .map_err(fw_errno)?;
         self.note(
             b"WPR2: start, heap, ELF, FRTS\0",

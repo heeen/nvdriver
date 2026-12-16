@@ -1741,19 +1741,18 @@ impl FbLayout {
     /// The WPR2 contents below FRTS for a bootloader of `boot_size` and a GSP-RM image of `elf_size` bytes
     /// (`kgspPopulateWprMeta_TU102` with `_kgspCalculateFwHeapSize` / `kgspGetFwHeapSize_IMPL`).
     ///
-    /// Heap size comes from [`calculate_fw_heap_size`] with `heap` (580 stock via
-    /// [`FwHeapSizeParams::stock_580`], or a driver profile via [`FwHeapSizeParams::from_profile`]),
-    /// then is capped to the VBIOS-scrubbed 256 MiB top-of-FB window the same way stock does when no
-    /// scrubber ucode unlocks the rest (`kgspGetFwHeapSize_IMPL` `maxScrubbedHeapSizeMB`).
+    /// Heap size comes from [`calculate_fw_heap_size`] with `heap` ([`FwHeapSizeParams::for_chip`] /
+    /// [`FwHeapSizeParams::for_fw_family`]). When `scrubber_ucode` is false, the size is capped to the
+    /// VBIOS-scrubbed 256 MiB top-of-FB window (`kgspGetFwHeapSize_IMPL` `maxScrubbedHeapSizeMB`);
+    /// AD102–AD107 set `bScrubberUcodeSupported` and skip that cap.
     pub fn place_wpr2(
         &mut self,
         boot_size: u64,
         elf_size: u64,
         heap: &FwHeapSizeParams,
+        scrubber_ucode: bool,
     ) -> Result<()> {
-        // No baremetal-max clamp here: stock only applies `max_mb` for registry overrides; the
-        // scrubbed-region cap below is the normal-path upper bound (`maxGspFwHeapSizeMB`).
-        let mut size = calculate_fw_heap_size(self.fb_size, heap, u32::MAX);
+        let mut size = calculate_fw_heap_size(self.fb_size, heap);
         self.boot_size = boot_size;
         self.boot_addr = align_down(
             self.frts_addr
@@ -1768,10 +1767,14 @@ impl FbLayout {
                 .ok_or(Error::BadLayout)?,
             0x1_0000,
         );
-        let scrubbed = (256u64 << 20)
-            .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
-            .ok_or(Error::BadLayout)?;
-        size = size.min(align_down(scrubbed, 1 << 20));
+        // PARITY: stock applies the pre-scrubbed 256 MiB window only when
+        // `!bScrubberUcodeSupported` (`kgspGetFwHeapSize_IMPL`).
+        if !scrubber_ucode {
+            let scrubbed = (256u64 << 20)
+                .checked_sub((2 << 20) + align_up(self.fb_size - self.elf_addr, 1 << 20))
+                .ok_or(Error::BadLayout)?;
+            size = size.min(align_down(scrubbed, 1 << 20));
+        }
         self.heap_addr = align_down(
             self.elf_addr.checked_sub(size).ok_or(Error::BadLayout)?,
             0x10_0000,
@@ -4414,7 +4417,7 @@ mod tests {
         l.cap_wpr_end(0x9_fec0_0000);
         assert_eq!((l.frts_addr, l.frts_size), (0x9_fec0_0000, 0));
         assert_eq!((l.vga_addr, l.vga_size), (0x9_fff0_0000, 0x10_0000));
-        l.place_wpr2(0x1000, 0x1d0_eea0, &FwHeapSizeParams::stock_580(true)).unwrap();
+        l.place_wpr2(0x1000, 0x1d0_eea0, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false), false).unwrap();
         assert!(l.boot_addr + l.boot_size <= 0x9_fec0_0000);
         // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
         assert_eq!(l.heap_size, 108 << 20);
@@ -4445,7 +4448,7 @@ mod tests {
         // an 8 GiB TU104 with the VGA workspace at the end of FB and a 30 MB GSP-RM image
         let mut l = fb_layout(8192, 0).unwrap();
         assert_eq!(l.frts_addr, 0x1_ffe0_0000);
-        l.place_wpr2(0x1000, 30_000_000, &FwHeapSizeParams::stock_580(true))
+        l.place_wpr2(0x1000, 30_000_000, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false), false)
             .unwrap();
         assert_eq!((l.boot_addr, l.elf_addr), (0x1_ffdf_f000, 0x1_fe16_0000));
         // 580.178.04: 0 + 8 + 1 + 96 MiB (no ucode reclaim)
@@ -4453,7 +4456,7 @@ mod tests {
         assert_eq!((l.wpr2_addr, l.nonwpr_addr), (0x1_f770_0000, 0x1_f760_0000));
         // a heap that would reach below the scrubbed 256 MiB is cut to fit
         let mut l = fb_layout(8192, 0).unwrap();
-        l.place_wpr2(0x1000, 200 << 20, &FwHeapSizeParams::stock_580(true))
+        l.place_wpr2(0x1000, 200 << 20, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false), false)
             .unwrap();
         assert_eq!(l.heap_size, 51 << 20);
     }
@@ -4476,27 +4479,25 @@ mod tests {
 
         // 580.178.04 / 615.71.09: no ucode reclaim
         assert_eq!(
-            calculate_fw_heap_size(8 << 30, &FwHeapSizeParams::stock_580(true), u32::MAX),
+            calculate_fw_heap_size(8 << 30, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, true, false)),
             105 << 20
         ); // TU104: 0+8+1+96
         assert_eq!(
-            calculate_fw_heap_size(24 << 30, &FwHeapSizeParams::stock_580(false), u32::MAX),
+            calculate_fw_heap_size(24 << 30, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false)),
             129 << 20
         ); // AD102: 22+8+3+96
         let p615 = profile(b"615.71.09");
         assert_eq!(
             calculate_fw_heap_size(
                 8 << 30,
-                &FwHeapSizeParams::from_profile(&p615.layout.fw_heap, true, false),
-                u32::MAX
+                &FwHeapSizeParams::from_profile(&p615.layout.fw_heap, true, false)
             ),
             105 << 20
         );
         assert_eq!(
             calculate_fw_heap_size(
                 24 << 30,
-                &FwHeapSizeParams::from_profile(&p615.layout.fw_heap, false, false),
-                u32::MAX
+                &FwHeapSizeParams::from_profile(&p615.layout.fw_heap, false, false)
             ),
             129 << 20
         );
@@ -4507,8 +4508,7 @@ mod tests {
             assert_eq!(
                 calculate_fw_heap_size(
                     8 << 30,
-                    &FwHeapSizeParams::from_profile(&dp.layout.fw_heap, true, false),
-                    u32::MAX
+                    &FwHeapSizeParams::from_profile(&dp.layout.fw_heap, true, false)
                 ),
                 112 << 20,
                 "TU104 8 GiB"
@@ -4516,8 +4516,7 @@ mod tests {
             assert_eq!(
                 calculate_fw_heap_size(
                     24 << 30,
-                    &FwHeapSizeParams::from_profile(&dp.layout.fw_heap, false, false),
-                    u32::MAX
+                    &FwHeapSizeParams::from_profile(&dp.layout.fw_heap, false, false)
                 ),
                 169 << 20,
                 "AD102 24 GiB"
@@ -4533,12 +4532,15 @@ mod tests {
             client_alloc: (48 << 10) * 2048,
             ucode_reclaim: 200 << 20,
             min_mb: 28,
-            max_mb: 256,
         };
-        let uncapped = calculate_fw_heap_size(8 << 30, &huge, u32::MAX);
-        l.place_wpr2(0x1000, 30_000_000, &huge).unwrap();
+        let uncapped = calculate_fw_heap_size(8 << 30, &huge);
+        l.place_wpr2(0x1000, 30_000_000, &huge, false).unwrap();
         assert!(l.heap_size < uncapped); // scrubbed window cut the 305 MiB ask
         assert!(l.heap_size <= 256 << 20);
+        // PARITY: AD10x scrubber ucode unlocks the rest of FB — no 256 MiB cap.
+        let mut ada = fb_layout(8192, 0).unwrap();
+        ada.place_wpr2(0x1000, 30_000_000, &huge, true).unwrap();
+        assert_eq!(ada.heap_size, uncapped & !0xf_ffff); // 1 MiB-aligned as place_wpr2 stores
     }
 
     #[test]
@@ -4570,7 +4572,7 @@ mod tests {
         let mut l = fb_layout(24576, 1).unwrap();
         assert_eq!((l.vga_addr, l.vga_size), (0x5_fff0_0000, 0x10_0000));
         assert_eq!(l.frts_addr, 0x5_ffe0_0000);
-        l.place_wpr2(0x6000, 74_985_472, &FwHeapSizeParams::stock_580(false)).unwrap();
+        l.place_wpr2(0x6000, 74_985_472, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false), false).unwrap();
         assert_eq!(l.boot_addr, 0x5_ffdf_a000);
         assert_eq!(l.elf_addr, 0x5_fb67_0000);
         assert_eq!((l.heap_addr, l.heap_size), (0x5_f350_0000, 0x810_0000));
@@ -4906,7 +4908,7 @@ mod tests {
             assert_eq!(layout.fb_size, u64::from(mb) << 20);
             assert_eq!(layout.frts_size, if has_frts { 0x10_0000 } else { 0 });
             let libos2 = mb == 22_528;
-            layout.place_wpr2(64 << 10, 64 << 20, &FwHeapSizeParams::stock_580(libos2)).unwrap();
+            layout.place_wpr2(64 << 10, 64 << 20, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, libos2, false), false).unwrap();
             assert!(layout.wpr2_addr < layout.fb_size);
             assert!(layout.wpr2_addr + layout.wpr2_size <= layout.fb_size);
             assert!(layout.heap_size >= if libos2 { 64 << 20 } else { 128 << 20 });
@@ -4915,7 +4917,7 @@ mod tests {
         // Verify clamping a 64 GiB CMP 170HX down to 40 GiB (40960 MiB) keeps WPR2 at
         // physical 64 GiB top-of-VRAM while restricting client_last to 40 GiB.
         let mut phys = fb_layout_for_family(65_536, 1, false).unwrap();
-        phys.place_wpr2(64 << 10, 64 << 20, &FwHeapSizeParams::stock_580(false)).unwrap();
+        phys.place_wpr2(64 << 10, 64 << 20, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false), false).unwrap();
         let heap_base = 0x20_0000u64;
         let natural_last = phys.nonwpr_addr - 1;
         let clamped_last =
@@ -6406,7 +6408,7 @@ mod tests {
         assert_eq!(l.frts_addr, l.vga_addr - 0x10_0000);
 
         let boot_len = gsp_ucode::bootloader_for(family).unwrap().image.len() as u64;
-        l.place_wpr2(boot_len, 74_985_472, &FwHeapSizeParams::stock_580(false)).unwrap();
+        l.place_wpr2(boot_len, 74_985_472, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false), false).unwrap();
         assert!(l.nonwpr_addr < l.wpr2_addr);
         assert!(l.wpr2_addr < l.heap_addr);
         assert!(l.heap_addr + l.heap_size <= l.elf_addr);
@@ -6418,7 +6420,7 @@ mod tests {
 
         // 4092 MiB usable FB variant (NV_USABLE_FB_SIZE_IN_MB trimmed by 4 MiB).
         let mut l_trim = fb_layout_for_family(4092, 0, true).unwrap();
-        l_trim.place_wpr2(boot_len, 74_985_472, &FwHeapSizeParams::stock_580(false)).unwrap();
+        l_trim.place_wpr2(boot_len, 74_985_472, &FwHeapSizeParams::from_profile(&crate::profile::R580_FW_HEAP, false, false), false).unwrap();
         assert_eq!(l_trim.fb_size, 4092u64 << 20);
         assert!(l_trim.nonwpr_addr > (3500u64 << 20));
 
