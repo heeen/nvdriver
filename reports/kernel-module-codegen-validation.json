@@ -23,7 +23,7 @@
   },
   "largest_conservative_function_stack_bytes": 1016,
   "ibt_gate_enforced": false,
-  "functions_without_endbr": 8712,
+  "functions_without_endbr": 8704,
   "endbr64_at_every_function_entry_informational": false,
   "data_relocations_to_code": 980,
   "data_relocation_targets_without_endbr": 980,
@@ -32,8 +32,8 @@
   "ambiguous_truncated_names": 0,
   "unattributable_duplicate_names": 2,
   "elf_machine": "Advanced Micro Devices X86-64",
-  "object_sha256": "768d17a960f3ea1cae53d325f1d28b69a791cfec89cf61f193a0a16c689dfd7c",
-  "module_sha256": "a65174db72ba7d30b85c5bc2f58510af90f7d8554c938f0ce577293c2ac5bec4",
+  "object_sha256": "eef50a7f8ce7c3797d03ab1c5b85bf9aade255bad139d58e2700a60d1c3c40f4",
+  "module_sha256": "666d48658ac31d74b178e8765dbccefb2b9c2f1fbb4c92e86c8b88bc6493d22b",
   "undefined_kernel_symbols": [
     "bfd plugin: LLVM gold plugin has failed to create LTO module: Invalid record"
   ],

@@ -590,6 +590,13 @@ static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
  * GEM / PRIME / DMA-BUF / mmap Operations
  * ========================================================================= */
 
+/* Vidmem has no BAR1 address until the CPU maps it (kms_map_bar1 in nvidia_rs_modeset). */
+static bool nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_memory *mem)
+{
+	return mem && mem->is_vidmem && nv_dev && nv_dev->kms_dev &&
+	       nv_kms.map_bar1(nv_dev->kms_dev, mem) == 0;
+}
+
 static void nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
 {
 	struct nv_rs_gem_object *nv_gem =
@@ -630,8 +637,7 @@ static void nv_rs_gem_attach_bar1_revoker_fn(
 	struct nv_rs_gem_object *nv_gem,
 	void (*revoke_fn)(struct nv_rs_kms_bar1_revoker *))
 {
-	if (!nv_gem || !nv_gem->kms_mem ||
-	    !(nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys))
+	if (!nv_gem || !nv_gem->kms_mem || !nv_gem->kms_mem->is_vidmem)
 		return;
 	INIT_LIST_HEAD(&nv_gem->bar1_revoker.link);
 	nv_gem->bar1_revoker.revoke = revoke_fn;
@@ -743,7 +749,7 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
 		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 
-		if (mem->is_vidmem && mem->bar1_phys) {
+		if (mem->is_vidmem) {
 			/* Linux dma_buf_vmap() has no kernel-level revocation callback, so
 			 * disallow direct BAR1 kernel vmaps for both static and dynamic BAR1
 			 * to prevent unrevocable ioremap pointers from outliving GPU removal
@@ -872,7 +878,9 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
 		if (!nv_gem->kms_mem)
 			return -EINVAL;
-		if (nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys) {
+		if (nv_gem->kms_mem->is_vidmem && !nv_rs_kms_mem_bar1(nv_gem->nv_dev, nv_gem->kms_mem))
+			return -ENOMEM;
+		if (nv_gem->kms_mem->is_vidmem) {
 			unsigned long node_start = drm_vma_node_start(&obj->vma_node);
 			unsigned long rel_pgoff;
 			unsigned long size = vma->vm_end - vma->vm_start;
@@ -2418,7 +2426,12 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	nv_gem->kind = NV_RS_GEM_PRIME_FENCE_CTX;
 	nv_gem->kms_mem = mem;
 
-	if (mem->is_vidmem && mem->bar1_phys) {
+	if (mem->is_vidmem && !nv_rs_kms_mem_bar1(nv_dev, mem)) {
+		kfree(nv_gem);
+		ret = -ENOMEM;
+		goto err_free_mem;
+	}
+	if (mem->is_vidmem) {
 		void __iomem *io;
 
 		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_prime_fence_revoke_bar1);
