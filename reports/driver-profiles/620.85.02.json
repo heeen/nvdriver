@@ -28,6 +28,54 @@
   },
   {
    "section": "data",
+   "id": "data:layout.fw_heap.libos2_min_mb",
+   "text": "`layout.fw_heap.libos2_min_mb`: 64 -> 28",
+   "blocking": false,
+   "detail": "",
+   "evidence": "1db7070abcb2642d"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.libos3_baremetal_max_mb",
+   "text": "`layout.fw_heap.libos3_baremetal_max_mb`: 280 -> 265",
+   "blocking": false,
+   "detail": "",
+   "evidence": "87089ba7ae5ae794"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.libos3_baremetal_min_mb",
+   "text": "`layout.fw_heap.libos3_baremetal_min_mb`: 88 -> 37",
+   "blocking": false,
+   "detail": "",
+   "evidence": "faa2852f44842530"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.os_size_libos3_baremetal",
+   "text": "`layout.fw_heap.os_size_libos3_baremetal`: 23068672 -> 7340032",
+   "blocking": false,
+   "detail": "",
+   "evidence": "5c7b3fbc918d2cde"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.ucode_reclaim_ga10x",
+   "text": "`layout.fw_heap.ucode_reclaim_ga10x`: 0 -> 57671680",
+   "blocking": false,
+   "detail": "",
+   "evidence": "e248af217649d571"
+  },
+  {
+   "section": "data",
+   "id": "data:layout.fw_heap.ucode_reclaim_tu10x",
+   "text": "`layout.fw_heap.ucode_reclaim_tu10x`: 0 -> 7340032",
+   "blocking": false,
+   "detail": "",
+   "evidence": "354f34ee0bbba105"
+  },
+  {
+   "section": "data",
    "id": "data:layout.queue.status_queue_bytes",
    "text": "`layout.queue.status_queue_bytes`: 262144 -> 524288",
    "blocking": false,

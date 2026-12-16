@@ -55,6 +55,20 @@ pub static PROFILE: DriverProfile = DriverProfile {
         tu_booters: Some(crate::gpu::gsp_image::GspFwRelease::V580_196_07),
     },
     layout: Layout {
+        fw_heap: FwHeap {
+            base_rm_size_gh100: 0x1200000,
+            base_rm_size_tu10x: 0x800000,
+            client_alloc_size: 0x6000000,
+            libos2_max_mb: 0x100,
+            libos2_min_mb: 0x1c,
+            libos3_baremetal_max_mb: 0x109,
+            libos3_baremetal_min_mb: 0x25,
+            os_size_libos2: 0x0,
+            os_size_libos3_baremetal: 0x700000,
+            size_per_gb: 0x18000,
+            ucode_reclaim_ga10x: 0x3700000,
+            ucode_reclaim_tu10x: 0x700000,
+        },
         gmc: Gmc {
             err_internal_rm_error: 0x9e,
             err_invalid_command_id: 0x92,

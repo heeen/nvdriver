@@ -1,0 +1,145 @@
+"""tools/bootdump_diff.py on synthetic captures (no hardware, no real dmesg).
+
+Two captures that differ in one size field (WPRMETA sizeOfRadix3Elf) and one address
+field (WPRMETA sysmemAddrOfRadix3Elf, GSPARGS sharedMemPhysAddr, LIBOSARGS pa): the diff
+must mark the address fields as `addr` without counting them, and report the size field
+as DIFF.
+"""
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parents[2] / "tools" / "bootdump_diff.py"
+sys.path.insert(0, str(TOOL.parent))
+import bootdump_diff  # noqa: E402
+
+
+def put(buf, off, value, size=8):
+    buf[off:off + size] = value.to_bytes(size, "little")
+
+
+def wprmeta(radix3_addr, radix3_size):
+    b = bytearray(256)
+    put(b, 0, 0xdc3aae21371a60b3)
+    put(b, 8, 1)
+    put(b, 16, radix3_addr)
+    put(b, 24, radix3_size)
+    put(b, 160, 0x100000)
+    return b
+
+
+def gspargs(shared_pa):
+    b = bytearray(200)
+    put(b, 0, 0x4d, 4)
+    put(b, 4, 200, 2)
+    put(b, 16 + 8, shared_pa)
+    put(b, 16 + 16, 0x1000)
+    put(b, 16 + 24, 0x41000)
+    put(b, 16 + 52, 0x40, 4)
+    return b
+
+
+def libosargs(pa):
+    b = bytearray(32 * 3)  # two entries and the zero terminator
+    b[0:8] = b"LOGINIT\0"
+    put(b, 8, pa)
+    put(b, 16, 0x10000)
+    b[24] = 1
+    b[25] = 2
+    b[32:40] = b"LOGINTR\0"
+    put(b, 40, pa + 0x10000)
+    put(b, 48, 0x10000)
+    return b
+
+
+def blob_lines(prefix, tag, data, stamp):
+    return ["[%9.6f] %s %s %d %s" % (stamp + i / 1e6, prefix, tag, off,
+                                     " ".join("%02x" % v for v in data[off:off + 16]))
+            for i, off in enumerate(range(0, len(data), 16))]
+
+
+def capture(prefix, radix3_addr, radix3_size, shared_pa, libos_pa):
+    lines = ["[    0.000001] unrelated kernel line"]
+    lines += blob_lines(prefix, "WPRMETA", wprmeta(radix3_addr, radix3_size), 10.0)
+    lines += blob_lines(prefix, "GSPARGS", gspargs(shared_pa), 10.1)
+    lines += blob_lines(prefix, "LIBOSARGS", libosargs(libos_pa), 10.2)
+    lines += ["[   10.300000] %s LIBOSARGS.count = 0x2" % prefix,
+              "[   10.300001] %s LIBOSLOG idx=0 id8=0x0 size=0x10 pa=0x0" % prefix]
+    return "\n".join(lines) + "\n"
+
+
+class BootdumpDiffTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.stock = Path(self.tmp.name) / "stock.txt"
+        self.ours = Path(self.tmp.name) / "ours.txt"
+        self.stock.write_text(capture("NVRS-STOCKDUMP", 0x1000, 0x2000, 0xaa000, 0xbb000))
+        self.ours.write_text(capture("NVRS-OURDUMP", 0x9000, 0x2400, 0xcc000, 0xdd000))
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, str(TOOL), *args],
+                              capture_output=True, text=True, timeout=60)
+
+    def line(self, out, name):
+        hits = [ln for ln in out.splitlines() if " %s " % name in ln]
+        self.assertTrue(hits, "no line for %s in:\n%s" % (name, out))
+        return hits[0]
+
+    def test_marks_addr_and_reports_size_mismatch(self):
+        r = self.run_tool(str(self.stock), str(self.ours))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        print(out)  # shown with `pytest -s`
+        addr = self.line(out, "sysmemAddrOfRadix3Elf")
+        self.assertIn("addr (differs, expected)", addr)
+        self.assertIn("0x0000000000001000", addr)
+        self.assertIn("0x0000000000009000", addr)
+        size = self.line(out, "sizeOfRadix3Elf")
+        self.assertIn("DIFF", size)
+        self.assertIn("0x0000000000002000", size)
+        self.assertIn("0x0000000000002400", size)
+        self.assertIn("addr (differs, expected)", self.line(out, "msgq.sharedMemPhysAddr"))
+        self.assertIn("match", self.line(out, "frtsSize"))
+        self.assertIn("match", self.line(out, "msgq.pageTableEntryCount"))
+        # Both LIBOS entries are found, the pa differs as an address, ids are shown as text.
+        self.assertIn("entry count: 2 (match)", out)
+        self.assertIn('"LOGINIT"', out)
+        self.assertIn("summary: ", out)
+        self.assertIn("1 DIFF", out)
+        self.assertIn("0 missing", out)
+
+    def test_identical_captures_have_no_diff(self):
+        self.ours.write_text(capture("NVRS-OURDUMP", 0x1000, 0x2000, 0xaa000, 0xbb000))
+        r = self.run_tool(str(self.stock), str(self.ours), "--scalars")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("0 addr differences (expected), 0 DIFF, 0 missing", r.stdout)
+        self.assertIn("LIBOSARGS.count", r.stdout)
+
+    def test_custom_prefix_and_missing_tag(self):
+        text = self.ours.read_text().replace("NVRS-OURDUMP", "X-DUMP")
+        text = "\n".join(ln for ln in text.splitlines() if " GSPARGS " not in ln) + "\n"
+        self.ours.write_text(text)
+        r = self.run_tool(str(self.stock), str(self.ours), "--prefix-ours", "X-DUMP")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ours: tag GSPARGS not found", r.stdout)
+        self.assertIn("MISSING", r.stdout)
+
+    def test_bad_arguments_and_unreadable_file(self):
+        self.assertEqual(self.run_tool(str(self.stock)).returncode, 2)
+        r = self.run_tool(str(self.stock), str(Path(self.tmp.name) / "nope.txt"))
+        self.assertEqual(r.returncode, 2)
+
+    def test_last_dump_of_a_tag_wins(self):
+        first = blob_lines("P", "WPRMETA", wprmeta(0x1, 0x2), 1.0)
+        second = blob_lines("P", "WPRMETA", wprmeta(0x5, 0x6), 2.0)
+        dump = bootdump_diff.parse_dump(first + second, "P")
+        data = dump.blob("WPRMETA")
+        self.assertEqual(len(data), 256)
+        self.assertEqual(bootdump_diff.render(data[24:32]), "0x0000000000000006")
+
+
+if __name__ == "__main__":
+    unittest.main()

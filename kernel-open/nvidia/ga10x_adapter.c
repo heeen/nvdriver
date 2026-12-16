@@ -42,6 +42,60 @@ static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
 
+/* Off by default: NVRS-OURDUMP lines matching stock NVRS-STOCKDUMP (BRIEF8 Round 6). */
+static bool gsp_boot_dump;
+module_param(gsp_boot_dump, bool, 0444);
+MODULE_PARM_DESC(gsp_boot_dump,
+                 "Dump GMCAPI GSP-RM boot inputs as NVRS-OURDUMP lines (default: off)");
+
+bool nv_rs_gsp_boot_dump_enabled(void);
+bool nv_rs_gsp_boot_dump_enabled(void)
+{
+    return gsp_boot_dump;
+}
+
+/* Rate-unlimited; same line shapes as stock NVRS-STOCKDUMP for tools/bootdump_diff.py. */
+void nv_rs_boot_dump_scalar(const char *tag, u64 value);
+void nv_rs_boot_dump_scalar(const char *tag, u64 value)
+{
+    pr_info("NVRS-OURDUMP %s = 0x%llx\n", tag ? tag : "", (unsigned long long)value);
+}
+
+void nv_rs_boot_dump_bytes(const char *tag, const u8 *buf, u32 size);
+void nv_rs_boot_dump_bytes(const char *tag, const u8 *buf, u32 size)
+{
+    u32 off;
+
+    if (!buf || !size) {
+        pr_info("NVRS-OURDUMP %s <null-or-empty>\n", tag ? tag : "");
+        return;
+    }
+    for (off = 0; off < size; off += 16) {
+        u32 n = size - off;
+        u8 b[16];
+        u32 i;
+
+        if (n > 16)
+            n = 16;
+        for (i = 0; i < 16; i++)
+            b[i] = (i < n) ? buf[off + i] : 0;
+        pr_info("NVRS-OURDUMP %s %u "
+                "%02x %02x %02x %02x %02x %02x %02x %02x "
+                "%02x %02x %02x %02x %02x %02x %02x %02x\n",
+                tag ? tag : "", off,
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    }
+}
+
+void nv_rs_boot_dump_liboslog(u32 idx, u64 id8, u64 size, u64 pa);
+void nv_rs_boot_dump_liboslog(u32 idx, u64 id8, u64 size, u64 pa)
+{
+    pr_info("NVRS-OURDUMP LIBOSLOG idx=%u id8=0x%llx size=0x%llx pa=0x%llx\n",
+            idx, (unsigned long long)id8, (unsigned long long)size,
+            (unsigned long long)pa);
+}
+
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
 MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178.04, default); a release with a "

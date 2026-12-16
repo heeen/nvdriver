@@ -125,6 +125,17 @@ FACTS = {
     "wpr.pagingConfig": "offsetof(GspFwWprMeta, pagingConfig)",
     "wpr.flags": "offsetof(GspFwWprMeta, flags)",
     "GSP_FW_WPR_META_REVISION": "GSP_FW_WPR_META_REVISION",
+    # GSP-RM WPR heap sizing (gsp_fw_heap.h / _kgspCalculateFwHeapSize)
+    "heap.OS_SIZE_LIBOS2": "GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS2",
+    "heap.OS_SIZE_LIBOS3_BAREMETAL": "GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS3_BAREMETAL",
+    "heap.BASE_RM_SIZE_TU10X": "GSP_FW_HEAP_PARAM_BASE_RM_SIZE_TU10X",
+    "heap.BASE_RM_SIZE_GH100": "GSP_FW_HEAP_PARAM_BASE_RM_SIZE_GH100",
+    "heap.SIZE_PER_GB": "GSP_FW_HEAP_PARAM_SIZE_PER_GB",
+    "heap.CLIENT_ALLOC_SIZE": "GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE",
+    "heap.LIBOS2_MIN_MB": "GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS2_MIN_MB",
+    "heap.LIBOS2_MAX_MB": "GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS2_MAX_MB",
+    "heap.LIBOS3_BAREMETAL_MIN_MB": "GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS3_BAREMETAL_MIN_MB",
+    "heap.LIBOS3_BAREMETAL_MAX_MB": "GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS3_BAREMETAL_MAX_MB",
     # GspStaticConfigInfo (gsp_static_config.h): the fields the GA10x path reads
     "static.sizeof": "sizeof(GspStaticConfigInfo)",
     "static.gidInfo": "offsetof(GspStaticConfigInfo, gidInfo)",
@@ -261,7 +272,7 @@ EXTRA_HEADERS = (
     "gpu/gsp/gsp_static_config.h", "gmcapi/gmcapi_base.h", "gmcapi/gmcapi_gsp.h", "mctp_format.h",
     "nvdm_format.h", "vgpu/rpc_global_enums.h", "gpu/mem_mgr/rm_page_size.h", "rmgspseq.h",
     "ctrl/ctrl2080.h", "ctrl/ctrl0080.h", "gpu/fifo/engine_info.h", "alloc/alloc_channel.h", "class/cla06c.h",
-    "class/cl00de.h", "nvrm_registry.h",
+    "class/cl00de.h", "nvrm_registry.h", "gpu/gsp/gsp_fw_heap.h",
 )
 
 # profile field (`DriverProfile` path in src/nvidia/src/profile.rs) -> header fact
@@ -331,6 +342,17 @@ PROFILE_FACTS = {
     "rusd.poll_interval_default_ms": "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT",
     "rusd.poll_interval_tesla_ms": "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_TESLA",
     "rusd.poll_interval_min_ms": "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MIN",
+    # `_kgspCalculateFwHeapSize` inputs (gsp_fw_heap.h); chip HAL picks carveout/base/reclaim/min
+    "layout.fw_heap.os_size_libos2": "heap.OS_SIZE_LIBOS2",
+    "layout.fw_heap.os_size_libos3_baremetal": "heap.OS_SIZE_LIBOS3_BAREMETAL",
+    "layout.fw_heap.base_rm_size_tu10x": "heap.BASE_RM_SIZE_TU10X",
+    "layout.fw_heap.base_rm_size_gh100": "heap.BASE_RM_SIZE_GH100",
+    "layout.fw_heap.size_per_gb": "heap.SIZE_PER_GB",
+    "layout.fw_heap.client_alloc_size": "heap.CLIENT_ALLOC_SIZE",
+    "layout.fw_heap.libos2_min_mb": "heap.LIBOS2_MIN_MB",
+    "layout.fw_heap.libos2_max_mb": "heap.LIBOS2_MAX_MB",
+    "layout.fw_heap.libos3_baremetal_min_mb": "heap.LIBOS3_BAREMETAL_MIN_MB",
+    "layout.fw_heap.libos3_baremetal_max_mb": "heap.LIBOS3_BAREMETAL_MAX_MB",
 }
 
 # Values that are local to a .c function (or a registry default), read from the source text:
@@ -359,6 +381,23 @@ PROFILE_SOURCE_FACTS_IF_USED = {
         rf"\b(?:NV_GPU_)?DEFAULT_TIMEOUT_US_{name}\b")
     for name in ("VGPU", "GRAPHICS_MODE", "COMPUTE_MODE")
 }
+# MiB numbers from `(N << 20)` reclaim macros (620.73.04+); 0 when the release has no ucode-reclaim term
+PROFILE_SOURCE_FACTS_IF_USED.update({
+    "layout.fw_heap.ucode_reclaim_tu10x_mb": (
+        "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
+        r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_TU10X\s+\((\d+)\s*<<\s*20\)", 10,
+        "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+        r"\bfwHeapParamUcodeReclaim\b",
+        r"\bfwHeapParamUcodeReclaim\b|UCODE_RECLAIM",
+    ),
+    "layout.fw_heap.ucode_reclaim_ga10x_mb": (
+        "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
+        r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_GA10X\s+\((\d+)\s*<<\s*20\)", 10,
+        "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+        r"\bfwHeapParamUcodeReclaim\b",
+        r"\bfwHeapParamUcodeReclaim\b|UCODE_RECLAIM",
+    ),
+})
 # Values written as an expression in a .c function: profile field -> (file under the tree root, regex that must
 # match, expression over the header facts)
 PROFILE_SOURCE_EXPR = {
@@ -423,6 +462,15 @@ def profile_values(root: Path, facts: dict) -> tuple:
         else:
             missing[field] = (f"{rel}: /{pattern}/ matches {n} times" if n
                               else f"{rel}: /{pattern}/ not found (the expression changed)")
+    # reclaim macros are captured as MiB; the profile stores bytes (same unit as the other size fields)
+    for mb_field, byte_field in (
+        ("layout.fw_heap.ucode_reclaim_tu10x_mb", "layout.fw_heap.ucode_reclaim_tu10x"),
+        ("layout.fw_heap.ucode_reclaim_ga10x_mb", "layout.fw_heap.ucode_reclaim_ga10x"),
+    ):
+        if mb_field in values:
+            values[byte_field] = int(values.pop(mb_field)) << 20
+        elif mb_field in missing:
+            missing[byte_field] = missing.pop(mb_field)
     return values, missing
 
 

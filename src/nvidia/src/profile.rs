@@ -112,6 +112,27 @@ pub struct Layout {
     pub gmc: Gmc,
     pub hs: HsParams,
     pub rm: RmLayout,
+    /// `_kgspCalculateFwHeapSize` inputs from `gsp_fw_heap.h` (carveout / base / reclaim / min-max).
+    pub fw_heap: FwHeap,
+}
+
+/// GSP-RM WPR heap sizing macros of one release (`gsp_fw_heap.h` / `fwHeapParam*`).
+///
+/// Chip HAL picks among these: LibOS2 (TU/GA100) vs LibOS3 carveout and min, TU10x vs GH100 base,
+/// TU10x vs GA10x ucode reclaim (0 when the release has no reclaim term, e.g. 615.71.09).
+pub struct FwHeap {
+    pub os_size_libos2: u32,
+    pub os_size_libos3_baremetal: u32,
+    pub base_rm_size_tu10x: u32,
+    pub base_rm_size_gh100: u32,
+    pub size_per_gb: u32,
+    pub client_alloc_size: u32,
+    pub ucode_reclaim_tu10x: u32,
+    pub ucode_reclaim_ga10x: u32,
+    pub libos2_min_mb: u32,
+    pub libos2_max_mb: u32,
+    pub libos3_baremetal_min_mb: u32,
+    pub libos3_baremetal_max_mb: u32,
 }
 
 /// The GSP message queues (`message_queue_cpu.c` `GspMsgQueuesInit`).
