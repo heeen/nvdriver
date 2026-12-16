@@ -24,7 +24,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::gpu::class_list_gmc::Eng;
-use crate::gpu::gsp_image::FirmwareContainer;
+use crate::gpu::gsp_image::{FirmwareContainer, GspFwRelease};
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::abi::Identity;
 use crate::rmapi::control_table::ControlMethod;
@@ -90,10 +90,10 @@ pub struct Firmware {
     pub ga10x: FirmwareSet,
     pub gsp_fmc_gb20x: &'static [u8],
     pub gsp_bootloader_gb20x: &'static [u8],
-    /// The release's TU102/TU116 Booter Load and Unload (`g_bindata_kgspGetBinArchiveBooter*Ucode_TU1*.c`) are the
-    /// bundled 580.178.04 images (`gsp_ucode::BOOTER_*_TU1*`), which the Turing boot runs: without it a Turing GPU
-    /// cannot boot the release (`tools/extract_gsp_bindata.py::turing_booters_bundled`).
-    pub tu_booters_bundled: bool,
+    /// Bundled Booter set ([`GspFwRelease`]) whose TU102/TU116 Load/Unload equal this release's OGKM images
+    /// (sha256 match over the four packed Booters; `tools/extract_gsp_bindata.py::turing_booters_match`).
+    /// `None` → a Turing GPU cannot boot the profile.
+    pub tu_booters: Option<GspFwRelease>,
 }
 
 impl Firmware {

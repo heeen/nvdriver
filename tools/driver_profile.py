@@ -545,7 +545,8 @@ def cmd_add(args) -> int:
                 "(AGENTS.md section 1) and extend tools/gmc_facts.py")
         (out / "facts.json").write_text(json.dumps({
             "facts": facts, "profile": values, "identity": gmc_facts.identity(tree),
-            "tu_booters_bundled": extract_gsp_bindata.turing_booters_bundled(tree),
+            # Bundled GspFwRelease dir whose Turing Booters equal this OGKM's (sha256), or null.
+            "tu_booters": extract_gsp_bindata.turing_booters_match(tree),
             "invariant_diffs": gmc_facts.check_invariants(facts)}, indent=1, sort_keys=True) + "\n")
         print("  GMCAPI keys, engine map, command table")
         keys = gmc_keys.extract(tree)
@@ -987,6 +988,14 @@ def review_closes(version: str, it: dict) -> bool:
     return True
 
 
+def rust_tu_booters(match) -> str:
+    """`Option<GspFwRelease>` for the bundled Booter set `match` names (`580.178.04`), or `None`."""
+    if not match:
+        return "None"
+    variant = "V" + match.replace(".", "_")
+    return f"Some(crate::gpu::gsp_image::GspFwRelease::{variant})"
+
+
 def render_profile(version: str) -> str:
     facts = load(version, "facts.json")
     uvm = load(version, "uvm.json")
@@ -1035,7 +1044,7 @@ def render_profile(version: str) -> str:
     # GB20x FSP/FMC names live under nvidia/gb202/gsp/; only 620.73.04 ships that path today.
     lines += [f"        gsp_fmc_gb20x: {rust_bytes(f'nvidia/gb202/gsp/fmc-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
               f"        gsp_bootloader_gb20x: {rust_bytes(f'nvidia/gb202/gsp/bootloader-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
-              f"        tu_booters_bundled: {str(facts['tu_booters_bundled']).lower()},",
+              f"        tu_booters: {rust_tu_booters(facts.get('tu_booters'))},",
               "    },",
               "    layout: Layout {"]
     lines += render_struct("layout", values["layout"], 8)

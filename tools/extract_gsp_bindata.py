@@ -7,11 +7,14 @@ signatures (the layout nouveau and linux-firmware use, and ga10x_gsp::parse_boot
 instead of writing; the GA102 images already in the tree reproduce byte for byte.
 
 The images in ucode/ come from tag 580.178.04. --release 580.196.07 writes the Booters of a checkout of that tag
-into ucode/580.196.07/ (its bootloaders are byte-identical to 580.178.04's, so they are not duplicated).
+into ucode/580.196.07/ (its bootloaders are byte-identical to 580.178.04's, so they are not duplicated). A later
+OGKM release whose Turing Booters equal a bundled set is admitted by content match (sha256), not by copying the
+same bytes under ucode/<release>/.
 
     python3 tools/extract_gsp_bindata.py --ogkm ~/open-gpu-kernel-modules [--release 580.196.07] [--check]
 """
 import argparse
+import hashlib
 import pathlib
 import re
 import struct
@@ -27,6 +30,8 @@ BOOTERS = {
     "booter_load_tu116.bin": "BooterLoadUcode_TU116",
     "booter_unload_tu116.bin": "BooterUnloadUcode_TU116",
 }
+# Turing Booter Load/Unload only: the profile gate keys on these four.
+TURING_BOOTERS = tuple(name for name in BOOTERS if "_tu1" in name)
 # a label's array: NvU8 bytes (580), or 8-byte aligned NvU64 words (615 on) whose stored length is the compressed
 # size, or for an uncompressed label the data size
 ENTRY = re.compile(
@@ -49,14 +54,6 @@ def labels(path):
     return out
 
 
-def turing_booters_bundled(ogkm) -> bool:
-    """Whether the TU102 and TU116 Booter Load/Unload of an open-gpu-kernel-modules checkout are the bundled
-    580.178.04 images in ucode/ (the Turing boot of a driver profile runs those)."""
-    gen = pathlib.Path(ogkm) / "src/nvidia/generated"
-    return all((UCODE / name).read_bytes() == booter(gen / f"g_bindata_kgspGetBinArchive{src}.c")
-               for name, src in BOOTERS.items() if "_tu1" in name)
-
-
 def booter(path):
     b = labels(path)
     sig = b["BINDATA_LABEL_SIG_PROD"]
@@ -71,6 +68,51 @@ def booter(path):
     size = o + len(image)
     hdr = struct.pack("<6I", 0x10DE, 1, (size + 0xFF) & ~0xFF, 0x18, o, len(image))
     return hdr + hs + sig + b"".join(tail) + image
+
+
+def _turing_set_sha256(files: dict) -> str:
+    """Stable digest of the four Turing Booter images (name + bytes, sorted by name)."""
+    h = hashlib.sha256()
+    for name in sorted(TURING_BOOTERS):
+        h.update(name.encode())
+        h.update(files[name])
+    return h.hexdigest()
+
+
+def bundled_turing_booter_sets():
+    """Yield `(GspFwRelease dir name, {name: bytes})` for each bundled Turing Booter set.
+
+    Root `ucode/` is 580.178.04; each `ucode/<ver>/` that holds all four Turing Booters is that release's set.
+    """
+    root = {name: (UCODE / name).read_bytes() for name in TURING_BOOTERS}
+    yield "580.178.04", root
+    for d in sorted(p for p in UCODE.iterdir() if p.is_dir()):
+        if not all((d / name).is_file() for name in TURING_BOOTERS):
+            continue
+        yield d.name, {name: (d / name).read_bytes() for name in TURING_BOOTERS}
+
+
+def ogkm_turing_booters(ogkm) -> dict:
+    """TU102/TU116 Booter Load/Unload packed images from an open-gpu-kernel-modules checkout."""
+    gen = pathlib.Path(ogkm) / "src/nvidia/generated"
+    return {
+        name: booter(gen / f"g_bindata_kgspGetBinArchive{BOOTERS[name]}.c")
+        for name in TURING_BOOTERS
+    }
+
+
+def turing_booters_match(ogkm) -> str | None:
+    """Bundled set (`GspFwRelease` dir) whose Turing Booters equal `ogkm`'s (sha256), or None."""
+    target = _turing_set_sha256(ogkm_turing_booters(ogkm))
+    for ver, files in bundled_turing_booter_sets():
+        if _turing_set_sha256(files) == target:
+            return ver
+    return None
+
+
+def turing_booters_bundled(ogkm) -> bool:
+    """Whether the TU102/TU116 Booter Load/Unload of an OGKM checkout match some bundled set."""
+    return turing_booters_match(ogkm) is not None
 
 
 def main():

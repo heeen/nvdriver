@@ -18,11 +18,11 @@ that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.r
 | Part | Source in the release |
 |---|---|
 | version, build identity, changelists | `version.mk`, `nvBldVer.h` (open-kernel build: `changelistNumber` 0) |
-| firmware names | `nvidia/<release>/gsp_ga10x.bin`, `ucodes_ga10x.bin` |
+| firmware names | `nvidia/<release>/gsp_{tu10x,ga10x}.bin`, `ucodes_{tu10x,ga10x}.bin` (container of the GPU); GB20x FMC names under `nvidia/gb202/gsp/` when the release ships them |
 | layouts: queue parameters, `GSP_ARGUMENTS_CACHED`, GMCAPI limits and errors, `GspLoadExecHsBinaryParams`, RM blocks the kernel side fills (`NV_CHANNEL_ALLOC_PARAMS`, KGR info, device info table, `GR_GET_INFO_V2`) | headers compiled with the tree's own Makefile flags (`tools/gmc_facts.py`) |
 | NVKV keys, engine map, GMCAPI command table | `interface/gmcapi/*.h`, `gpu_engine_type.c`, `gmcapi_table.h` (`tools/gmc_keys.py`) |
 | RM API tables (methods, NVOC ancestry, resources) | the open-kernel `nv-kernel.o_binary` (`tools/decode_rmapi_tables.py`) |
-| CPU-RM class database per AD10x chip | `generated/g_gpu_class_list.c` (`tools/gmc_class_db.py`) |
+| CPU-RM class database per AD10x / TU10x/TU11x chip (and GB20x when extracted) | `generated/g_gpu_class_list.c` (`tools/gmc_class_db.py`) |
 | UVM routes that differ from 580, removed ioctls | `uvm_ioctl.h`, `uvm.c` |
 | RUSD sizes, commands, poll intervals; registry defaults | `cl00de.h`, `ctrl2080*.h`, `nvrm_registry.h`, `nv-reg.h` |
 | oracle vectors | NVIDIA's own functions compiled from the tree (`tools/oracle_gmc_*.py`) |
@@ -41,8 +41,9 @@ Module parameter `ga10x_gsp_rm` (string; it needs `ga10x_gsp=1`, without which t
 - `580` (default): the 580.178.04 path, no profile.
 - `<release>`, e.g. `615.71.09`: that profile.
 - `<major>`, e.g. `615`: the newest compiled-in profile of that major.
-- `auto`: the newest compiled-in profile whose `nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin` are
-  installed (looked up in `/lib/firmware/updates`, `/lib/firmware`, `/usr/lib/firmware`; the files are not loaded).
+- `auto`: the newest compiled-in profile whose `nvidia/<release>/gsp_*.bin` and `ucodes_*.bin` of either firmware
+  container are installed (looked up in `/lib/firmware/updates`, `/lib/firmware`, `/usr/lib/firmware`; the files are
+  not loaded).
 
 A release without a profile keeps the 580 path and logs the pipeline command. The selected profile is logged at
 load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release>`), with a warning when its report still has open items
@@ -50,12 +51,14 @@ and, for an explicit `<release>` / `<major>`, when its firmware is not installed
 firmware is loaded at the first open).
 
 The profile sets the RM API interface of the whole module, as a stock driver serves one release: every GPU it runs
-is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x, and on TU10x/TU11x for a
-release whose Turing Booters are the bundled 580.178.04 images (`tu_booters_bundled` in the profile: 615.71.09, not
-620/621; Turing GSP-RM then also asks for `EXEC_GENERIC_BOOTLOADER`; run on one RTX 2080 so
-far, see `docs/PARITY_AND_UNLOCKS.md`). A machine with other GPUs keeps `ga10x_gsp_rm=580`.
-With a profile, `rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version,
-the firmware names and the RM API all follow it.
+is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x (and GB20x on 620.73.04), and
+on TU10x/TU11x when the profile's OGKM Turing Booters match a bundled set (`Firmware::tu_booters`: 615.71.09 →
+`V580_178_04` in `ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → `V580_196_07` in `ucode/580.196.07/`, by sha256
+content match — no per-release Booter copy). Turing GSP-RM also asks for `EXEC_GENERIC_BOOTLOADER`. 615 Turing has
+run on one RTX 2080; Turing under 620.73.04 / 620.85.02 / 621.73.03 is offline-only so far (see
+`docs/PARITY_AND_UNLOCKS.md`). A machine with other GPUs keeps `ga10x_gsp_rm=580`. With a profile,
+`rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version, the firmware names
+and the RM API all follow it.
 
 ## Adding a release
 

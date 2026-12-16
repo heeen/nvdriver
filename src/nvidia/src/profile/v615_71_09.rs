@@ -52,7 +52,7 @@ pub static PROFILE: DriverProfile = DriverProfile {
         },
         gsp_fmc_gb20x: b"",
         gsp_bootloader_gb20x: b"",
-        tu_booters_bundled: true,
+        tu_booters: Some(crate::gpu::gsp_image::GspFwRelease::V580_178_04),
     },
     layout: Layout {
         gmc: Gmc {

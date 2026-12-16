@@ -3699,27 +3699,39 @@ impl Ga10xGsp {
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver)
         };
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
-        // Only downgrade to 580.178.04 when a bundled-booter family lacks 580.196.07 bundled
-        // booters; external-booter families like Ada (AD10x, loading `ad102/gsp/*-580.bin`)
-        // must keep the requested 580.x release so `580.196.07/gsp_ga10x.bin` is tried first.
-        if booters_for(self.fw_family, nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04)
+        if self.gmc {
+            // GMCAPI: Booters follow the bundled set the profile's OGKM Turing Booters equal
+            // (`Firmware::tu_booters`, content/sha256 match). GSP-RM still comes from the profile's
+            // FirmwareSet paths. 615.71.09 → V580_178_04; 620.73.04/620.85.02/621.73.03 → V580_196_07.
+            let profile = nv_rs_core::profile::current();
+            if let Some(r) = profile.firmware.tu_booters {
+                if booters_for(self.fw_family, r).is_some() {
+                    self.release = r;
+                }
+            }
+        } else if booters_for(self.fw_family, nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04)
             .is_some()
             && booters_for(self.fw_family, self.release).is_none()
         {
+            // Only downgrade to 580.178.04 when a bundled-booter family lacks 580.196.07 bundled
+            // booters; external-booter families like Ada (AD10x, loading `ad102/gsp/*-580.bin`)
+            // must keep the requested 580.x release so `580.196.07/gsp_ga10x.bin` is tried first.
             self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
         }
         self.note(
-            b"GSP-RM release (580.196.07 = 1, else 580.178.04)\0",
-            u64::from(self.release == nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07),
+            b"GSP-RM release (580.196.07 = 1, 620.73.04 = 2, else 580.178.04)\0",
+            match self.release {
+                nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => 1,
+                nv_rs_core::gpu::gsp_image::GspFwRelease::V620_73_04 => 2,
+                _ => 0,
+            },
             0,
             0,
             0,
         );
-        // Accept all FWSEC-FRTS + SEC2 Booter GSP-RM generations:
-        // Turing (TU10x/TU11x), Ampere (GA100/GA10x), and Ada (AD10x).
         // A GMCAPI driver profile boots AD10x, GB20x, and TU10x/TU11x when the release's Turing Booters
-        // are available for the Turing path (bundled 580.178.04 ones today; see Firmware::tu_booters_bundled).
-        let tu_booters = nv_rs_core::profile::current().firmware.tu_booters_bundled;
+        // match a bundled set (see Firmware::tu_booters).
+        let tu_booters = nv_rs_core::profile::current().firmware.tu_booters.is_some();
         let gmc_ok = match self.fw_family {
             GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x => true,
             GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => tu_booters,
