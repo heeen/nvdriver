@@ -4,6 +4,32 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-00000. NVENC / NVDEC on nvidia_rs (RTX 2080, 620.73.04 userspace, 2026-12-16)
+
+- ffmpeg h264_nvenc 1080p30 (150 frames, 7.7x realtime, PSNR Y 44.9 dB) and hevc_nvenc 4K60 (1.2x)
+  encode; h264_cuvid / hevc_cuvid decodes are bit-exact against the CPU decode. Taint unchanged, no
+  kernel RM failures, no IO_PAGE_FAULT (iommu=pt). Evidence: `nv620-spike/video/`.
+- Precondition: `/dev/nvidia-uvm` must point at nvidia_rs's `/dev/nvidia-rs-uvm`. After a stock boot the
+  node is the stock 507:0 one, open() gives ENXIO and cuInit fails with CUDA_ERROR_UNKNOWN.
+  `nv620-spike/reload-rs.sh` now replaces it with a symlink (as for /dev/nvidia-modeset).
+
+## 0-0000. Stock 580.178.04 artifacts on the workstation (2026-12-16)
+
+`target/stock-580-kmods/` (git-ignored) now holds what `tools/build_parity_ledger.py` and the
+`parity_ledger_strict` gate step need. Rebuild it with:
+
+```sh
+mkdir -p target/stock-580-src && cd target/stock-580-src
+apt-get download nvidia-kernel-source-580=580.178.04-0ubuntu1 && dpkg-deb -x nvidia-kernel-source-580_*.deb root
+cd root/usr/src/nvidia-580.178.04 && make -j16 SYSSRC=/lib/modules/7.3.0-15-generic/build modules
+# 580's nvidia-drm does not build against 7.4 (drm_fb_helper.h gone); 7.3 headers work
+```
+
+then copy `*.ko` and `nvidia/nv-kernel.o_binary` (sha256 5269a23f..., matches abi/hardware/provenance.json) into
+`target/stock-580-kmods/`, plus `libcuda.so.580.178.04` and `libnvidia-ml.so.580.178.04` from
+`~/src-misc/nv580-userspace/root/usr/lib/x86_64-linux-gnu/`. The ledger needs a 620.x open-gpu tree:
+`OPEN_GPU_ROOT=/home/florian/src-misc/ogkm-620.85.02` (580.178.04 OGKM changes the r620 RPC/control rows).
+
 ## 0-000. Workstation RTX 2080: 620 explicit-sync ioctls and DP caps logging (2026-12-16, beads nvd-j8t.12, .32)
 
 - nvidia_rs_drm implements the 620 nvidia-drm ioctls 0x1d SEMSURF_EXPORT_TO_SYNCOBJ_POINT and 0x1e
