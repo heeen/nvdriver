@@ -12,6 +12,9 @@ file is the current entry point; go to the history file for detail on any item.
 - After the reboot: `dmesg | grep -iE 'AMD-Vi|IOMMU|IO_PAGE_FAULT'`, the GPU's group
   (`/sys/bus/pci/devices/0000:01:00.0/iommu_group/devices`), then the usual nvidia_rs swap + greeter and watch for
   IO_PAGE_FAULT. Rollback: `amd_iommu=off` back in `/etc/default/grub` (or `e` in the GRUB menu once).
+- Result after the reboot (11:21): `iommu: Default domain type: Passthrough`; the RTX 2080 is IOMMU group 12 with
+  only its own functions (01:00.0-.3). Stock 620 booted clean; then swap-in + reload-rs to nvidia_rs (27645f2c+)
+  and the sddm greeter: visible, taint 12289, no IO_PAGE_FAULT / AMD-Vi events, no kernel RM failure notes.
 
 ## 0-0. Workstation RTX 2080 (TU104, GSP): dynamic BAR1 arena for VRAM above the window (2026-12-16, bead nvd-j8t.28)
 
