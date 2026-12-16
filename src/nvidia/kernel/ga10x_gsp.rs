@@ -4155,13 +4155,9 @@ impl Ga10xGsp {
         self.fmc.write(&mut self.dma, 0, fmc.image)?;
         self.fmc_args.alloc_into(&mut self.dma, GSP_PAGE)?;
         let args_len = if self.gmc {
-            fsp::write_fmc_args_gmc(
-                packet,
-                wpr_meta_dma,
-                self.libos.addr(),
-                self.sysmem_flush.addr(),
-            )
-            .map_err(fw_errno)?;
+            // GB20x: FMC flushSysmemAddr stays 0 (WAR_5107790 is GB100|GB102 only); see
+            // fsp::write_fmc_args_gmc. The FBHUB flush buffer is still programmed separately.
+            fsp::write_fmc_args_gmc(packet, wpr_meta_dma, self.libos.addr(), 0).map_err(fw_errno)?;
             fsp::FMC_ARGS_GMC_BYTES
         } else {
             fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;

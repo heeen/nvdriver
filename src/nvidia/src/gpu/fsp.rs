@@ -188,6 +188,10 @@ pub const FMC_ARGS_GMC_BYTES: usize = 256;
 /// Writes `GSP_FMC_BOOT_PARAMS` (R620 / GMCAPI layout, [`FMC_ARGS_GMC_BYTES`], `gspifpub.h`):
 /// includes `magic = 'FMC '` (`0x20434d46`), `size = 256`, `bootGspRmParams` at +64,
 /// `gspRmParams` at +128, and `gspRmMemParams.flushSysmemAddrValLo/Hi` at +192.
+///
+/// GB202..GB207 cold boot / FLR / reload (discrete, non-CC, no NVLink): stock
+/// `kgspSetupGspFmcArgs_GH100` (`kernel_gsp_gh100.c` ~490-560 in 620.73.04) fills several
+/// fields that stay zero here — see comments inside. Warm D3 / GC6 exit is not this path.
 pub fn write_fmc_args_gmc(
     out: &mut [u8],
     wpr_meta_dma: u64,
@@ -199,15 +203,34 @@ pub fn write_fmc_args_gmc(
     zero(out);
     wr32(out, 0, MAGIC_FMC)?;
     wr32(out, 4, FMC_ARGS_GMC_BYTES as u32)?;
+    // initParams.regkeys @32: left 0. ConfCompute/KernelNvlink/TdispMgr exist on GB202
+    // (kern_gpu_gb202.c:84-95) but for non-CC / no NVLink encryption / TDISP unsupported
+    // (TDISP_SUPPORTED only GR100|GR102 in g_tdisp_mgr_nvoc.c:146-153) their gspProxyRegkeys
+    // stay 0 (conf_compute.c:94; knvlink overrides only set encryption bits;
+    // tdisp_mgr.c:66+70 early return). kernel_gsp_gh100.c:500-527.
     // bootGspRmParams (+64)
     wr32(out, 64, DMA_TARGET_COHERENT_SYSTEM)?;
     wr32(out, 68, 256)?; // sizeof(GspFwWprMeta)
     wr64(out, 72, wpr_meta_dma)?;
     wr32(out, 92, 1)?; // bIsGspRmBoot
+                       // bIcuEnabled @94: 0 — PDB_PROP_GPU_ICU_COMPONENT_SUPPORTED is TRUE
+                       // only for GR100|GR102 (g_gpu_nvoc.c:192-201); GB202..GB207 get FALSE.
+                       // bScrubCbcSr @95: 0 — GB202..GB207 bind gpuRequiresCbcSrScrub_d69453
+                       // (returns NV_FALSE; g_gpu_nvoc.c:2183-2191, g_gpu_nvoc.h:6087-6088).
+                       // GB20B/GB20C use gpuRequiresCbcSrScrub_GB20B (TRUE on cold boot); not this path.
+                       // flags @96: 0 — PDB_PROP_GPU_SEC2_UCODE_SIDE_LOAD is always FALSE
+                       // (g_gpu_nvoc.c:202); GSP_ACR_BOOT_GSP_RM_FLAGS_SEC2_UCODE_SIDE_LOAD not set
+                       // (kernel_gsp_gh100.c:548-552).
                        // gspRmParams (+128)
     wr32(out, 128, DMA_TARGET_COHERENT_SYSTEM)?;
     wr64(out, 136, libos_dma)?;
-    // gspRmMemParams (+192)
+    // gspRmMemParams.flushSysmemAddrValLo/Hi @192: stock writes the sysmemFlushBuffer only when
+    // PDB_PROP_CONFCOMPUTE_WAR_5107790_SYSMEM_FLUSH_ADDR (kernel_gsp_gh100.c:504-512). That WAR
+    // is TRUE only for GB100|GB102 (g_conf_compute_nvoc.c:189-198); GB202..GB207 leave 0.
+    // Callers for GB20x must pass 0; non-zero is for a future GB100 GMC path.
+    // gspTdispParams.bTdispEnabled @248: left 0 — stock sets NV_FALSE then only overwrites when
+    // TdispMgr is present and PDB_PROP_TDISPMGR_TDISP_ENABLED (kernel_gsp_gh100.c:498,526-527);
+    // on GB20x TDISP_SUPPORTED is FALSE so ConstructEngine never enables it (tdisp_mgr.c:70-73).
     wr32(out, 192, sysmem_flush_dma as u32)?;
     wr32(out, 196, (sysmem_flush_dma >> 32) as u32)
 }
@@ -399,6 +422,32 @@ mod tests {
         assert_eq!(rd32(&a, 40).unwrap(), 1);
         assert_eq!(rd64(&a, 48).unwrap(), 0x2222_2000);
         assert!(a[56..].iter().all(|&b| b == 0));
+    }
+
+    /// GB202..GB207 cold boot / FLR / reload (discrete, non-CC, no NVLink): pin the full
+    /// 256-byte `GSP_FMC_BOOT_PARAMS` (620.73.04 `kgspSetupGspFmcArgs_GH100`).
+    #[test]
+    fn fmc_args_gmc_gb20x_cold_boot_is_pinned() {
+        let mut a = [0xffu8; FMC_ARGS_GMC_BYTES];
+        write_fmc_args_gmc(&mut a, 0x1111_1000, 0x2222_2000, 0).unwrap();
+        let mut expect = [0u8; FMC_ARGS_GMC_BYTES];
+        expect[..4].copy_from_slice(&0x2043_4d46u32.to_le_bytes());
+        expect[4..8].copy_from_slice(&(FMC_ARGS_GMC_BYTES as u32).to_le_bytes());
+        // bootGspRmParams @64: target, descSize, descOffset, bIsGspRmBoot; bIcu/bScrub/flags 0
+        expect[64..68].copy_from_slice(&1u32.to_le_bytes());
+        expect[68..72].copy_from_slice(&256u32.to_le_bytes());
+        expect[72..80].copy_from_slice(&0x1111_1000u64.to_le_bytes());
+        expect[92] = 1;
+        // gspRmParams @128
+        expect[128..132].copy_from_slice(&1u32.to_le_bytes());
+        expect[136..144].copy_from_slice(&0x2222_2000u64.to_le_bytes());
+        assert_eq!(a, expect);
+        assert_eq!(rd32(&a, 32).unwrap(), 0); // initParams.regkeys
+        assert_eq!(a[94], 0); // bIcuEnabled
+        assert_eq!(a[95], 0); // bScrubCbcSr
+        assert_eq!(rd32(&a, 96).unwrap(), 0); // flags
+        assert_eq!(rd64(&a, 192).unwrap(), 0); // flushSysmemAddr
+        assert_eq!(a[248], 0); // bTdispEnabled
     }
 
     #[test]
