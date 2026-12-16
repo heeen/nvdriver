@@ -48,6 +48,7 @@
 #include <uapi/drm/drm_mode.h>
 
 #include "nv_rs_kms_abi.h"
+#include "nv_rs_trace_emit.h"
 #include "nv_rs_kms_lut.h"
 
 /* Exported by nvidia_rs.ko (modeset_iface_exports.c). */
@@ -1152,12 +1153,7 @@ static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 }
 
 /* A display path that fails says why, named by the failing function (nvd-j8t.21). */
-#define kms_fail(rc, fmt, ...)                                                          \
-	({                                                                              \
-		pr_warn_ratelimited("nvidia_rs_modeset: %s: " fmt "\n", __func__,       \
-				    ##__VA_ARGS__);                                     \
-		(rc);                                                                   \
-	})
+#define kms_fail(rc, fmt, ...) NV_RS_FAIL("nvidia_rs_modeset", rc, fmt, ##__VA_ARGS__)
 
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
@@ -7427,8 +7423,10 @@ static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event,
 	(void)data;
 	(void)h_event;
 	(void)data_val;
-	(void)status;
 
+	if (w)
+		nv_rs_trace_semsurf(NV_RS_SEMSURF_WAITER_FIRE, w->ss ? w->ss->rm_semsurf_handle : 0,
+				    w->index, w->wait_value, w->id, (s32)status);
 	if (!w || !w->ss)
 		return;
 	ss = w->ss;
@@ -7503,7 +7501,8 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 	return val;
 }
 
-static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
+static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 wait_value,
+			      u64 value)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
 	LIST_HEAD(ready);
@@ -7513,16 +7512,26 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 		return -EINVAL;
 
 	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
-		u64 params[2] = { index, value };
+		/* Stock nvKmsKapiRegisterSemaphoreSurfaceCallback(pCallback = NULL): an RM waiter
+		 * that writes newValue once the GPU has reached waitValue, never a plain
+		 * SET_VALUE. Writing early lets the GPU's pending lower release overwrite the
+		 * value, and its acquire then never completes (nvd-6t1). */
+		u64 params[4] = { index, wait_value, value, 0ULL };
 		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-					NV_SEMSURF_CMD_SET_VALUE,
+					NV_SEMSURF_CMD_REGISTER_WAITER,
 					params, sizeof(params));
+		nv_rs_trace_semsurf(NV_RS_SEMSURF_SET_VALUE, ss->rm_semsurf_handle, index, value,
+				    wait_value, (s32)st);
+		if (st == 0U || st == NV_RM_STATUS_ALREADY_SIGNALLED)
+			return 0;
 		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
-		if (st != 0U)
-			return -EIO;
-		return 0;
+		return kms_fail(-EIO, "auto-update of index %llu to %llu after %llu: RM status 0x%x",
+				index, value, wait_value, st);
 	}
+	/* shortcut: a CPU-only semaphore has no GPU writer to race, so it is set at once
+	 * whatever wait_value says; queue it if a CPU-only user ever relies on the order. */
+	(void)wait_value;
 
 	if (index >= ss->count)
 		return -EINVAL;
@@ -7607,6 +7616,8 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 		st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
 				    NV_SEMSURF_CMD_REGISTER_WAITER,
 				    params, sizeof(params));
+		nv_rs_trace_semsurf(NV_RS_SEMSURF_WAITER_REGISTER, ss->rm_semsurf_handle, index,
+				    wait_value, id, (s32)st);
 		if (st == 0U) {
 			kms_semsurf_waiter_put(w); /* Drop local ref; RM owns remaining ref. */
 			return 0;

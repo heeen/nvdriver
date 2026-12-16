@@ -4,6 +4,18 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-000001. Greeter fence stall fixed (nvd-6t1); nvidia_rs tracepoints (2026-12-16)
+
+- New tracepoints (kernel-open/nvidia/nv_rs_trace.h, emitters + NV_RS_FAIL/CHECK/WAIT_TIMEOUT in
+  kernel-open/common/nv_rs_trace_emit.h): semsurf, kms_flip, rm_op, fail. `trace-cmd record -e nvidia_rs`.
+- Root cause, from the trace (FLR cycle 72): SEMSURF_FENCE_WAIT wrote post_wait_value with a plain SET_VALUE as soon
+  as its in-fence signalled and ignored pre_wait_value. The GPU's pending release of pre (N+1) then overwrote N+2,
+  the GPU acquire of N+2 never completed, and the next render-done fence ran into its 5 s timeout.
+- Stock (OGKM 620 nvidia-drm-fence.c __nv_drm_semsurf_wait_fence_work_cb -> nvKmsKapiRegisterSemaphoreSurfaceCallback
+  with no callback) registers an RM waiter {index, waitValue = pre, newValue = post}. nv_kms.semsurf_signal now does
+  the same, and FENCE_WAIT rejects pre >= post like stock.
+- Cycle 73: 0 fence timeouts in 57 s of greeter; the idle greeter repaints every 0.5 s (caret blink).
+
 ## 0-000000. spike-620 rebased onto origin/master 481909521 (2026-12-16)
 
 - 40 commits replayed (4594c55d, 7073cf22 dropped as superseded upstream); divergences between our and upstream's

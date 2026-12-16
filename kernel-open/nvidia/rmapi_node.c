@@ -78,6 +78,7 @@
 #include "procfs_params.h"
 #include "registry_adapter.h"
 #include "rmapi_node.h"
+#include "nv_rs_trace_emit.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
@@ -11001,11 +11002,16 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
             if (st != 0)
+                nv_rs_trace_rm_op(*(u32 *)top, request.command, hclass, st, 0);
+            if (st != 0)
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ALLOC class=0x%x status=0x%x\n", current->comm, current->pid, hclass, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
             u32 st = *(u32 *)(top + 28);
+            /* The trace keeps every failure, the log below only the unexpected ones. */
+            if (st != 0)
+                nv_rs_trace_rm_op(*(u32 *)top, request.command, cmd, st, 0);
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165 &&
@@ -11270,6 +11276,7 @@ static bool nv_rs_rmapi_dyn_bar1_admitted(int gpu, unsigned int generation)
  */
 void nv_rs_rmapi_note_kernel_status(u32 escape, u32 id, u32 status)
 {
+    nv_rs_trace_rm_op(0, escape, id, status, 0);
     static struct { u32 escape, id, status; } seen[128];
     static unsigned int seen_count;
     static DEFINE_SPINLOCK(seen_lock);
