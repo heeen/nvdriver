@@ -780,8 +780,25 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 			/* Linux dma_buf_vmap() has no kernel-level revocation callback, so
 			 * disallow direct BAR1 kernel vmaps for both static and dynamic BAR1
 			 * to prevent unrevocable ioremap pointers from outliving GPU removal
-			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops. */
-			return -EOPNOTSUPP;
+			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops.
+			 * In-kernel client buffers are the exception (see kernel_map);
+			 * kms_free_memory_entry() iounmaps kmap_addr. */
+			int rc;
+
+			if (!mem->kernel_map)
+				return -EOPNOTSUPP;
+			rc = nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem);
+			if (rc)
+				return rc;
+			mutex_lock(&mem->bar1_lock);
+			if (!mem->kmap_addr && !mem->bar1_revoked && mem->bar1_phys)
+				mem->kmap_addr = (void __force *)ioremap_wc(mem->bar1_phys,
+									    mem->size);
+			mutex_unlock(&mem->bar1_lock);
+			if (!mem->kmap_addr)
+				return -ENOMEM;
+			iosys_map_set_vaddr_iomem(map, (void __iomem __force *)mem->kmap_addr);
+			return 0;
 		}
 		if (mem->pages) {
 			if (!mem->kmap_addr) {
@@ -3348,11 +3365,20 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	size = PAGE_ALIGN(pitch * args->height);
 
 	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
-	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
-	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
-	nv_gem = nv_rs_gem_create_nvkms(
-		nv_dev, size, 0, 0,
-		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
+	 * file_priv->filp == NULL) need a kernel vmap(). Like stock (SCANOUT vidmem +
+	 * nvKms->mapMemory) back them with video memory marked kernel_map; page-backed
+	 * sysmem is the fallback (pre-C9 it scans out only when DMA-contiguous, which a
+	 * 4K console never is). */
+	nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0, 0U);
+	if (!IS_ERR(nv_gem) && (!file_priv || !file_priv->filp)) {
+		if (nv_gem->kms_mem->is_vidmem) {
+			nv_gem->kms_mem->kernel_map = 1;
+		} else {
+			drm_gem_object_put(&nv_gem->base);
+			nv_gem = nv_rs_gem_create_nvkms(nv_dev, size, 0, 0,
+							NV_RS_KMS_ALLOC_FORCE_SYSMEM);
+		}
+	}
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 

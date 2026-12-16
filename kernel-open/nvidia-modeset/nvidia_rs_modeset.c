@@ -12666,7 +12666,7 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static)
 			list_for_each_entry(entry, &dev->mem_list, link) {
 				bool match = include_static
 					? (entry->mem.is_vidmem && entry->mem.bar1_phys != 0)
-					: (entry->mem.bar1_cookie != 0);
+					: (entry->mem.bar1_cookie != 0 && !entry->mem.kernel_map);
 
 				if (match && !entry->mem.bar1_zap_done) {
 					entry->mem.bar1_zap_done = true;
