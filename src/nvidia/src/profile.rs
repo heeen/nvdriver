@@ -77,9 +77,18 @@ impl DriverProfile {
         acc
     }
 
-    /// GMCAPI admission for `family`: [`Firmware::admits`].
-    pub fn boots(&self, family: crate::gpu::gsp_boot::GspFirmwareChipFamily) -> bool {
-        self.firmware.admits(family)
+    /// GMCAPI admission for the GPU `boot` names: [`Firmware::admits`] for its firmware family. Rubin (GR10x) is
+    /// refused: it shares the GB20x firmware family, but its heap base (`GSP_FW_HEAP_PARAM_BASE_RM_SIZE_GR10X`,
+    /// 32 MiB) is not a profile fact, and the GB20x one would undersize it.
+    pub fn boots(&self, boot: &crate::gpu::chip_arch::BootId) -> bool {
+        !matches!(
+            boot.arch_family(),
+            Some(crate::gpu::chip_arch::ArchFamily::Rubin)
+        ) && self
+            .firmware
+            .admits(crate::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(
+                boot,
+            ))
     }
 }
 

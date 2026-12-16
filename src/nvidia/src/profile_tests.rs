@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::chip_arch::BootId;
 
 #[test]
 fn profiles_are_ordered_and_selectable() {
@@ -232,12 +233,19 @@ fn the_615_profile_equals_the_former_constants() {
     assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
 }
 
+/// `PMC_BOOT_42` of a GB202 and a GR100 (architecture `0x1b`/`0x1c`, implementation 2/0).
+const GB202: BootId = BootId::decode(0, 0x1b2 << 20);
+const GR100: BootId = BootId::decode(0, 0x1c0 << 20);
+
 /// GB20x boots under every profile, with or without GB20x names of its own (the 580 files stand in).
 #[test]
 fn every_profile_boots_gb20x() {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    // GR100 shares the GB20x firmware family but not its heap base: refused
+    assert_eq!(F::from_boot_id(&GR100), F::Gb20x);
     for p in PROFILES {
-        assert!(p.boots(F::Gb20x) && p.boots(F::Ad10x), "{}", p.version);
-        assert!(!p.boots(F::Gb20y) && !p.boots(F::Gh100), "{}", p.version);
+        assert!(p.boots(&GB202), "{}", p.version);
+        assert!(p.boots(&BootId::decode(0, 0x192 << 20)), "{}", p.version); // AD102
+        assert!(!p.boots(&GR100), "{}", p.version);
     }
 }
