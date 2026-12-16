@@ -26,17 +26,26 @@ Usage: gsp_log_decode.py gsp_logs.bin [--fw gsp_tu10x.bin] [--ring LOGRM] [--las
 """
 import argparse
 import collections
+import functools
 import struct
 import sys
 
 
+HDR = 24
+
+
+def ring_header(hdr):
+    """(name, ring byte size, qwords lost) of one 24-byte stream header."""
+    size, lost = struct.unpack_from("<QQ", hdr, 8)
+    return hdr[:8].rstrip(b"\0").decode("ascii", "replace"), size, lost
+
+
 def rings(data):
     off = 0
-    while off + 24 <= len(data):
-        name = data[off:off + 8].rstrip(b"\0").decode("ascii", "replace")
-        size, lost = struct.unpack_from("<QQ", data, off + 8)
-        yield name, data[off + 24:off + 24 + size], lost
-        off += 24 + size
+    while off + HDR <= len(data):
+        name, size, lost = ring_header(data[off:off + HDR])
+        yield name, data[off + HDR:off + HDR + size], lost
+        off += HDR + size
 
 
 # The stripped logging metadata sits above every section the GSP-RM image keeps (.fwimage ELF ends near
@@ -45,10 +54,15 @@ META_LO, META_HI = 0x5c0_0000, 0x680_0000
 MAX_ARGS = 20  # LIBOS_LOG_MAX_ARGS
 
 
+def slot(i, cap):
+    """Byte offset in a ring (after `put`) of absolute qword index `i`."""
+    return 8 * (1 + i % cap)
+
+
 def _ring_reader(ring):
     cap = (len(ring) >> 3) - 1
     put = struct.unpack_from("<Q", ring, 0)[0]
-    return cap, put, lambda i: struct.unpack_from("<Q", ring, 8 * (1 + i % cap))[0]
+    return cap, put, lambda i: struct.unpack_from("<Q", ring, slot(i, cap))[0]
 
 
 def records(ring):
@@ -56,15 +70,23 @@ def records(ring):
     if len(ring) < 24:
         return []
     cap, put, q = _ring_reader(ring)
-    floor = max(0, put - cap)
+    out, _, packed = walk(q, put, max(0, put - cap))
+    return out if packed else _vote(out, _counts(out))
+
+
+def walk(q, put, floor, stop=None):
+    """Records ending after absolute qword `stop` (default `floor`), oldest first, raw (no `_vote`), and where
+    the walk ended and whether the ring is the packed format. `q(i)` reads absolute qword `i`; `floor` is the
+    oldest one readable, which a LibOS2 walk may peek below `stop` to find the previous record's end."""
+    stop = floor if stop is None else max(stop, floor)
     packed = 2 <= (q(put - 2) >> 48) & 0xFF <= 22
     out = []
     cur = put
-    while cur >= floor + 2:
+    while cur >= stop + 2:
         ts, meta = q(cur - 1), q(cur - 2)
         if packed:
             n = (meta >> 48) & 0xFF
-            if not 2 <= n <= 22 or cur < floor + n:
+            if not 2 <= n <= 22 or cur < stop + n:
                 break
             task, site = meta >> 56, meta & 0xFFFF_FFFF_FFFF
         else:
@@ -75,10 +97,71 @@ def records(ring):
                 break
             task, site = 0, meta
         base = cur - n
+        if base < stop:
+            break
         out.append((ts, task, site, [q(base + i) for i in range(n - 2)]))
         cur = base
     out.reverse()
-    return out if packed else _vote(out)
+    return out, cur, packed
+
+
+class RingCursor:
+    """Incremental decode of one ring whose `put` only grows: each `advance` returns the records written
+    since the previous one. LibOS2 argument-count votes accumulate across calls."""
+
+    def __init__(self, seen=0):
+        self.seen = seen
+        self.by_site = collections.defaultdict(collections.Counter)
+
+    def advance(self, q, put, floor):
+        """(records, skipped qwords, undecoded spans). `skipped` counts qwords overwritten before this cursor saw
+        them. A walk that stops early, at slots the driver zeroed for records GSP-RM overwrote before it copied
+        them, resumes below the zeros (their lower edge was an earlier `put`, so a record boundary); the
+        (lo, hi) qword spans it could not decode are returned, except the ring's oldest edge when that is not
+        an earlier `put` (a ring's start or its overwritten tail)."""
+        if put < self.seen:  # the ring started over (GSP-RM booted again)
+            self.seen = 0
+        stop = max(self.seen, floor)
+        skipped, known = stop - self.seen, stop == self.seen > 0
+        self.seen = put
+        if put <= stop:
+            return [], skipped, []
+        recs, end, packed = walk(q, put, floor, stop)
+        spans, hi = [], end
+        while end > stop:
+            lo = _zeros_floor(q, end, stop)
+            if lo is None:
+                break
+            more, end, _ = walk(q, lo, floor, stop)
+            if more:  # zeros that end at a record: a lost span; otherwise zero arguments, keep looking below
+                spans.append((lo, hi))
+                recs = more + recs
+                hi = end
+            else:
+                end = lo
+        if hi > stop:
+            spans.append((stop, hi))
+        if spans and spans[-1][0] == stop and not known:
+            spans.pop()
+        if not packed:
+            for _, _, site, args in recs:
+                self.by_site[site][len(args)] += 1
+            recs = _vote(recs, self.by_site)
+        return recs, skipped, spans[::-1]
+
+
+def _zeros_floor(q, end, stop):
+    """Lower edge of the nearest run of at least two zero qwords below `end` (not below `stop`), or None.
+    shortcut: one q() call per qword, slow over megabytes of zeros; only runs after records were lost."""
+    i = end - 1
+    while i - 1 >= stop:
+        if q(i) == 0 and q(i - 1) == 0:
+            i -= 1
+            while i > stop and q(i - 1) == 0:
+                i -= 1
+            return i
+        i -= 1
+    return None
 
 
 def _unpacked_len(q, cur, floor, ts):
@@ -94,10 +177,10 @@ def _unpacked_len(q, cur, floor, ts):
     return None
 
 
-def _vote(recs):
+def _vote(recs, by_site):
     """Re-split nothing; only flag records whose argument count disagrees with their site's usual one."""
     usual = {}
-    for site, counts in _counts(recs).items():
+    for site, counts in by_site.items():
         usual[site] = counts.most_common(1)[0][0]
     return [(ts, task if len(args) == usual[site] else 0xFF, site, args) for ts, task, site, args in recs]
 
@@ -150,6 +233,7 @@ def firmware_strings(path):
     image = next(outer[off:off + size] for name, _, off, size, _ in _elf_sections(outer) if name == ".fwimage")
     spans = [(va, image[off:off + size]) for name, va, off, size, kind in _elf_sections(image)
              if "rodata" in name and kind != 8]  # SHT_NOBITS has no bytes
+    @functools.lru_cache(maxsize=1 << 16)
     def lookup(va):
         for base, data in spans:
             if base <= va < base + len(data):
@@ -161,6 +245,20 @@ def firmware_strings(path):
     return lookup
 
 
+def annotators(fw):
+    """(show(arg) -> str, site -> guess) for firmware file `fw` ('' or None: raw hex, no guesses)."""
+    text = firmware_strings(fw) if fw else (lambda va: None)
+    guess = site_guesses(SITES_DB, firmware_version(fw)) if fw else {}
+    return (lambda x: f'"{text(x)}"' if text(x) else f"0x{x:x}"), guess
+
+
+def describe(task, site, args, show, guess):
+    """One record without its timestamp: site, '?' when its argument count is unusual, args, site guess."""
+    flag = " ?" if task == 0xFF else ""
+    note = f"  # {guess[site]}" if site in guess else ""
+    return f"site 0x{site:09x}{flag} " + " ".join(show(x) for x in args) + note
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("stream")
@@ -170,9 +268,7 @@ def main():
     ap.add_argument("--fw", default="/lib/firmware/nvidia/580.178.04/gsp_tu10x.bin",
                     help="GSP firmware the log came from, to print string arguments ('' to skip)")
     a = ap.parse_args()
-    text = firmware_strings(a.fw) if a.fw else (lambda va: None)
-    guess = site_guesses(SITES_DB, firmware_version(a.fw)) if a.fw else {}
-    show = lambda x: f'"{text(x)}"' if text(x) else f"0x{x:x}"
+    show, guess = annotators(a.fw)
     data = open(a.stream, "rb").read()
     for name, ring, lost in rings(data):
         if a.ring and name != a.ring:
@@ -187,9 +283,7 @@ def main():
                 print(f"  site 0x{site:09x}  {shape}  {guess.get(site, '(unidentified)')}")
             continue
         for ts, task, site, args in recs:
-            flag = " ?" if task == 0xFF else ""
-            note = f"  # {guess[site]}" if site in guess else ""
-            print(f"  {ts / 1e9:14.6f}s site 0x{site:09x}{flag} " + " ".join(show(x) for x in args) + note)
+            print(f"  {ts / 1e9:14.6f}s " + describe(task, site, args, show, guess))
     return 0
 
 
