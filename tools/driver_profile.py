@@ -56,6 +56,7 @@ import gmc_class_db  # noqa: E402
 import gmc_facts  # noqa: E402
 import gmc_keys  # noqa: E402
 import gsp_rpc_profile  # noqa: E402
+import rpc_abi  # noqa: E402
 
 DATA = ROOT / "analysis/driver-profiles"
 PROFILE_RS = ROOT / "src/nvidia/src/profile.rs"
@@ -1118,7 +1119,9 @@ def render_profile(version: str) -> str:
     lines += render_struct("defaults", values["defaults"], 8)
     lines += ["    },", "    uvm_faults: UvmFaults {"]
     lines += render_struct("uvm_faults", values["uvm_faults"], 8)
-    lines += ["    },", f"    open_items: {len(items)},", "};", ""]
+    lines += ["    },",
+              f"    rpc_layout: &crate::gpu::rpc_abi_gen::{rpc_abi.static_name(version)},",
+              f"    open_items: {len(items)},", "};", ""]
     return "\n".join(lines)
 
 
@@ -1189,7 +1192,8 @@ def generate_if_present():
         print(f"  Rust step left out: {PROFILE_RS.relative_to(ROOT)} is not in this checkout (the extracted files "
               "are published; run `generate` once the profile module is there)")
         return
-    generate(check=False)
+    if generate(check=False):
+        die("generate failed: see the rpc abi lines above")
 
 
 def generate(check: bool) -> int:
@@ -1275,7 +1279,8 @@ def generate_locked(check: bool) -> int:
         for p in stale:
             print(f"stale: {p.relative_to(ROOT)}")
         print(f"driver profiles: {len(versions)} ({', '.join(versions)}), " + ("up to date" if not stale else "STALE"))
-        return 1 if stale else 0
+        rpc_rc = rpc_abi.sync(True)
+        return 1 if stale or rpc_rc else 0
     for p in stale:
         if p not in rendered:
             saved_base = json.loads((REPORTS / f"{p.stem}.json").read_text())["base"]
@@ -1286,7 +1291,7 @@ def generate_locked(check: bool) -> int:
         p.write_text(rendered[p])
         print(f"  wrote {p.relative_to(ROOT)}")
     print(f"driver profiles: {', '.join(versions)}")
-    return 0
+    return rpc_abi.sync(False)
 
 
 # ------------------------------------------------------------------------------------------------ report

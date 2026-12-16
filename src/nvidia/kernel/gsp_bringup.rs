@@ -1265,6 +1265,15 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
+        if let Err(m) = nv_rs_core::gpu::rpc_layout::check_tx(
+            nv_rs_core::profile::rpc_abi(),
+            nv_rs_core::profile::control_methods(),
+            function,
+            tx_payload,
+        ) {
+            crate::ga10x_gsp::error(core::ptr::null_mut(), m.what, m.a, m.b, m.c, 0);
+            return Err((NvStatus::INVALID_ARGUMENT, false));
+        }
         // The RPC header's sequence advances even when an R580 send fails; only the element counter
         // tells whether a packet reached the command queue.
         let initial_tx_seq = self.indices.tx_seq;
@@ -1697,8 +1706,8 @@ impl GspRpcEngine {
         rx_buf: &mut [u8],
         payload: &mut MapMemoryDmaPayload,
     ) -> Result<NvStatus, NvStatus> {
-        let n = payload
-            .encode(tx_buf)
+        let abi = nv_rs_core::profile::rpc_abi();
+        let n = nv_rs_core::gpu::rpc_layout::encode_map(abi.map_memory_dma, payload, 0, tx_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let (st, rx_len) = self.rpc_call(
             host,
@@ -1708,7 +1717,7 @@ impl GspRpcEngine {
             func::MAP_MEMORY_DMA,
             &tx_buf[..n],
             rx_buf,
-            MAP_MEMORY_DMA_PAYLOAD_BYTES,
+            abi.map_bytes,
         )?;
         if st == NvStatus::OK && rx_len >= MAP_MEMORY_DMA_PAYLOAD_BYTES {
             if let Ok(decoded) = MapMemoryDmaPayload::decode(&rx_buf[..rx_len]) {
@@ -5194,6 +5203,21 @@ mod tests {
         (payload, residual)
     }
 
+    /// A `GSP_RM_CONTROL` request `check_tx` accepts: `CMD_TSG_SET_TIMESLICE` with its 8-byte params.
+    fn check_tx_control() -> [u8; RM_CONTROL_HEADER_BYTES + 8] {
+        let mut ctrl_tx = [0u8; RM_CONTROL_HEADER_BYTES + 8];
+        RmControlHeader {
+            client: 0xc1d0_0001,
+            object: 0x10,
+            cmd: nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+            status: 0,
+            params_size: 8,
+        }
+        .encode(&[0u8; 8], &mut ctrl_tx)
+        .unwrap();
+        ctrl_tx
+    }
+
     #[test]
     fn runtime_sequencer_does_not_execute_bytes_left_by_a_previous_element() {
         let mut host = MockGspHost::new();
@@ -5228,7 +5252,7 @@ mod tests {
             &mut msgq,
             &mut scratch,
             func::GSP_RM_CONTROL,
-            &[0; 4],
+            &check_tx_control(),
             &mut rx,
             16,
             GspAbiVersion::R580,
@@ -5281,7 +5305,7 @@ mod tests {
             &mut msgq,
             &mut scratch,
             func::GSP_RM_CONTROL,
-            &[0; 4],
+            &check_tx_control(),
             &mut rx,
             payload.len(),
             GspAbiVersion::R580,
@@ -5319,7 +5343,7 @@ mod tests {
             &mut msgq,
             &mut scratch,
             func::GSP_RM_CONTROL,
-            &[0; 4],
+            &check_tx_control(),
             &mut rx,
             payload.len(),
             GspAbiVersion::R580,
@@ -5468,8 +5492,8 @@ mod tests {
         assert_eq!(mdma.dma_offset, 0x0000_7f00_1000_0000);
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, 2);
 
-        // 3. Multi-page CONTINUATION_RECORD (0x47) GSP_RM_CONTROL (0x4c) round-trip (6000B payload)
-        let mut big_params = [0u8; 6000];
+        // 3. Multi-page CONTINUATION_RECORD (0x47) GSP_RM_CONTROL (0x4c) round-trip (6024B payload: 0x20809037 is 6024 bytes in the 580 table, which check_tx enforces)
+        let mut big_params = [0u8; 6024];
         for (i, b) in big_params.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(13).wrapping_add(5);
         }
@@ -5478,11 +5502,11 @@ mod tests {
         let hdr = RmControlHeader {
             client: 0xc1d0_0001,
             object: 0x0002_0001,
-            cmd: 0x2080_0102,
+            cmd: 0x2080_9037,
             status: 0,
             params_size: big_params.len() as u32,
         };
-        let mut ctrl_reply = [0u8; RM_CONTROL_HEADER_BYTES + 6000];
+        let mut ctrl_reply = [0u8; RM_CONTROL_HEADER_BYTES + 6024];
         let total = hdr.encode(&reply_params, &mut ctrl_reply).unwrap();
         push_gsp_reply(
             &mut host,
@@ -5503,7 +5527,7 @@ mod tests {
                 &mut rx_buf,
                 0xc1d0_0001,
                 0x0002_0001,
-                0x2080_0102,
+                0x2080_9037,
                 &mut big_params,
             )
             .unwrap();
@@ -5859,7 +5883,7 @@ mod tests {
 
         // 2. Call 3 (seq 2) times out, and its multi-page late reply (primary @ seq 2 +
         // CONTINUATION_RECORD @ seq 3) arrives before Call 4's valid reply (seq 3).
-        let mut p3 = [0u8; 4];
+        let mut p3 = [0u8; 8];
         let r3 = eng.rm_control_staged(
             &mut host,
             &mut cmdq,
@@ -5943,12 +5967,12 @@ mod tests {
         let big_hdr = RmControlHeader {
             client: 0xc1d0_0001,
             object: 0x10,
-            cmd: 0x2080_0102,
+            cmd: 0x2080_9040,
             status: 0,
-            params_size: 4500,
+            params_size: 4808,
         };
-        let mut big_reply = [0u8; RM_CONTROL_HEADER_BYTES + 4500];
-        let _ = big_hdr.encode(&[0x11u8; 4500], &mut big_reply).unwrap();
+        let mut big_reply = [0u8; RM_CONTROL_HEADER_BYTES + 4808];
+        let _ = big_hdr.encode(&[0x11u8; 4808], &mut big_reply).unwrap();
         // Push only primary packet at seq6, then wrong-function packet at seq6 + 1.
         let chunk_len = GSP_PACKET_MAX_RPC_BYTES - RPC_HEADER_BYTES;
         let mut frame = [0u8; MSG_PAGE_BYTES];
@@ -5987,7 +6011,7 @@ mod tests {
             0,
             &cur_params,
         );
-        let mut p6 = [0u8; 4500];
+        let mut p6 = [0u8; 4808];
         let r6 = eng.rm_control_staged(
             &mut host,
             &mut cmdq,
@@ -5997,7 +6021,7 @@ mod tests {
             &mut rx_buf,
             0xc1d0_0001,
             0x10,
-            0x2080_0102,
+            0x2080_9040,
             &mut p6,
         );
         assert_eq!(r6, Err((NvStatus(0x25), true)));
@@ -6098,6 +6122,7 @@ mod tests {
         let mut scratch = [0u8; GSP_SCRATCH_BYTES];
         let mut rx_buf = [0u8; GSP_MAX_RPC_PAYLOAD];
         let mut msgq_head = 0u32;
+        let ctrl_tx = check_tx_control();
 
         // Request 0 expects 64 bytes, receives only a 32-byte primary reply (so it times out
         // awaiting CONTINUATION_RECORD at seq 1).
@@ -6116,7 +6141,7 @@ mod tests {
             &mut msgq,
             &mut scratch,
             func::GSP_RM_CONTROL,
-            &[0u8; 16],
+            &ctrl_tx,
             &mut rx_buf,
             64,
             gsp_abi(),
@@ -6133,7 +6158,7 @@ mod tests {
                 &mut msgq,
                 &mut scratch,
                 func::GSP_RM_CONTROL,
-                &[0u8; 16],
+                &ctrl_tx,
                 &mut rx_buf,
                 16,
                 gsp_abi(),
@@ -6168,7 +6193,7 @@ mod tests {
             &mut msgq,
             &mut scratch,
             func::GSP_RM_CONTROL,
-            &[0u8; 16],
+            &ctrl_tx,
             &mut rx_buf,
             16,
             gsp_abi(),

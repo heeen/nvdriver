@@ -3363,6 +3363,26 @@ impl Ga10xGsp {
         drained
     }
 
+    /// Rejects a payload whose size is not the active profile's, before anything is published.
+    #[inline(never)]
+    fn abi_ok(&self, func_id: u32, tx: &[u8]) -> Result<(), i32> {
+        if func_id == nv_rs_core::gpu::gsp_rpc::func::CONTINUATION_RECORD {
+            return Ok(());
+        }
+        match nv_rs_core::gpu::rpc_layout::check_tx(
+            nv_rs_core::profile::rpc_abi(),
+            nv_rs_core::profile::control_methods(),
+            func_id,
+            tx,
+        ) {
+            Ok(()) => Ok(()),
+            Err(m) => {
+                self.error(m.what, m.a, m.b, m.c, 0);
+                Err(EINVAL)
+            }
+        }
+    }
+
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).
     #[inline(never)]
     pub fn rpc(&mut self, function: u32, tx: &[u8], rx: &mut [u8]) -> Result<(u32, usize), i32> {
@@ -3370,6 +3390,7 @@ impl Ga10xGsp {
         if !self.running || self.fatal {
             return Err(ENODEV);
         }
+        self.abi_ok(function, tx)?;
         if self.gmc {
             // the 580 framing only; 615 callers use rpc_inplace
             return Err(EOPNOTSUPP);
@@ -3410,6 +3431,7 @@ impl Ga10xGsp {
             return Err((ENODEV, false));
         }
         let tx_len = tx_len.min(buf.len());
+        self.abi_ok(function, &buf[..tx_len]).map_err(|e| (e, false))?;
         let r = if self.gmc {
             self.rpc_gmc(function, buf, tx_len)
         } else if tx_len > fw::max_rpc_payload(RPC_ABI) {
@@ -3665,6 +3687,7 @@ impl Ga10xGsp {
     /// A request whose reply is not waited for (it is dropped when it comes).
     #[inline(never)]
     fn send(&mut self, function: u32, tx: &[u8]) -> Result<(), i32> {
+        self.abi_ok(function, tx)?;
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push(function, tx, seq)?;

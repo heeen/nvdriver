@@ -1008,55 +1008,20 @@ pub struct AllocMemoryHeader {
 }
 
 impl AllocMemoryHeader {
-    /// The wire header size for the active GSP-RM profile: the 620+ `v30_0A` layout or the
-    /// 580 `v13_01` layout.
+    /// The wire header size for the active GSP-RM profile's measured `rpcAllocMemory` layout.
     pub fn wire_header_bytes() -> usize {
-        match crate::profile::active() {
-            Some(p) if p.major() >= 620 => ALLOC_MEMORY_HEADER_BYTES_V30,
-            _ => ALLOC_MEMORY_HEADER_BYTES,
-        }
+        crate::profile::rpc_abi().alloc_memory.header_bytes()
     }
 
-    /// Encodes header + PTE descriptor + `page_addrs` (physical addresses shifted right by 12,
-    /// matching `_nv013889rm` `*(u64*)(pbVar5 + i*8 + 8) = pa[i] >> 12`).
+    /// Encodes the layout the active GSP release selected
+    /// ([`crate::gpu::rpc_layout::encode_alloc`] of [`crate::profile::rpc_abi`]).
     pub fn encode(&self, page_addrs: &[u64], out: &mut [u8]) -> Result<usize, Error> {
-        if self.page_count as usize != page_addrs.len() || page_addrs.len() > u16::MAX as usize {
-            return Err(Error::BadLength);
-        }
-        let hdr_bytes = Self::wire_header_bytes();
-        let v30 = hdr_bytes == ALLOC_MEMORY_HEADER_BYTES_V30;
-        let pte_bytes = page_addrs.len().checked_mul(8).ok_or(Error::BadLength)?;
-        let total = hdr_bytes.checked_add(pte_bytes).ok_or(Error::BadLength)?;
-        if out.len() < total {
-            return Err(Error::BufferTooSmall);
-        }
-        idx::zero(&mut out[..hdr_bytes]);
-        idx::put_u32(out, 0x00, self.client);
-        idx::put_u32(out, 0x04, self.device);
-        idx::put_u32(out, 0x08, self.memory);
-        idx::put_u32(out, 0x0c, self.class);
-        idx::put_u32(out, 0x10, self.flags);
-        idx::put_u32(out, 0x14, self.pte_adjust);
-        idx::put_u32(out, 0x18, self.format);
-        idx::put_u64(out, 0x20, self.length);
-        idx::put_u32(out, 0x28, self.page_count);
-        let pte_desc = if v30 {
-            // rpc_alloc_memory_v30_0A: pageArrayGranularity +0x2c (live 620 capture: 0x1000),
-            // numaNode +0x30 (live capture: 0xffffffff = NV_NUMA_NODE_NONE).
-            idx::put_u32(out, 0x2c, 0x1000);
-            idx::put_u32(out, 0x30, u32::MAX);
-            0x38
-        } else {
-            0x30
-        };
-        // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
-        let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[pte_desc + 2] = num_ptes[0];
-        out[pte_desc + 3] = num_ptes[1];
-        for (i, &pa) in page_addrs.iter().enumerate() {
-            idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
-        }
-        Ok(total)
+        crate::gpu::rpc_layout::encode_alloc(
+            crate::profile::rpc_abi().alloc_memory,
+            self,
+            page_addrs,
+            out,
+        )
     }
 
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize), Error> {

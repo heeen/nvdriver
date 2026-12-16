@@ -2472,8 +2472,9 @@ impl Ga10xGpu {
         }
     }
 
-    /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
-    /// contiguous physical/DMA memory descriptor with GSP-RM, returning the RM status.
+    /// `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`): registers a contiguous physical
+    /// address with GSP-RM. The header is the active profile's `rpcAllocMemory` layout
+    /// (`v13_01` on 580/615, `v30_0A` on 620+).
     /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying
     /// `(hdr.client, hdr.memory)` before registering a new firmware object under that key.
     #[inline(never)]
@@ -2485,10 +2486,11 @@ impl Ga10xGpu {
         if hdr.memory != 0 {
             crate::ga10x_objects::reconcile_retained_handle(self, hdr.client, hdr.memory)?;
         }
-        let hdr_bytes = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader::wire_header_bytes();
-        let len = hdr_bytes + 8;
+        let abi = nv_rs_core::profile::rpc_abi();
+        let len = abi.alloc_memory.header_bytes() + 8;
         let b = self.scratch(len)?;
-        hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
+        nv_rs_core::gpu::rpc_layout::encode_alloc(abi.alloc_memory, hdr, &[phys_addr], b)
+            .map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
         Ok(res)
     }

@@ -220,5 +220,6 @@ pub static PROFILE: DriverProfile = DriverProfile {
     uvm_faults: UvmFaults {
         prefetch_fatal: false,
     },
+    rpc_layout: &crate::gpu::rpc_abi_gen::V620_73_04,
     open_items: 0,
 };

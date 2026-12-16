@@ -53,6 +53,8 @@ pub struct DriverProfile {
     pub rusd: Rusd,
     pub defaults: Defaults,
     pub uvm_faults: UvmFaults,
+    /// RPC wire layout selected by this release's VGX version (`gpu::rpc_layout`).
+    pub rpc_layout: &'static crate::gpu::rpc_layout::RpcAbi,
     /// Report items of `reports/driver-profiles/<release>.md` not yet ported or reviewed; logged at selection.
     pub open_items: u32,
 }
@@ -482,6 +484,22 @@ fn active_index() -> Option<usize> {
         return index;
     }
     ACTIVE.load(Ordering::Acquire).checked_sub(1)
+}
+
+/// RPC layouts for the profile in effect, or the 580.178.04 layouts when no profile is active.
+pub fn rpc_abi() -> &'static crate::gpu::rpc_layout::RpcAbi {
+    match active() {
+        Some(profile) => profile.rpc_layout,
+        None => &crate::gpu::rpc_abi_gen::R580,
+    }
+}
+
+/// RM control methods of the profile in effect, or the 580.178.04 dossier when no profile is active.
+pub fn control_methods() -> &'static [ControlMethod] {
+    match active() {
+        Some(profile) => profile.tables.methods,
+        None => &crate::rmapi::control_table::METHODS,
+    }
 }
 
 /// The profile in effect, `None` on the 580.178.04 path.
