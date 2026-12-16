@@ -11350,6 +11350,11 @@ static vm_fault_t nv_rs_dyn_bar1_fault(struct vm_fault *vmf)
             }
         }
     }
+    if (result & VM_FAULT_SIGBUS)
+        pr_warn_ratelimited("nvidia_rs: %s[%d]: dynamic BAR1 fault at page 0x%lx refused (revoked %d, admitted %d, map pages 0x%lx+0x%llx)\n",
+                            current->comm, task_pid_nr(current), vmf->pgoff, map->revoked,
+                            nv_rs_rmapi_dyn_bar1_admitted(map->minor, map->generation),
+                            map->pgoff, map->total_bytes >> PAGE_SHIFT);
     mutex_unlock(&nv_rs_dyn_bar1_lock);
     return result;
 }
@@ -11466,6 +11471,9 @@ static void nv_rs_rmapi_revoke_dyn_bar1_matching_locked(bool by_cookie, u32 gpu_
                 match = (map->gpu_id == gpu_id);
             if (!match)
                 continue;
+            pr_info_ratelimited("nvidia_rs: %s[%d]: dynamic BAR1 map (cookie 0x%llx, 0x%llx bytes) revoked by %pS\n",
+                                current->comm, task_pid_nr(current), map->cookie, map->total_bytes,
+                                __builtin_return_address(0));
             map->revoked = true;
             list_del_init(&map->link);
             if (map->context) {
@@ -11627,10 +11635,17 @@ static int nv_rs_rmapi_dyn_bar1_mmap_setup(struct nv_rs_rmapi_file *context,
     }
     if (map->revoked || !nv_rs_rmapi_dyn_bar1_admitted(map->minor, map->generation)) {
         mutex_unlock(&nv_rs_dyn_bar1_lock);
+        pr_warn_ratelimited("nvidia_rs: %s[%d]: dynamic BAR1 mmap refused: map revoked or GPU not admitted\n",
+                            current->comm, task_pid_nr(current));
         return -ENODEV;
     }
     if (!size || size > map->total_bytes) {
+        /* Read under the lock: a revoke may free the map once it is dropped. */
+        u64 map_bytes = map->total_bytes;
+
         mutex_unlock(&nv_rs_dyn_bar1_lock);
+        pr_warn_ratelimited("nvidia_rs: %s[%d]: dynamic BAR1 mmap of 0x%lx bytes refused: the map has 0x%llx\n",
+                            current->comm, task_pid_nr(current), size, map_bytes);
         return -ERANGE;
     }
     kref_get(&map->refcount);
