@@ -1157,7 +1157,8 @@ static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
-	(void)kms_rm_free_status(h_root, h_parent, h_old);
+	if (!kms_rm_free_status(h_root, h_parent, h_old))
+		kms_fail(0, "RM free of 0x%x under 0x%x failed", h_old, h_parent);
 }
 
 /* NV01_CONTEXT_DMA over h_mem, bound to Core and every ready Window channel:
@@ -1683,12 +1684,20 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
 	if (dev->caps.disp_class != 0) {
 		(void)disp_params;
-		(void)kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY,
-				   dev->caps.disp_class, NULL);
+		u32 ast = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY,
+				       dev->caps.disp_class, NULL);
+
+		if (ast != 0U)
+			kms_fail(0, "NvDisplay class 0x%x alloc: RM status 0x%x",
+				 dev->caps.disp_class, ast);
 	}
 	if (dev->caps.sf_user_class != 0) {
-		(void)kms_rm_alloc(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER,
-				   dev->caps.sf_user_class, NULL);
+		u32 ast = kms_rm_alloc(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER,
+				       dev->caps.sf_user_class, NULL);
+
+		if (ast != 0U)
+			kms_fail(0, "SF user class 0x%x alloc: RM status 0x%x",
+				 dev->caps.sf_user_class, ast);
 	}
 	KMS_MARK("display-class-objects");
 
@@ -4456,8 +4465,9 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 	/* +0x00 u8 subDeviceInstance = 0, +0x04 u32 displayId, +0x08 u8 enable */
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	params[8] = enable ? 1U : 0U;
-	(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			     NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+	if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			   NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params)) != 0U)
+		kms_fail(0, "HDMI %s of display 0x%x failed", enable ? "enable" : "disable", dpy_id);
 }
 
 /* Locate the GPU's sibling function-1 HDA audio PCI device (if present) so
@@ -7260,7 +7270,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	}
 	mutex_unlock(&dev->commit_lock);
 	if (ret == 0 && wait_win_ctrl && !nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put))
-		return -ETIMEDOUT;
+		return kms_fail(-ETIMEDOUT, "head %u: window channel did not go idle", commit->head);
 	return ret;
 }
 

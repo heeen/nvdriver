@@ -15,8 +15,17 @@
 #ifndef NV_RS_TRACE_EMIT_H
 #define NV_RS_TRACE_EMIT_H
 
+#ifdef __KERNEL__
 #include <linux/printk.h>
 #include <linux/types.h>
+#else
+/* Host fixtures (the tests/ mocks) compile the shims without the kernel: report on stderr, no trace. */
+#include <stdio.h>
+#ifndef pr_warn_ratelimited
+#define pr_warn_ratelimited(...) fprintf(stderr, __VA_ARGS__)
+#endif
+#define nv_rs_trace_fail(...) ((void)0)
+#endif
 
 enum nv_rs_semsurf_kind {
 	NV_RS_SEMSURF_WAITER_REGISTER,
@@ -36,10 +45,16 @@ enum nv_rs_flip_kind {
 	NV_RS_FLIP_FAIL,
 };
 
+#ifdef __KERNEL__
 void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status);
 void nv_rs_trace_kms_flip(u32 kind, u32 head, u64 a, u64 b, s32 status);
 void nv_rs_trace_rm_op(u32 client, u32 escape, u32 id, u32 status, u64 dur_ns);
 void nv_rs_trace_fail(const char *module, const char *func, s64 value, u32 budget_ms);
+#else
+#define nv_rs_trace_semsurf(...) ((void)0)
+#define nv_rs_trace_kms_flip(...) ((void)0)
+#define nv_rs_trace_rm_op(...) ((void)0)
+#endif
 
 #define NV_RS_FAIL(module, rc, fmt, ...)                                                    \
 	({                                                                                  \
