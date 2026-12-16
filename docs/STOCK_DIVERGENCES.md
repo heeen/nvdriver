@@ -157,3 +157,15 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
 - **Suspect it when:** never expected to matter; listed for completeness.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`).
 - **Status:** open.
+
+### SD-15: SET_FLIPLOCK_GROUP is refused
+- **Stock:** 580 `SetFlipLockGroup` (`nvkms.c`) validates the request (devices, disps, active heads, modeset
+  ownership) and `nvSetFlipLockGroup` (`nvkms-evo.c`) enables hardware fliplock across the requested heads.
+- **nvdriver:** returns `-EINVAL` for every request, with a one-time warning. Stock's own failures are also
+  `-EINVAL`, so only a valid request differs.
+- **Why:** nothing in nvidia_rs_modeset drives fliplock yet. 620 changed the layout (328 -> 72 bytes), so 620
+  clients are refused before the handler (bead nvd-j8t.15).
+- **Suspect it when:** a multi-head or framelock client (nvidia-settings, a VR compositor) fails to lock flips;
+  dmesg shows "SET_FLIPLOCK_GROUP ... refused".
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_set_fliplock_group`).
+- **Status:** open.

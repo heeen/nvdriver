@@ -246,14 +246,12 @@ extern int nv_rs_nvkms_validate_release_swap_group(u64 address, u32 size, u32 de
 						   u32 swap_group_handle);
 extern int nv_rs_nvkms_validate_switch_mux(u64 address, u32 size, u32 device_handle, u32 disp_handle);
 extern int nv_rs_nvkms_validate_get_mux_state(u64 address, u32 size, u32 device_handle, u32 disp_handle);
-extern int nv_rs_nvkms_validate_set_fliplock_group(u64 address, u32 size, u32 device_handle,
-						   u32 disp_handle, u32 head);
 extern int nv_rs_nvkms_validate_vblank_sem_control(u64 address, u32 size, u32 cmd,
 						   u32 device_handle, u32 disp_handle);
 extern u8 nv_rs_nvkms_vblank_sem_offset_ok(u64 offset, u64 surface_size);
 extern u32 nv_rs_nvkms_vblank_sem_action(u32 request_counter, u32 previous_request_counter,
 					 u32 flags, u64 vblank_count, u64 previous_vblank_count);
-extern int nv_rs_nvkms_validate_580_cmd_64(u64 address, u32 size, u32 device_handle);
+extern int nv_rs_nvkms_validate_vrr_semaphore_request(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 edid_len, u32 mode_index,
 				      void *out_timing);
 extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h,
@@ -307,10 +305,8 @@ extern int nv_rs_nvkms_disp_attr_valid(u32 attr, void *out_valid);
 extern int nv_rs_nvkms_vblank_sync_en(u64 file_id, u32 device_handle, u32 rm_device_id,
 				      u32 head, u32 *out_handle);
 extern int nv_rs_nvkms_vblank_sync_dis(u64 file_id, u32 device_handle, u32 head, u32 handle);
-extern int nv_rs_nvkms_fliplock_set(u32 rm_device_id, u32 head, u32 group_id);
 extern int nv_rs_nvkms_mux_switch(u32 rm_device_id, u32 target_state);
 extern int nv_rs_nvkms_mux_get(u32 rm_device_id, u32 *out_state);
-extern int nv_rs_nvkms_cmd64_mark(u32 rm_device_id, u32 index);
 extern int nv_rs_nvkms_decode_crc32_notifier(const u32 *words, u32 *comp_out,
 					     u32 *rg_out, u32 *out_out);
 extern void nv_rs_nvkms_state_rel_dev(u64 file_id, u32 device_handle);
@@ -7769,15 +7765,15 @@ struct nv_rs_kms_ioctl_params {
 #define NV_RS_KMS_CMD_RELEASE_SWAP_GROUP           53u
 #define NV_RS_KMS_CMD_SWITCH_MUX                   54u
 #define NV_RS_KMS_CMD_GET_MUX_STATE                55u
-#define NV_RS_KMS_CMD_ENABLE_VBLANK_SYNC_OBJECT    56u
-#define NV_RS_KMS_CMD_DISABLE_VBLANK_SYNC_OBJECT   57u
-#define NV_RS_KMS_CMD_NOTIFY_VBLANK                58u
-#define NV_RS_KMS_CMD_SET_FLIPLOCK_GROUP           59u
-#define NV_RS_KMS_CMD_580_CMD_60                   60u /* stock SET_FLIPLOCK_GROUP */
+#define NV_RS_KMS_CMD_EXPORT_VRR_SEMAPHORE_SURFACE 56u
+#define NV_RS_KMS_CMD_ENABLE_VBLANK_SYNC_OBJECT    57u
+#define NV_RS_KMS_CMD_DISABLE_VBLANK_SYNC_OBJECT   58u
+#define NV_RS_KMS_CMD_NOTIFY_VBLANK                59u
+#define NV_RS_KMS_CMD_SET_FLIPLOCK_GROUP           60u
 #define NV_RS_KMS_CMD_ENABLE_VBLANK_SEM_CONTROL    61u
 #define NV_RS_KMS_CMD_DISABLE_VBLANK_SEM_CONTROL   62u
 #define NV_RS_KMS_CMD_ACCEL_VBLANK_SEM_CONTROLS    63u
-#define NV_RS_KMS_CMD_580_CMD_64                   64u
+#define NV_RS_KMS_CMD_VRR_SIGNAL_SEMAPHORE         64u
 #define NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED 65u
 #define NV_RS_KMS_CMD_MAX                          66u
 #define NV_RS_KMS_VERSION_LEN                      32u
@@ -9961,7 +9957,7 @@ static long nv_rs_modeset_enable_vblank_sync_object(struct nv_rs_modeset_file *f
 	u32 req[3] = { 0, 0, 0 }; /* deviceHandle, dispHandle, head */
 	int rc;
 
-	if (!p->address || p->size != 12u)
+	if (!p->address || p->size != 20u)
 		return -EINVAL;
 	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
 		return -EFAULT;
@@ -9969,10 +9965,9 @@ static long nv_rs_modeset_enable_vblank_sync_object(struct nv_rs_modeset_file *f
 							    req[0], req[1], req[2]);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_has_disp_head(f, req[0], req[1], req[2]))
-		return -EINVAL;
-	/* Tegra/host1x vblank syncpt hardware is absent on discrete PCIe GPUs. */
-	return -ENODEV;
+	/* Stock EnableVblankSyncObject: GetPerOpenDisp, then !supportsSyncpts (Tegra-only) fails
+	 * the call on a discrete GPU; nvKmsIoctl turns FALSE into -EINVAL. */
+	return -EINVAL;
 }
 
 static long nv_rs_modeset_disable_vblank_sync_object(struct nv_rs_modeset_file *f,
@@ -9989,9 +9984,55 @@ static long nv_rs_modeset_disable_vblank_sync_object(struct nv_rs_modeset_file *
 							     req[0], req[1], req[2]);
 	if (rc)
 		return rc;
-	if (!nv_rs_modeset_has_disp_head(f, req[0], req[1], req[2]))
+	/* Stock DisableVblankSyncObject fails on !supportsSyncpts like ENABLE. */
+	return -EINVAL;
+}
+
+/* Two 12-byte stock commands with deviceHandle first; returns the device lookup result. */
+static long kms_vrr_semaphore_request(struct nv_rs_modeset_file *f,
+				      const struct nv_rs_kms_ioctl_params *p)
+{
+	u32 req[2] = { 0, 0 }; /* deviceHandle, memFd / vrrSemaphoreIndex */
+	int rc;
+
+	if (!p->address || p->size != 12u)
 		return -EINVAL;
-	return -ENODEV;
+	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
+		return -EFAULT;
+	rc = nv_rs_nvkms_validate_vrr_semaphore_request(p->address, p->size, req[0]);
+	if (rc)
+		return rc;
+	return nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, NULL) ? 0 : -EINVAL;
+}
+
+/* Stock ExportVrrSemaphoreSurface: nvdisplay (C3 and later) sets supportsDisplayRate, so
+ * nvAllocVrrEvo allocates no VRR semaphore surface and nvExportVrrSemaphoreSurface fails. */
+static long nv_rs_modeset_export_vrr_semaphore_surface(struct nv_rs_modeset_file *f,
+						       const struct nv_rs_kms_ioctl_params *p)
+{
+	long rc = kms_vrr_semaphore_request(f, p);
+
+	return rc ? rc : -EINVAL;
+}
+
+/* Stock VrrSignalSemaphore: nvVrrSignalSemaphore is a no-op without the VRR semaphore surface. */
+static long nv_rs_modeset_vrr_signal_semaphore(struct nv_rs_modeset_file *f,
+					       const struct nv_rs_kms_ioctl_params *p)
+{
+	return kms_vrr_semaphore_request(f, p);
+}
+
+/* shortcut: stock SetFlipLockGroup validates the 580 request and programs hardware fliplock
+ * across the requested heads; nothing here drives fliplock, so every request is refused
+ * (stock divergence SD-15). */
+static long nv_rs_modeset_set_fliplock_group(struct nv_rs_modeset_file *f,
+					     const struct nv_rs_kms_ioctl_params *p)
+{
+	(void)f;
+	if (p->address && p->size == 328u)
+		pr_warn_once("nvidia_rs_modeset: SET_FLIPLOCK_GROUP by %s refused: fliplock is not implemented (SD-15)\n",
+			     current->comm);
+	return -EINVAL;
 }
 
 static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
@@ -11723,44 +11764,6 @@ static long nv_rs_modeset_get_mux_state(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
-static long nv_rs_modeset_set_fliplock_group(struct nv_rs_modeset_file *f,
-					     const struct nv_rs_kms_ioctl_params *p)
-{
-	u32 req[4] = { 0, 0, 0, 0 }; /* dev, disp, head, groupId */
-	u32 rm_dev_id = 0;
-	u32 zero = 0;
-	int rc;
-
-	if (!p->address || p->size != 20u)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
-	rc = nv_rs_nvkms_validate_set_fliplock_group(p->address, p->size, req[0], req[1], req[2]);
-	if (rc)
-		return rc;
-	if (!nv_rs_modeset_has_disp_head(f, req[0], req[1], req[2]))
-		return -EINVAL;
-	if (!nv_rs_modeset_get_device_info(f, req[0], &rm_dev_id, NULL, NULL, NULL))
-		return -EINVAL;
-	mutex_lock(&nv_rs_modeset_owner_lock);
-	rc = nv_rs_nvkms_fliplock_set(rm_dev_id, req[2], req[3]);
-	mutex_unlock(&nv_rs_modeset_owner_lock);
-	if (rc)
-		return rc;
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 16u, &zero, sizeof(zero)))
-		return -EFAULT;
-	return 0;
-}
-
-static long nv_rs_modeset_580_cmd_60(struct nv_rs_modeset_file *f,
-				     const struct nv_rs_kms_ioctl_params *p)
-{
-	(void)f;
-	if (!p->address || p->size != 328u)
-		return -EINVAL;
-	return -ENODEV;
-}
-
 /* Stock GetPerOpenDevAndDisp; caller holds f->lock. */
 static struct nv_rs_kms_device_slot *kms_vblank_sem_disp_locked(struct nv_rs_modeset_file *f,
 								 u32 device_handle,
@@ -11985,33 +11988,6 @@ static long nv_rs_modeset_accel_vblank_sem_controls(struct nv_rs_modeset_file *f
 	return rc;
 }
 
-static long nv_rs_modeset_580_cmd_64(struct nv_rs_modeset_file *f,
-				     const struct nv_rs_kms_ioctl_params *p)
-{
-	u32 req[2] = { 0, 0 }; /* dev, index (0..=255) */
-	u32 rm_dev_id = 0;
-	u32 zero = 0;
-	int rc;
-
-	if (!p->address || p->size != 12u)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
-	rc = nv_rs_nvkms_validate_580_cmd_64(p->address, p->size, req[0]);
-	if (rc)
-		return rc;
-	if (!nv_rs_modeset_get_device_info(f, req[0], &rm_dev_id, NULL, NULL, NULL))
-		return -EINVAL;
-	mutex_lock(&nv_rs_modeset_owner_lock);
-	rc = nv_rs_nvkms_cmd64_mark(rm_dev_id, req[1]);
-	mutex_unlock(&nv_rs_modeset_owner_lock);
-	if (rc)
-		return rc;
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 8u, &zero, sizeof(zero)))
-		return -EFAULT;
-	return 0;
-}
-
 static long nv_rs_modeset_headless_disp_cmd(struct nv_rs_modeset_file *f,
 					    const struct nv_rs_kms_ioctl_params *p)
 {
@@ -12181,6 +12157,8 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 		return nv_rs_modeset_switch_mux(f, &p);
 	case NV_RS_KMS_CMD_GET_MUX_STATE:
 		return nv_rs_modeset_get_mux_state(f, &p);
+	case NV_RS_KMS_CMD_EXPORT_VRR_SEMAPHORE_SURFACE:
+		return nv_rs_modeset_export_vrr_semaphore_surface(f, &p);
 	case NV_RS_KMS_CMD_ENABLE_VBLANK_SYNC_OBJECT:
 		return nv_rs_modeset_enable_vblank_sync_object(f, &p);
 	case NV_RS_KMS_CMD_DISABLE_VBLANK_SYNC_OBJECT:
@@ -12189,16 +12167,14 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 		return nv_rs_modeset_notify_vblank(f, &p);
 	case NV_RS_KMS_CMD_SET_FLIPLOCK_GROUP:
 		return nv_rs_modeset_set_fliplock_group(f, &p);
-	case NV_RS_KMS_CMD_580_CMD_60:
-		return nv_rs_modeset_580_cmd_60(f, &p);
 	case NV_RS_KMS_CMD_ENABLE_VBLANK_SEM_CONTROL:
 		return nv_rs_modeset_enable_vblank_sem_control(f, &p);
 	case NV_RS_KMS_CMD_DISABLE_VBLANK_SEM_CONTROL:
 		return nv_rs_modeset_disable_vblank_sem_control(f, &p);
 	case NV_RS_KMS_CMD_ACCEL_VBLANK_SEM_CONTROLS:
 		return nv_rs_modeset_accel_vblank_sem_controls(f, &p);
-	case NV_RS_KMS_CMD_580_CMD_64:
-		return nv_rs_modeset_580_cmd_64(f, &p);
+	case NV_RS_KMS_CMD_VRR_SIGNAL_SEMAPHORE:
+		return nv_rs_modeset_vrr_signal_semaphore(f, &p);
 	default:
 		return nv_rs_modeset_headless_disp_cmd(f, &p);
 	}

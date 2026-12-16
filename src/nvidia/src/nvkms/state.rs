@@ -1700,9 +1700,7 @@ pub struct DisplayControlState {
     disp_attrs: [DispAttrOverride; 32],
     next_vblank_sync_handle: u32,
     vblank_syncs: [VblankEntry; MAX_VBLANK_SYNC_OBJS],
-    fliplock_group: [[u32; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
     mux_state: [u32; MAX_RM_DEVICES as usize],
-    cmd64_marks: [[u8; 32]; MAX_RM_DEVICES as usize], // 256-bit bitmap per device
 }
 
 impl Default for DisplayControlState {
@@ -1737,9 +1735,7 @@ impl DisplayControlState {
                 head: 0,
                 handle: 0,
             }; MAX_VBLANK_SYNC_OBJS],
-            fliplock_group: [[0; MAX_HEADS_PER_DISP as usize]; MAX_RM_DEVICES as usize],
             mux_state: [1; MAX_RM_DEVICES as usize], // 1 = discrete GPU active
-            cmd64_marks: [[0; 32]; MAX_RM_DEVICES as usize],
         }
     }
 
@@ -1943,19 +1939,6 @@ impl DisplayControlState {
         count
     }
 
-    pub fn set_fliplock_group(
-        &mut self,
-        rm_device_id: u32,
-        head: u32,
-        group_id: u32,
-    ) -> Result<(), i32> {
-        if rm_device_id >= MAX_RM_DEVICES || head >= MAX_HEADS_PER_DISP {
-            return Err(EINVAL);
-        }
-        self.fliplock_group[rm_device_id as usize][head as usize] = group_id;
-        Ok(())
-    }
-
     pub fn switch_mux(&mut self, rm_device_id: u32, target_state: u32) -> Result<(), i32> {
         if rm_device_id >= MAX_RM_DEVICES || target_state > 2 {
             return Err(EINVAL);
@@ -1972,28 +1955,6 @@ impl DisplayControlState {
             return Err(EINVAL);
         }
         Ok(self.mux_state[rm_device_id as usize])
-    }
-
-    /// Stock 580 `cmd = 64` (`_nv003283kms`): sets `device.slot[index] = 1` for `index <= 255`.
-    pub fn mark_cmd64_slot(&mut self, rm_device_id: u32, index: u32) -> Result<(), i32> {
-        if rm_device_id >= MAX_RM_DEVICES {
-            return Err(EINVAL);
-        }
-        if index <= 0xff {
-            let byte = (index / 8) as usize;
-            let bit = 1u8 << (index % 8);
-            self.cmd64_marks[rm_device_id as usize][byte] |= bit;
-        }
-        Ok(())
-    }
-
-    pub fn is_cmd64_marked(&self, rm_device_id: u32, index: u32) -> bool {
-        if rm_device_id >= MAX_RM_DEVICES || index > 0xff {
-            return false;
-        }
-        let byte = (index / 8) as usize;
-        let bit = 1u8 << (index % 8);
-        (self.cmd64_marks[rm_device_id as usize][byte] & bit) != 0
     }
 
     pub fn release_device(&mut self, file_id: u64, device_handle: u32) {
@@ -2249,7 +2210,7 @@ mod tests {
     }
 
     #[test]
-    fn display_attrs_vblank_mux_and_cmd64_state() {
+    fn display_attrs_vblank_and_mux_state() {
         let mut st = DisplayControlState::new();
         assert_eq!(st.set_dpy_attr(0, 1, 0, 50), Err(EOPNOTSUPP)); // BacklightBrightness unsupported
         assert_eq!(st.get_dpy_attr(0, 1, 0), Ok(100)); // unchanged default
@@ -2271,17 +2232,12 @@ mod tests {
         let vs = st.enable_vblank_sync(10, 1, 0, 0).unwrap();
         assert_eq!(st.disable_vblank_sync(10, 1, 0, vs), Ok(()));
 
-        assert_eq!(st.set_fliplock_group(0, 0, 3), Ok(()));
         assert_eq!(st.get_mux_state(0), Ok(1));
         assert_eq!(st.switch_mux(0, 2), Err(EOPNOTSUPP));
         assert_eq!(st.get_mux_state(0), Ok(1));
         assert_eq!(st.switch_mux(0, 0), Ok(()));
         assert_eq!(st.get_mux_state(0), Ok(1));
         assert_eq!(st.switch_mux(0, 3), Err(EINVAL));
-
-        assert!(!st.is_cmd64_marked(0, 5));
-        assert_eq!(st.mark_cmd64_slot(0, 5), Ok(()));
-        assert!(st.is_cmd64_marked(0, 5));
     }
 
     #[test]
