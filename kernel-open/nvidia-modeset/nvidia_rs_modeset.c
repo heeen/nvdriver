@@ -905,6 +905,7 @@ struct nv_rs_kms_device {
 	bool connector_probe_ok;
 	bool dp_manual_enabled;
 	bool dp_uhbr_capable;
+	u32 dp_caps_logged;	/* dpy ids whose raw DPCD link caps were printed */
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
@@ -4984,6 +4985,20 @@ static int kms_dp_read_rx_link_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id
 	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
 				     &aux_rd_int, 1U, false))
 		return KMS_DP_RX_CAPS_UNAVAILABLE;
+	/* Once per sink: both cap copies, so a link-rate limit can be told apart from a misread. */
+	if (!(dev->dp_caps_logged & dpy_id)) {
+		u8 base[2] = { 0 }, ext[2] = { 0 };
+		bool base_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAX_LINK_RATE, base, 2U, false);
+		bool ext_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_EXTENDED_MAX_LINK_RATE,
+						      ext, 2U, false);
+
+		dev->dp_caps_logged |= dpy_id;
+		pr_info("nvidia_rs_modeset: dpy 0x%x DPCD: 0x000e=0x%02x (extended caps %s), max link rate/lanes base 0x%02x/0x%02x%s, extended 0x%02x/0x%02x%s\n",
+			dpy_id, aux_rd_int,
+			(aux_rd_int & NV_DPCD14_EXTENDED_RX_CAP_BIT) ? "used" : "not advertised",
+			base[0], base[1], base_ok ? "" : " (read failed)",
+			ext[0], ext[1], ext_ok ? "" : " (read failed)");
+	}
 	if ((aux_rd_int & NV_DPCD14_EXTENDED_RX_CAP_BIT) != 0U) {
 		return kms_dp_aux_transfer_gsp(dev, dpy_id,
 					       NV_DPCD14_EXTENDED_MAX_LINK_RATE,
