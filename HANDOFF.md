@@ -4,6 +4,48 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-0. Workstation RTX 2080 (TU104, GSP): dynamic BAR1 arena for VRAM above the window (2026-12-16, bead nvd-j8t.28)
+
+- **Bug:** with a 256 MiB BAR1 and 8 GiB VRAM, `Ga10xMem::bar1_identity` mapped only VRAM `[0, 256 MiB)` 1:1, so
+  `RM_MAP_MEMORY` of any object above it failed in `nv_rs_gpu_slot_validate_bar1` with `NV_ERR_INVALID_ARGUMENT`
+  (the 620 greeter's `CPMMListener` thread retried 100+ times). Stock CPU-RM maps all of BAR1 on demand
+  (`kbusInitBar1_GM107`, `kbusMapFbAperture_GM107`, 64 KiB pages when BAR1 <= 256 MiB).
+- **Change (`spike-620`, uncommitted at the time of the first live run):** BAR1 below `client_base` rounded up + 2 MiB
+  stays 1:1 (nvdriver's page-table pool, the probe page); the rest is an arena of 64 KiB pages
+  (`DynamicBar1Allocator::init_window`, one 256 B big-page table per 2 MiB, dual PD0 entries), reached through the
+  existing `bar1_dynamic_map/unmap` and `nv_rs_rmapi_os_map_video_dyn`. `bar1_mapped` shrinks to the window, so
+  dma-buf export, P2P via BAR1 and `modeset_vram_alloc`'s BAR1-mappable fallback are limited to it.
+- **Live check:** `nv620-spike/tools/bar1_arena_test.py` (raw RM client: VRAM above 256 MiB, map, pattern, remap)
+  with `NO_GREETER=1 flr-cycle.sh`, then the greeter. A bad PD0 write would also break the page-table pool mapping
+  (bring-up errors right after `BAR1 arena:` in dmesg): FLR back to the previous build.
+- **Live results (2026-12-16, FLR cycles 15-24, taint stayed 12289):**
+  - The arena itself is correct: boot self-check (4 pages, then 4 more at the reused arena addresses, i.e. 64 KiB
+    big pages and BAR1 TLB invalidation), `bar1_arena_test.py` (VRAM above 256 MiB) and `bar1_cross_test.py` (one
+    object across the window end, arena map vs static map, 256/256 pages both ways) all pass.
+  - **But it blanks the display** (A/B against the pre-arena build in worktree `../nvdriver-ab`, same session: greeter
+    and `modetest -s 74@41:1920x1080` visible there, black with the arena; webcam `nv620-spike/webcam/`).
+  - Root cause: every KMS buffer (fbcon 0x1fa4000, dumb 0x7e9000, kwin scanout) fails its RM `0x40` alloc in
+    `kms_alloc_memory` with **0x29 INVALID_FLAGS** (silent until now; pre-existing, also before the arena; the same
+    request from a userspace client succeeds, so it is the kernel/modeset path), falls to
+    `nv_rs_modeset_vram_alloc(BAR1-mappable)`, which only allocates inside the static window ([108, 256) MiB before,
+    [108, 110) MiB now), and lands in system pages that Turing cannot scan out without a ContextDma.
+  - Ruled out with evidence: big-page size, TLB staleness, PTE kind/caching (static and dynamic user maps are both
+    WC), revokes (only per-cookie unmaps happen), scrub timing, userspace (kwin and greeter issue identical ioctls
+    with identical results in both builds).
+  - Decision (user, 2026-12-16): stock-like lazy BAR1 — KMS buffers allocated anywhere in VRAM without BAR1, mapped
+    through the arena only while the CPU maps them (drm mmap/vmap), as stock NVKMS does; fix the 0x29 from stock first.
+  - **Fixed:** the 0x29 came from nvdriver's own request (flags MAP_NOT_REQUIRED, attr PAGE_SIZE_BIG; confirmed on
+    the pre-arena build too). `kms_alloc_memory` now sends stock `nvKmsKapiAllocateVideoMemory`'s SCANOUT request
+    (owner 0xdcba, type PRIMARY, flags ALIGNMENT_FORCE|FORCE_MEM_GROWS_UP, attr CONTIGUOUS (+BL/depth/compr), attr2
+    GPU_CACHEABLE_NO|ISO_YES, align 4 KiB). Allocations and imports no longer take BAR1; `kms_map_bar1` (ops
+    `map_bar1`) maps on the first drm mmap/vmap/prime-fence/vblank-sem kernel map (RM mapping, static window, then
+    arena) and keeps it until free. drm vmap of arena-backed memory is allowed now (fbdev; the earlier
+    `-EOPNOTSUPP` fired a `Damage blitter failed: ret=-95` WARN, taint 12289->12801 this boot).
+  - Live (FLR cycle 26): fbcon text, `modetest -s 74@41:1920x1080` bars and the sddm greeter all visible on the
+    arena build (`nv620-spike/webcam/lazy-*.jpg`), no new WARN.
+  - Open: arena pages of a CPU-mapped buffer are kept until free (stock unmaps with the last CPU mapping); BAR1
+    revoke across suspend/park for arena maps (bead).
+
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
 - **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**

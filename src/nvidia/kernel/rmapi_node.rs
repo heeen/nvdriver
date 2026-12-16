@@ -648,6 +648,37 @@ pub(crate) fn bar1_dynamic_active(gpu_id: u32) -> bool {
     }
 }
 
+/// A GSP GPU's BAR1 arena (`Ga10xMem::bar1_dyn_map`), when its BAR1 is smaller than its video memory.
+#[cfg(not(nv_rs_edu_guest))]
+fn ga10x_bar1_arena(gpu_id: u32) -> Option<&'static mut crate::ga10x::Ga10xGpu> {
+    crate::ga10x::get(gpu_id).filter(|g| g.mem.bar1_dyn_active())
+}
+
+/// `[offset, offset + length)` of `gpu_id`'s video memory is CPU-mapped through dynamic BAR1: all of it on a
+/// dynamic-BAR1 GV100, and on a GSP GPU whatever its static window does not reach.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_dynamic_for(gpu_id: u32, offset: u64, length: u64) -> bool {
+    bar1_dynamic_active(gpu_id)
+        || ga10x_bar1_arena(gpu_id).is_some_and(|g| {
+            offset.checked_add(length).is_none_or(|end| end > g.mem.bar1_mapped)
+        })
+}
+
+/// Opens a GSP GPU's BAR1 arena to mappings once the GPU is published, as the GV100 runtime does after activation.
+/// The caller holds the RM API node lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn ga10x_bar1_arena_open(gpu_id: u32) {
+    if ga10x_bar1_arena(gpu_id).is_some() {
+        unsafe { nv_rs_rmapi_dyn_bar1_ready(gpu_id) };
+    }
+}
+
+/// [`bar1_dynamic_map`] can map on `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bar1_dynamic_available(gpu_id: u32) -> bool {
+    bar1_dynamic_active(gpu_id) || ga10x_bar1_arena(gpu_id).is_some()
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_stats(gpu_id: u32) -> Option<(u64, u64)> {
     unsafe {
@@ -669,6 +700,10 @@ pub(crate) fn bar1_dynamic_map(
     unsafe {
         if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {
             return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        if let Some(g) = ga10x_bar1_arena(gpu_id) {
+            // the arena never splits an extent: `allow_discontig` has nothing to choose
+            return g.mem.bar1_dyn_map(extents, read_only, out_extents);
         }
         let Some(engine) = (*ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
             return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
@@ -706,6 +741,10 @@ pub(crate) fn bar1_dynamic_map_contiguous(
 #[inline(never)]
 pub(crate) fn bar1_dynamic_unmap(gpu_id: u32, cookie: u64) {
     if cookie == 0 {
+        return;
+    }
+    if let Some(g) = ga10x_bar1_arena(gpu_id) {
+        g.mem.bar1_dyn_unmap(cookie);
         return;
     }
     unsafe {
@@ -6867,7 +6906,7 @@ pub(crate) unsafe fn modeset_bar1_map(
         let Some(node) = live_rmapi_node_ref() else {
             return -19; // -ENODEV
         };
-        if !bar1_dynamic_active(gpu_id) {
+        if !bar1_dynamic_available(gpu_id) {
             return -95; // -EOPNOTSUPP
         }
         if !nv_rs_rmapi_dyn_bar1_is_live(gpu_id) {

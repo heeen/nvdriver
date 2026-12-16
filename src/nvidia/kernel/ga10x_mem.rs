@@ -20,8 +20,15 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
+use nv_rs_core::mmu::bar1_dynamic::{Bar1Chunk, Bar1PteOp, DynamicBar1Allocator};
+use nv_rs_core::rmapi::memory::Extent;
+use nv_rs_core::rmapi::slab::DynVec;
+use nv_rs_core::rmapi::status;
 use nv_rs_core::uvm::mmu_v3;
+
+type KernelAlloc = crate::rmapi_node::kernel_alloc::KernelAlloc;
 
 unsafe extern "C" {
     fn nv_rs_pci_context_wc_flush();
@@ -135,6 +142,13 @@ pub(crate) struct Ga10xMem {
     int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// BAR1 above the static window, mapped on demand with 64 KiB pages (stock maps all of BAR1 this way,
+    /// `kbusMapFbAperture_GM107`; nvdriver keeps the window for its own page-table pool). Inactive on MMU
+    /// version 3 and when BAR1 covers all video memory.
+    bar1_dyn: DynamicBar1Allocator<KernelAlloc>,
+    /// The arena's 64 KiB page tables: 256 B per 2 MiB of BAR1 from `bar1_mapped` up, contiguous.
+    bar1_dyn_pt: u64,
+    bar1_inval: fw::Bar1Invalidate,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
@@ -250,6 +264,8 @@ impl Ga10xMem {
     }
 
     pub fn fini(&mut self) {
+        self.bar1_dyn.clear_and_free();
+        self.bar1_dyn_pt = 0;
         for entry in &mut self.pd0_cache {
             *entry = core::hint::black_box((0, 0, 0));
         }
@@ -823,10 +839,40 @@ impl Ga10xMem {
             self.free(pd1, uppers << 12);
             return Err(ENOMEM);
         };
+        // A BAR1 smaller than video memory keeps a static window for nvdriver's page-table pool and the first 2 MiB
+        // of the client heap (the probe page; `modeset_vram_alloc`'s BAR1-mappable range), and maps the rest on
+        // demand (`bar1_dyn_map`), 64 KiB pages under one dual PD0 entry per 2 MiB.
+        let arena_from = (self.client_base & !0x1f_ffff) + (2 << 20);
+        let window = if !self.v3 && vram < self.info.fb_length && arena_from < len {
+            arena_from
+        } else {
+            len
+        };
+        let arena_pt_bytes = ((len - window) >> 21) * 256;
+        let arena_pt = if arena_pt_bytes == 0 {
+            0
+        } else {
+            let Some(pt) = self.alloc_top((arena_pt_bytes + 0xfff) & !0xfff, 0x1000) else {
+                self.free(pd0, (n_pd0 as u64) << 12);
+                self.free(pd1, uppers << 12);
+                return Err(ENOMEM);
+            };
+            self.fill_ptes(pt, 0, arena_pt_bytes / 8, SPARSE_PTE);
+            pt
+        };
         let mut va = 0u64;
         while va < len {
-            let pte = self.pte(va, false, 0, false, false);
-            self.wr64(pd0 + (va >> 21) * 16, pte);
+            if va < window {
+                let pte = self.pte(va, false, 0, false, false);
+                self.wr64(pd0 + (va >> 21) * 16, pte);
+            } else {
+                let (big, small) = nv_rs_core::mmu::bar1_dynamic::dual_pde_words(
+                    Some(arena_pt + ((va - window) >> 21) * 256),
+                    None,
+                );
+                self.wr64(pd0 + (va >> 21) * 16, big);
+                self.wr64(pd0 + (va >> 21) * 16 + 8, small);
+            }
             va += 2 << 20;
         }
         for i in 0..n_pd0 as u64 {
@@ -861,8 +907,9 @@ impl Ga10xMem {
             small = Some(pt);
         }
         let entry = self.pde(pd1 + ((uppers - 1) << 12));
+        let mapped = vram.min(window);
         let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
-            self.bar1_check(vram)
+            self.bar1_check(mapped)
         });
         if let Err((e, rollback)) = r {
             // without the invalidate the GPU may still walk these tables: then they stay allocated
@@ -871,6 +918,9 @@ impl Ga10xMem {
                 self.free(pd1, uppers << 12);
                 if let Some(pt) = small {
                     self.free(pt, 0x1000);
+                }
+                if arena_pt != 0 {
+                    self.free(arena_pt, (arena_pt_bytes + 0xfff) & !0xfff);
                 }
             }
             crate::ga10x_gsp::error(
@@ -883,8 +933,25 @@ impl Ga10xMem {
             );
             return Err(e);
         }
-        self.bar1_mapped = vram;
+        self.bar1_mapped = mapped;
         self.bar1_doorbell = if self.v3 { vram } else { 0 };
+        self.bar1_inval = kind;
+        if arena_pt != 0 {
+            let top = (len - nv_rs_core::mmu::bar1_dynamic::BAR1_TOP_GUARD) & !0xffff;
+            let rc = self.bar1_dyn.init_window(window, top);
+            if rc.is_ok() {
+                self.bar1_dyn_pt = arena_pt;
+                let _ = self.bar1_dyn_check();
+            }
+            crate::ga10x_gsp::note(
+                self.regs.0,
+                b"BAR1 arena: on-demand 64 KiB pages (from, to, page tables, status)\0",
+                window,
+                top,
+                arena_pt,
+                rc.err().map_or(0, |e| u64::from(e.0)),
+            );
+        }
         if self.int_top <= vram {
             let wc_rc = unsafe {
                 nv_rs_pci_bar1_wc_map(self.regs.0, self.int_floor, self.int_top - self.int_floor)
@@ -930,13 +997,196 @@ impl Ga10xMem {
 
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
     #[inline(never)]
+    /// The BAR1 arena takes mappings.
+    pub fn bar1_dyn_active(&self) -> bool {
+        self.bar1_dyn_pt != 0 && self.bar1_dyn.is_active()
+    }
+
+    /// Maps `extents` (video memory offset, bytes) into the BAR1 arena, reusing a span that already covers one
+    /// (`reusemappingdb`). Their BAR1 offsets go to `out`, in order. Returns the cookie for [`Self::bar1_dyn_unmap`].
+    #[inline(never)]
+    pub fn bar1_dyn_map(
+        &mut self,
+        extents: &[(u64, u64)],
+        read_only: bool,
+        out: &mut crate::kernel_vec::KernelVec<Extent>,
+    ) -> Result<u64, NvStatus> {
+        out.clear();
+        if !self.bar1_dyn_active() {
+            return Err(status::NOT_SUPPORTED);
+        }
+        let mut chunks = DynVec::<Bar1Chunk, KernelAlloc>::new();
+        let mut ops = DynVec::<Bar1PteOp, KernelAlloc>::new();
+        let r = self.bar1_dyn_install(extents, read_only, out, &mut chunks, &mut ops);
+        chunks.clear_and_free();
+        ops.clear_and_free();
+        if r.is_err() {
+            out.clear();
+        }
+        r
+    }
+
+    fn bar1_dyn_install(
+        &mut self,
+        extents: &[(u64, u64)],
+        read_only: bool,
+        out: &mut crate::kernel_vec::KernelVec<Extent>,
+        chunks: &mut DynVec<Bar1Chunk, KernelAlloc>,
+        ops: &mut DynVec<Bar1PteOp, KernelAlloc>,
+    ) -> Result<u64, NvStatus> {
+        let cookie = self
+            .bar1_dyn
+            .reserve(extents, read_only, false, chunks, ops)?;
+        for c in chunks.as_slice() {
+            let last = c.bar1_offset + (c.length - 1);
+            if out
+                .push(Extent {
+                    base: c.bar1_offset,
+                    last,
+                })
+                .is_none()
+            {
+                self.bar1_dyn.rollback_uninstalled(cookie);
+                return Err(status::NO_MEMORY);
+            }
+        }
+        if ops.is_empty() {
+            return Ok(cookie);
+        }
+        let flags = self.pte(0, false, 0, false, read_only);
+        let mut written = true;
+        for op in ops.as_slice() {
+            written &= self
+                .write_vram_ptes(
+                    self.bar1_dyn_pt,
+                    self.bar1_dyn_index(op),
+                    op.vram_phys_aligned,
+                    0x1_0000,
+                    flags,
+                    op.mapped_bytes >> 16,
+                )
+                .is_ok();
+        }
+        if !written || self.bar1_dyn_sync().is_err() {
+            self.bar1_dyn_unmap(cookie);
+            return Err(status::INVALID_STATE);
+        }
+        Ok(cookie)
+    }
+
+    /// Drops `cookie`'s references; spans nothing else uses go back to sparse and, once the TLB forgot them, to the
+    /// free list.
+    #[inline(never)]
+    pub fn bar1_dyn_unmap(&mut self, cookie: u64) {
+        let mut ops = DynVec::<Bar1PteOp, KernelAlloc>::new();
+        if matches!(self.bar1_dyn.begin_unmap(cookie, &mut ops), Ok(true)) && !ops.is_empty() {
+            let mut cleared = true;
+            for op in ops.as_slice() {
+                cleared &= self
+                    .write_vram_ptes(
+                        self.bar1_dyn_pt,
+                        self.bar1_dyn_index(op),
+                        0,
+                        0,
+                        SPARSE_PTE,
+                        op.mapped_bytes >> 16,
+                    )
+                    .is_ok();
+            }
+            if cleared && self.bar1_dyn_sync().is_ok() {
+                self.bar1_dyn.finish_unmap_va(ops.as_slice());
+            } else {
+                // shortcut: the range stays out of the free list for good, as a stale translation may still name it;
+                // retry it later (GV100's `pending_unmap_ops`) if this ever shows up.
+                crate::ga10x_gsp::error(
+                    self.regs.0,
+                    b"BAR1 arena: unmap not confirmed, range retired (cookie, spans)\0",
+                    cookie,
+                    ops.len() as u64,
+                    0,
+                    0,
+                );
+            }
+        }
+        ops.clear_and_free();
+    }
+
+    /// `op`'s first entry in the arena's page tables (32 per 2 MiB, contiguous).
+    fn bar1_dyn_index(&self, op: &Bar1PteOp) -> u64 {
+        (op.bar1_va - self.bar1_mapped) >> 16
+    }
+
+    /// Page-table writes visible, then BAR1's translations dropped (`kbusFlush` + BAR1 TLB invalidate).
+    fn bar1_dyn_sync(&self) -> Result<(), i32> {
+        self.fb_flush()?;
+        self.bar1_inval.issue(self, self.info.bar1_pde)
+    }
+
     fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
         let va = fw::bar1_probe_va(self.client_base, self.client_last, mapped_len).ok_or(EINVAL)?;
+        self.bar1_probe(
+            va,
+            va,
+            b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
+        )
+    }
+
+    /// The arena reaches the video memory it names: four 64 KiB pages of the static window around the probe page,
+    /// mapped a second time through the arena, each written and read both ways (four pages, so a big page size
+    /// other than 64 KiB shows up). The range is then unmapped and the next four pages mapped, which reuses the
+    /// same arena addresses, so a translation the BAR1 TLB kept from the first map shows up too. On failure the
+    /// arena stays off.
+    fn bar1_dyn_check(&mut self) -> Result<(), i32> {
+        const PAGES: u64 = 4;
+        let va = fw::bar1_probe_va(self.client_base, self.client_last, self.bar1_mapped)
+            .ok_or(EINVAL)?
+            & !0xffff;
+        let mut r = Ok(());
+        for round in 0..2 {
+            let vram = va + round * (PAGES << 16);
+            if vram + (PAGES << 16) > self.bar1_mapped {
+                break;
+            }
+            r = r.and(self.bar1_dyn_check_range(vram, PAGES));
+        }
+        if r.is_err() {
+            self.bar1_dyn.clear_and_free();
+            self.bar1_dyn_pt = 0;
+        }
+        r
+    }
+
+    fn bar1_dyn_check_range(&mut self, vram: u64, pages: u64) -> Result<(), i32> {
+        let mut out = crate::kernel_vec::KernelVec::new();
+        let r = match self.bar1_dyn_map(&[(vram, pages << 16)], false, &mut out) {
+            Ok(cookie) => {
+                let bar1 = out.as_slice()[0].base;
+                let mut r = Ok(());
+                for page in 0..pages {
+                    let at = (page << 16) + 0x1000;
+                    r = r.and(self.bar1_probe(
+                        vram + at,
+                        bar1 + at,
+                        b"BAR1 arena check: window->arena, arena->window (want 6a102b1a, 51de0ba1)\0",
+                    ));
+                }
+                self.bar1_dyn_unmap(cookie);
+                r
+            }
+            Err(_) => Err(EIO),
+        };
+        out.clear_and_free();
+        r
+    }
+
+    /// Writes video memory `vram` through the BAR0 window and reads it at BAR1 offset `bar1`, then the other way
+    /// round on the next word; notes both reads under `what`.
+    fn bar1_probe(&self, vram: u64, bar1: u64, what: &'static [u8]) -> Result<(), i32> {
         let pci = self.regs.0;
-        if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
+        if unsafe { nv_rs_pci_bar1_map(pci, bar1, 0x1000) } != 0 {
             return Err(EIO);
         }
-        self.wr32(va, 0x6a10_2b1a);
+        self.wr32(vram, 0x6a10_2b1a);
         let (mut got, mut flush) = (0u32, 0u32);
         unsafe {
             nv_rs_pci_bar1_read32(pci, 0, &mut got);
@@ -944,17 +1194,10 @@ impl Ga10xMem {
             nv_rs_pci_bar1_read32(pci, 4, &mut flush);
             nv_rs_pci_bar1_unmap(pci);
         }
-        let back = self.rd32(va + 4);
-        self.wr32(va, 0);
-        self.wr32(va + 4, 0);
-        crate::ga10x_gsp::note(
-            pci,
-            b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
-            u64::from(got),
-            u64::from(back),
-            0,
-            0,
-        );
+        let back = self.rd32(vram + 4);
+        self.wr32(vram, 0);
+        self.wr32(vram + 4, 0);
+        crate::ga10x_gsp::note(pci, what, u64::from(got), u64::from(back), bar1, 0);
         if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
             Ok(())
         } else {
