@@ -428,6 +428,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_note_kernel_status(escape: u32, id: u32, status: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_acquire_kms_pages(
@@ -659,9 +661,7 @@ fn ga10x_bar1_arena(gpu_id: u32) -> Option<&'static mut crate::ga10x::Ga10xGpu> 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_for(gpu_id: u32, offset: u64, length: u64) -> bool {
     bar1_dynamic_active(gpu_id)
-        || ga10x_bar1_arena(gpu_id).is_some_and(|g| {
-            offset.checked_add(length).is_none_or(|end| end > g.mem.bar1_mapped)
-        })
+        || ga10x_bar1_arena(gpu_id).is_some_and(|g| !g.mem.bar1_window_covers(offset, length))
 }
 
 /// Opens a GSP GPU's BAR1 arena to mappings once the GPU is published, as the GV100 runtime does after activation.
@@ -6918,8 +6918,19 @@ pub(crate) unsafe fn modeset_bar1_map(
         let mut extents = crate::kernel_vec::AutoKernelVec::new();
         let cookie = match bar1_dynamic_map(gpu_id, &[(vram_offset, size)], false, false, &mut extents.0) {
             Ok(c) => c,
-            Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
-            Err(_) => return -12, // -ENOMEM
+            // Keep the cause apart: a full arena is not a failed page-table write.
+            Err(st) => {
+                use nv_rs_core::rmapi::status;
+                return if st == status::INVALID_ARGUMENT || st == status::INVALID_ADDRESS {
+                    EINVAL
+                } else if st == status::NO_MEMORY {
+                    -12 // -ENOMEM
+                } else if st == status::NOT_SUPPORTED {
+                    -95 // -EOPNOTSUPP
+                } else {
+                    -5 // -EIO
+                };
+            }
         };
         let slice = extents.0.as_slice();
         if slice.len() != 1 || cookie == 0 {
@@ -7006,25 +7017,11 @@ impl Drop for FastNonstallSyncGuard {
 ///   - `0x3d` = NVOS61 (`AddVblankCallback`, handled in `modeset_ffi::nv_rs_modeset_op`)
 ///   - `0x3e` = NVOS57 (`RM_SHARE`, `0x18` B inline at `+8`)
 #[inline(never)]
-pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
-    #[cfg(nv_rs_edu_guest)]
-    {
-        let _ = ops_cmd;
-    }
-    #[cfg(not(nv_rs_edu_guest))]
+/// The escape, block length, control-node flag and parameter block of a kernel-client RM op
+/// (`ops_cmd`: op number at +0, the NVOS block or, for NVOS32, a pointer to it at +8).
+unsafe fn kernel_op_block(ops_cmd: *mut core::ffi::c_void) -> Option<(u32, usize, bool, *mut u8)> {
     unsafe {
-        if ops_cmd.is_null() {
-            return;
-        }
-        let node = RMAPI_NODE_PTR;
-        if node.is_null() {
-            return;
-        }
-        if !is_aligned(node) {
-            return;
-        }
-        let op = *(ops_cmd as *const u32);
-        let (escape, top_len, control_node, is_ptr) = match op {
+        let (escape, top_len, control_node, is_ptr) = match *(ops_cmd as *const u32) {
             0x00 => (0x29u32, 0x10usize, true, false), // NVOS00 -> NV_ESC_RM_FREE
             0x02 => (0x27u32, 0x38usize, false, false), // NVOS02 -> NV_ESC_RM_ALLOC_MEMORY
             0x15 => (0x2bu32, 0x30usize, true, false), // NVOS64 -> NV_ESC_RM_ALLOC
@@ -7038,16 +7035,66 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             0x36 => (0x2au32, 0x20usize, true, false), // NVOS54 -> NV_ESC_RM_CONTROL
             0x37 => (0x34u32, 0x1cusize, true, false), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
             0x3e => (0x35u32, 0x18usize, true, false), // NVOS57 -> NV_ESC_RM_SHARE
-            _ => return,
+            _ => return None,
         };
         let top_ptr = if is_ptr {
-            let p = *((ops_cmd as *const u8).add(8) as *const u64) as *mut u8;
-            if p.is_null() {
-                return;
-            }
-            p
+            *((ops_cmd as *const u8).add(8) as *const u64) as *mut u8
         } else {
             (ops_cmd as *mut u8).add(8)
+        };
+        (!top_ptr.is_null()).then_some((escape, top_len, control_node, top_ptr))
+    }
+}
+
+/// Reports a failed kernel-client RM op (nvkms, our modeset module) once per kind: their callers
+/// often take a fallback without saying so, which hid a modeset alloc that always failed.
+pub(crate) unsafe fn note_kernel_op_status(ops_cmd: *mut core::ffi::c_void) {
+    unsafe {
+        let Some((escape, top_len, _, top_ptr)) = kernel_op_block(ops_cmd) else {
+            return;
+        };
+        let top = slice::from_raw_parts(top_ptr, top_len);
+        let Some(off) = nv_rs_core::rmapi::node::status_offset(escape, top_len) else {
+            return;
+        };
+        let status = nv_rs_core::le::idx::u32(top, off);
+        if status == 0 {
+            return;
+        }
+        // The class of an RM_ALLOC, the command of an RM_CONTROL.
+        let id = match escape {
+            0x2b => nv_rs_core::le::idx::u32(top, 12),
+            0x2a => nv_rs_core::le::idx::u32(top, 8),
+            _ => 0,
+        };
+        // An answer, not a failure: NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER on a value already reached
+        // (NV_ERR_ALREADY_SIGNALLED); the caller then signals at once.
+        if escape == 0x2a && id == 0x00da_0003 && status == 0x7b {
+            return;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        nv_rs_rmapi_note_kernel_status(escape, id, status);
+        #[cfg(nv_rs_edu_guest)]
+        let _ = id;
+    }
+}
+
+pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = ops_cmd;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        if ops_cmd.is_null() {
+            return;
+        }
+        let node = RMAPI_NODE_PTR;
+        if !valid(node) {
+            return;
+        }
+        let Some((escape, top_len, control_node, top_ptr)) = kernel_op_block(ops_cmd) else {
+            return;
         };
         let top = slice::from_raw_parts_mut(top_ptr, top_len);
         const MODESET_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;

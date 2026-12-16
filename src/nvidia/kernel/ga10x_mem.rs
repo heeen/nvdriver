@@ -851,10 +851,11 @@ impl Ga10xMem {
             len
         };
         let arena_pt_bytes = ((len - window) >> 21) * 256;
+        let arena_pt_alloc = fw::align_up(arena_pt_bytes, 0x1000);
         let arena_pt = if arena_pt_bytes == 0 {
             0
         } else {
-            let Some(pt) = self.alloc_top((arena_pt_bytes + 0xfff) & !0xfff, 0x1000) else {
+            let Some(pt) = self.alloc_top(arena_pt_alloc, 0x1000) else {
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, uppers << 12);
                 return Err(ENOMEM);
@@ -922,7 +923,7 @@ impl Ga10xMem {
                     self.free(pt, 0x1000);
                 }
                 if arena_pt != 0 {
-                    self.free(arena_pt, (arena_pt_bytes + 0xfff) & !0xfff);
+                    self.free(arena_pt, arena_pt_alloc);
                 }
             }
             crate::ga10x_gsp::error(
@@ -940,18 +941,21 @@ impl Ga10xMem {
         self.bar1_inval = kind;
         if arena_pt != 0 {
             let top = (len - nv_rs_core::mmu::bar1_dynamic::BAR1_TOP_GUARD) & !0xffff;
-            let rc = self.bar1_dyn.init_window(window, top);
-            if rc.is_ok() {
-                self.bar1_dyn_pt = arena_pt;
-                let _ = self.bar1_dyn_check();
-            }
+            // NV status of the allocator, or the self-check's errno with bit 32 set; 0 when the arena is on.
+            let rc = match self.bar1_dyn.init_window(window, top) {
+                Err(e) => u64::from(e.0),
+                Ok(()) => {
+                    self.bar1_dyn_pt = arena_pt;
+                    self.bar1_dyn_check().err().map_or(0, |e| (1 << 32) | u64::from(e.unsigned_abs()))
+                }
+            };
             crate::ga10x_gsp::note(
                 self.regs.0,
                 b"BAR1 arena: on-demand 64 KiB pages (from, to, page tables, status)\0",
                 window,
                 top,
                 arena_pt,
-                rc.err().map_or(0, |e| u64::from(e.0)),
+                rc,
             );
         }
         if self.int_top <= vram {
@@ -997,11 +1001,14 @@ impl Ga10xMem {
         )
     }
 
-    /// A word written through the BAR0 window reads back through BAR1, and the other way round.
-    #[inline(never)]
-    /// The BAR1 arena takes mappings.
+    /// `[offset, offset + length)` lies inside the static 1:1 BAR1 window.
+    pub fn bar1_window_covers(&self, offset: u64, length: u64) -> bool {
+        offset.checked_add(length).is_some_and(|end| end <= self.bar1_mapped)
+    }
+
+    /// The BAR1 arena takes mappings (its page tables are set whenever the allocator is active).
     pub fn bar1_dyn_active(&self) -> bool {
-        self.bar1_dyn_pt != 0 && self.bar1_dyn.is_active()
+        self.bar1_dyn.is_active()
     }
 
     /// Maps `extents` (video memory offset, bytes) into the BAR1 arena, reusing a span that already covers one
@@ -1040,40 +1047,51 @@ impl Ga10xMem {
             .bar1_dyn
             .reserve(extents, read_only, false, chunks, ops)?;
         for c in chunks.as_slice() {
-            let last = c.bar1_offset + (c.length - 1);
-            if out
-                .push(Extent {
-                    base: c.bar1_offset,
-                    last,
-                })
-                .is_none()
-            {
+            let pushed = c
+                .length
+                .checked_sub(1)
+                .and_then(|n| c.bar1_offset.checked_add(n))
+                .ok_or(status::INVALID_ADDRESS)
+                .and_then(|last| {
+                    out.push(Extent { base: c.bar1_offset, last })
+                        .map(|_| ())
+                        .ok_or(status::NO_MEMORY)
+                });
+            if let Err(st) = pushed {
                 self.bar1_dyn.rollback_uninstalled(cookie);
-                return Err(status::NO_MEMORY);
+                return Err(st);
             }
         }
         if ops.is_empty() {
             return Ok(cookie);
         }
         let flags = self.pte(0, false, 0, false, read_only);
-        let mut written = true;
-        for op in ops.as_slice() {
-            written &= self
-                .write_vram_ptes(
-                    self.bar1_dyn_pt,
-                    self.bar1_dyn_index(op),
-                    op.vram_phys_aligned,
-                    0x1_0000,
-                    flags,
-                    op.mapped_bytes >> 16,
-                )
-                .is_ok();
-        }
-        if !written || self.bar1_dyn_sync().is_err() {
+        if let Err(rc) = self.bar1_dyn_write(ops.as_slice(), Some(flags)) {
+            crate::ga10x_gsp::error(self.regs.0, b"BAR1 arena: map not written (cookie, rc)\0", cookie, rc as u64, 0, 0);
             self.bar1_dyn_unmap(cookie);
             return Err(status::INVALID_STATE);
         }
         Ok(cookie)
+    }
+
+    /// Writes `ops`' arena PTEs, mapped with `flags` or back to sparse with `None`, then makes them visible.
+    fn bar1_dyn_write(&self, ops: &[Bar1PteOp], flags: Option<u64>) -> Result<(), i32> {
+        let mut r = Ok(());
+        for op in ops {
+            let (phys, step, flags) = match flags {
+                Some(f) => (op.vram_phys_aligned, 0x1_0000, f),
+                None => (0, 0, SPARSE_PTE),
+            };
+            r = r.and(self.write_vram_ptes(
+                self.bar1_dyn_pt,
+                self.bar1_dyn_index(op),
+                phys,
+                step,
+                flags,
+                op.mapped_bytes >> 16,
+            ));
+        }
+        r.and_then(|()| self.bar1_dyn_sync())
     }
 
     /// Drops `cookie`'s references; spans nothing else uses go back to sparse and, once the TLB forgot them, to the
@@ -1081,21 +1099,13 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn bar1_dyn_unmap(&mut self, cookie: u64) {
         let mut ops = DynVec::<Bar1PteOp, KernelAlloc>::new();
-        if matches!(self.bar1_dyn.begin_unmap(cookie, &mut ops), Ok(true)) && !ops.is_empty() {
-            let mut cleared = true;
-            for op in ops.as_slice() {
-                cleared &= self
-                    .write_vram_ptes(
-                        self.bar1_dyn_pt,
-                        self.bar1_dyn_index(op),
-                        0,
-                        0,
-                        SPARSE_PTE,
-                        op.mapped_bytes >> 16,
-                    )
-                    .is_ok();
-            }
-            if cleared && self.bar1_dyn_sync().is_ok() {
+        let begun = self.bar1_dyn.begin_unmap(cookie, &mut ops);
+        if let Err(st) = begun {
+            // shortcut: the cookie stays mapped (begin_unmap keeps it for a retry nobody makes yet).
+            crate::ga10x_gsp::error(self.regs.0, b"BAR1 arena: unmap refused, pages kept (cookie, status)\0", cookie, st.0 as u64, 0, 0);
+        }
+        if matches!(begun, Ok(true)) && !ops.is_empty() {
+            if self.bar1_dyn_write(ops.as_slice(), None).is_ok() {
                 self.bar1_dyn.finish_unmap_va(ops.as_slice());
             } else {
                 // Stock divergence SD-2.
@@ -1125,6 +1135,8 @@ impl Ga10xMem {
         self.bar1_inval.issue(self, self.info.bar1_pde)
     }
 
+    /// A word written through the BAR0 window reads back through BAR1, and the other way round.
+    #[inline(never)]
     fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
         let va = fw::bar1_probe_va(self.client_base, self.client_last, mapped_len).ok_or(EINVAL)?;
         self.bar1_probe(

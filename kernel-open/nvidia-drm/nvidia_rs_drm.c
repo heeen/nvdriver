@@ -592,10 +592,11 @@ static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
 
 /* Vidmem has no BAR1 address until the CPU maps it (kms_map_bar1 in nvidia_rs_modeset);
  * stock divergence SD-3. */
-static bool nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_memory *mem)
+static int nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_memory *mem)
 {
-	return mem && mem->is_vidmem && nv_dev && nv_dev->kms_dev &&
-	       nv_kms.map_bar1(nv_dev->kms_dev, mem) == 0;
+	if (!nv_dev || !nv_dev->kms_dev)
+		return -ENODEV;
+	return nv_kms.map_bar1(nv_dev->kms_dev, mem);
 }
 
 static void nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
@@ -879,13 +880,15 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
 		if (!nv_gem->kms_mem)
 			return -EINVAL;
-		if (nv_gem->kms_mem->is_vidmem && !nv_rs_kms_mem_bar1(nv_gem->nv_dev, nv_gem->kms_mem))
-			return -ENOMEM;
 		if (nv_gem->kms_mem->is_vidmem) {
 			unsigned long node_start = drm_vma_node_start(&obj->vma_node);
 			unsigned long rel_pgoff;
 			unsigned long size = vma->vm_end - vma->vm_start;
 			u64 off_bytes;
+			int rc = nv_rs_kms_mem_bar1(nv_gem->nv_dev, nv_gem->kms_mem);
+
+			if (rc)
+				return rc;
 
 			if (vma->vm_pgoff < node_start)
 				return -EINVAL;
@@ -2428,10 +2431,12 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	nv_gem->kind = NV_RS_GEM_PRIME_FENCE_CTX;
 	nv_gem->kms_mem = mem;
 
-	if (mem->is_vidmem && !nv_rs_kms_mem_bar1(nv_dev, mem)) {
-		kfree(nv_gem);
-		ret = -ENOMEM;
-		goto err_free_mem;
+	if (mem->is_vidmem) {
+		ret = nv_rs_kms_mem_bar1(nv_dev, mem);
+		if (ret) {
+			kfree(nv_gem);
+			goto err_free_mem;
+		}
 	}
 	if (mem->is_vidmem) {
 		void __iomem *io;

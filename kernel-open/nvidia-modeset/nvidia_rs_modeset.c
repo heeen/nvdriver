@@ -3573,10 +3573,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	kms_init_mem_entry_sync(entry);
 
 	/*
-	 * Prefer RM-owned BAR1-mappable GPU VRAM (`0x0040` NV01_MEMORY_LOCAL_USER) when an
-	 * active RM display client is open so `0x00003d05` (`EXPORT_OBJECT_TO_FD`) finds the
-	 * object in Node's RM handle table, falling back to `nv_rs_modeset_vram_alloc` or
-	 * page-backed sysmem.
+	 * Prefer RM-owned GPU VRAM (`0x0040` NV01_MEMORY_LOCAL_USER) when an active RM
+	 * display client is open so `0x00003d05` (`EXPORT_OBJECT_TO_FD`) finds the object in
+	 * Node's RM handle table, falling back to `nv_rs_modeset_vram_alloc` or page-backed
+	 * sysmem. BAR1 is mapped later, on first CPU use (kms_map_bar1).
 	 */
 	if (dev->rm_disp_ready && dev->h_client != 0 && dev->caps.bar1_phys != 0 &&
 	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
@@ -3659,7 +3659,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					entry->fb_slot = 0;
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
-					return NULL;
+					return kms_fail(NULL, "vidmem 0x%llx: GSP registration or ContextDma failed",
+							vram_size);
 				}
 
 				mutex_lock(&nv_rs_kms_lock);
@@ -3793,15 +3794,17 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	entry->mem.refcount = 1;
 
 	/* Preserve RM-exportable ownership (`0x00003d05`) on an active RM display client even
-	 * when dynamic BAR1 fell back to system pages. For forced-sysmem pre-C9 scanout
+	 * when video memory fell back to system pages. For forced-sysmem pre-C9 scanout
 	 * (fbdev=1), require a bound display ctxdma so commits never silently skip ISO0. */
 	if (dev->rm_disp_ready && dev->h_client != 0) {
-		(void)kms_attach_sysmem_rm_handle(dev, entry);
+		if (kms_attach_sysmem_rm_handle(dev, entry))
+			kms_fail(0, "system pages 0x%llx: no RM handle, not exportable", aligned_size);
 		if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !entry->mem.no_scanout &&
 		    dev->caps.window_channel_class < 0xc97eU &&
 		    entry->mem.rm_ctxdma_handle == 0U) {
 			kms_free_memory_entry(dev, entry);
-			return NULL;
+			return kms_fail(NULL, "forced system pages 0x%llx: no ContextDma, not scannable",
+					aligned_size);
 		}
 	}
 
