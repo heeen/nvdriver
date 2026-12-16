@@ -6438,9 +6438,10 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	kfree(plan);
 	/* A 10 bpc refusal is routine: the caller retries at 8 bpc, and only that failing is an error. */
 	if (rc == -EINVAL && !is_10bpc)
-		kms_fail(0, "dpy 0x%x: no SOR carries %ux%u pclk %llu at 8 bpc (%llu Mbps, sink bw 0x%x lanes %u, rx %d, manual %d)",
+		kms_fail(0, "dpy 0x%x: no SOR carries %ux%u pclk %llu at 8 bpc (%llu Mbps, sink bw 0x%x lanes %u, raw caps 0x%02x/0x%02x, rx %d, manual %d)",
 			 dpy_id, mode->hdisplay, mode->vdisplay, pclk_hz,
-			 req_mbps, sink_max_bw, sink_max_lanes, rx_st, dev->dp_manual_enabled);
+			 req_mbps, sink_max_bw, sink_max_lanes, rx_caps[0], rx_caps[1], rx_st,
+			 dev->dp_manual_enabled);
 	return rc;
 }
 
@@ -12054,8 +12055,15 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 	if (p.cmd != NV_RS_KMS_CMD_ALLOC_DEVICE && READ_ONCE(f->abi_620)) {
 		int cmd580 = nv_rs_nvkms_cmd_from_620(p.cmd);
 
-		if (cmd580 < 0)
+		if (cmd580 < 0) {
+			/* Once per command: the list of what 620 clients still need ported. */
+			static DECLARE_BITMAP(refused_620, 128);
+
+			if (p.cmd >= 128 || !test_and_set_bit(p.cmd, refused_620))
+				pr_warn("nvidia_rs_modeset: 620 NVKMS cmd %u (size %u) by %s[%d] not ported: %d (first time)\n",
+					p.cmd, p.size, current->comm, task_pid_nr(current), cmd580);
 			return cmd580;
+		}
 		p.cmd = cmd580;
 	}
 	switch (p.cmd) {
