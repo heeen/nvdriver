@@ -507,6 +507,8 @@ struct nv_rs_semsurf_fence {
 	struct delayed_work timeout_work;
 	struct work_struct release_work;
 	u64 ctx_gen;
+	u64 wait_value;
+	u64 sem_index;
 	u32 prime_thresh;
 	unsigned long prime_deadline;
 	bool done;
@@ -1260,6 +1262,10 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
 	if (w && nf->semsurf && nv_kms.semsurf_cancel_waiter(nf->semsurf, w))
 		dma_fence_put(&nf->base); /* Waiter unlinked before firing: drop waiter ref. */
 	if (do_signal) {
+		/* A fence that only completes here stalls its client for the whole timeout. */
+		pr_warn_ratelimited("nvidia_rs_drm: semaphore surface fence %llu:%llu timed out; the waiter never fired (index %llu, waits for %llu, value %llu)\n",
+				    nf->base.context, nf->base.seqno, nf->sem_index, nf->wait_value,
+				    nf->semsurf ? nv_kms.semsurf_read(nf->semsurf, nf->sem_index) : 0ULL);
 		dma_fence_set_error(&nf->base, -ETIMEDOUT);
 		dma_fence_signal(&nf->base);
 	}
@@ -1480,6 +1486,8 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	nf->ctx_gem = ctx_gem;
 	nf->ctx_gen = ctx_gen;
 	nf->semsurf = ctx_gem->semsurf;
+	nf->wait_value = wait_value;
+	nf->sem_index = ctx_gem->fence_sem_index;
 	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
 		       ctx_gem->fence_ctx_id,
 		       (u64)atomic64_inc_return(&ctx_gem->fence_seqno));
