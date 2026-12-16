@@ -196,5 +196,6 @@ pub static PROFILE: DriverProfile = DriverProfile {
         timeout_us_graphics_mode: 0x0,
         timeout_us_vgpu: 0x0,
     },
+    rpc: &crate::gpu::rpc_abi_gen::V615_71_09,
     open_items: 0,
 };

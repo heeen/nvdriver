@@ -1265,6 +1265,15 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), (NvStatus, bool)> {
+        if let Err(m) = nv_rs_core::gpu::rpc_layout::check_tx(
+            nv_rs_core::profile::rpc_abi(),
+            nv_rs_core::profile::control_methods(),
+            function,
+            tx_payload,
+        ) {
+            crate::ga10x_gsp::error(core::ptr::null_mut(), m.what, m.a, m.b, m.c, 0);
+            return Err((NvStatus::INVALID_ARGUMENT, false));
+        }
         let initial_seq = self.indices.next_seq;
         let send_res = match abi {
             GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
@@ -1694,8 +1703,8 @@ impl GspRpcEngine {
         rx_buf: &mut [u8],
         payload: &mut MapMemoryDmaPayload,
     ) -> Result<NvStatus, NvStatus> {
-        let n = payload
-            .encode(tx_buf)
+        let abi = nv_rs_core::profile::rpc_abi();
+        let n = nv_rs_core::gpu::rpc_layout::encode_map(abi.map_memory_dma, payload, 0, tx_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let (st, rx_len) = self.rpc_call(
             host,
@@ -1705,7 +1714,7 @@ impl GspRpcEngine {
             func::MAP_MEMORY_DMA,
             &tx_buf[..n],
             rx_buf,
-            MAP_MEMORY_DMA_PAYLOAD_BYTES,
+            abi.map_bytes,
         )?;
         if st == NvStatus::OK && rx_len >= MAP_MEMORY_DMA_PAYLOAD_BYTES {
             if let Ok(decoded) = MapMemoryDmaPayload::decode(&rx_buf[..rx_len]) {
