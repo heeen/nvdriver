@@ -1,7 +1,12 @@
-"""Content-based Turing Booter gate: OGKM images match a bundled set by sha256, or are refused."""
+"""Content-based Turing Booter gate: OGKM images match a bundled set byte for byte, or are refused.
+
+The OGKM checkouts come from the environment (the `NV_RS_OGKM_<major>` convention of `tools/oracle_rm_controls_620.py`):
+`NV_RS_OGKM_620` (a 620.73.04 tree) and `NV_RS_OGKM_615` (a 615.71.09 tree); a test whose variable is unset is skipped.
+"""
 from __future__ import annotations
 
 import importlib.util
+import os
 import pathlib
 import sys
 import unittest
@@ -25,30 +30,29 @@ class TuringBootersMatch(unittest.TestCase):
     def setUpClass(cls):
         cls.e = _load()
 
+    @staticmethod
+    def _ogkm(env: str) -> pathlib.Path:
+        root = os.environ.get(env)
+        if not root:
+            raise unittest.SkipTest(f"{env} not set (path to the matching open-gpu-kernel-modules checkout)")
+        path = pathlib.Path(root)
+        if not path.is_dir():
+            raise unittest.SkipTest(f"{env}={root} is not a directory")
+        return path
+
     def test_620_73_matches_580_196(self):
-        ogkm = pathlib.Path("/home/florian/src-misc/ogkm-620.73.04")
-        if not ogkm.is_dir():
-            self.skipTest("ogkm-620.73.04 not present")
-        self.assertEqual(self.e.turing_booters_match(ogkm), "580.196.07")
+        self.assertEqual(self.e.turing_booters_match(self._ogkm("NV_RS_OGKM_620")), "580.196.07")
 
     def test_615_matches_580_178(self):
-        ogkm = pathlib.Path("/home/florian/src-misc/ogkm-615.71.09")
-        if not ogkm.is_dir():
-            self.skipTest("ogkm-615.71.09 not present")
-        self.assertEqual(self.e.turing_booters_match(ogkm), "580.178.04")
+        self.assertEqual(self.e.turing_booters_match(self._ogkm("NV_RS_OGKM_615")), "580.178.04")
 
     def test_synthetic_unmatched_booters_refused(self):
         """A Booter set that equals no bundled directory must not match (synthetic)."""
         files = {
             name: bytes([i & 0xFF]) * 64 for i, name in enumerate(self.e.TURING_BOOTERS)
         }
-        target = self.e._turing_set_sha256(files)
         for ver, bundled in self.e.bundled_turing_booter_sets():
-            self.assertNotEqual(
-                self.e._turing_set_sha256(bundled),
-                target,
-                f"synthetic set must not equal bundled {ver}",
-            )
+            self.assertNotEqual(bundled, files, f"synthetic set must not equal bundled {ver}")
 
 
 if __name__ == "__main__":

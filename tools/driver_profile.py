@@ -529,7 +529,8 @@ def cmd_add(args) -> int:
                 sources.update({k: prev[k] for k in ("run", "run_sha256", "firmware") if k in prev})
         if firmware_dir and firmware_dir.is_dir():
             sources["firmware"] = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)}
-                                   for p in sorted(firmware_dir.glob("*_[gt][au]10x.bin"))}
+                                   for p in sorted([*firmware_dir.glob("*_tu10x.bin"),
+                                                    *firmware_dir.glob("*_ga10x.bin")])}
         print("  class database")
         class_db = gmc_class_db.extract(tree, sorted(extra_chips))
         # Validate rendering before publishing the new profile generation.

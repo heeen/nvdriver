@@ -8,13 +8,12 @@ instead of writing; the GA102 images already in the tree reproduce byte for byte
 
 The images in ucode/ come from tag 580.178.04. --release 580.196.07 writes the Booters of a checkout of that tag
 into ucode/580.196.07/ (its bootloaders are byte-identical to 580.178.04's, so they are not duplicated). A later
-OGKM release whose Turing Booters equal a bundled set is admitted by content match (sha256), not by copying the
+OGKM release whose Turing Booters equal a bundled set is admitted by content match (byte equality), not by copying the
 same bytes under ucode/<release>/.
 
     python3 tools/extract_gsp_bindata.py --ogkm ~/open-gpu-kernel-modules [--release 580.196.07] [--check]
 """
 import argparse
-import hashlib
 import pathlib
 import re
 import struct
@@ -70,15 +69,6 @@ def booter(path):
     return hdr + hs + sig + b"".join(tail) + image
 
 
-def _turing_set_sha256(files: dict) -> str:
-    """Stable digest of the four Turing Booter images (name + bytes, sorted by name)."""
-    h = hashlib.sha256()
-    for name in sorted(TURING_BOOTERS):
-        h.update(name.encode())
-        h.update(files[name])
-    return h.hexdigest()
-
-
 def bundled_turing_booter_sets():
     """Yield `(GspFwRelease dir name, {name: bytes})` for each bundled Turing Booter set.
 
@@ -102,17 +92,9 @@ def ogkm_turing_booters(ogkm) -> dict:
 
 
 def turing_booters_match(ogkm) -> str | None:
-    """Bundled set (`GspFwRelease` dir) whose Turing Booters equal `ogkm`'s (sha256), or None."""
-    target = _turing_set_sha256(ogkm_turing_booters(ogkm))
-    for ver, files in bundled_turing_booter_sets():
-        if _turing_set_sha256(files) == target:
-            return ver
-    return None
-
-
-def turing_booters_bundled(ogkm) -> bool:
-    """Whether the TU102/TU116 Booter Load/Unload of an OGKM checkout match some bundled set."""
-    return turing_booters_match(ogkm) is not None
+    """Bundled set (`GspFwRelease` dir) whose Turing Booters equal `ogkm`'s byte for byte, or None."""
+    target = ogkm_turing_booters(ogkm)
+    return next((ver for ver, files in bundled_turing_booter_sets() if files == target), None)
 
 
 def main():

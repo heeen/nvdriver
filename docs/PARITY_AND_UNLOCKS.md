@@ -45,8 +45,8 @@ The form on master (the driver-profile framework, #692 and later, with the CodeR
 upstreaming it) has not run on hardware: every trial above used a build of the `nv615` / `nv615-renew` branches.
 
 **GSP-RM 615.71.09 on Turing (TU10x/TU11x, `ga10x_gsp_rm=615`).** The `turing-615` branch admits Turing to the
-GMCAPI path when the profile's Turing Booters are the bundled 580.178.04 ones (615 yes, 620.85/621 no until their
-own Booters are extracted), and adds `EXEC_GENERIC_BOOTLOADER` (`kgspLoadAndExecuteGenericBootloader_TU102`,
+GMCAPI path when the profile's Turing Booters match a bundled set by content (615.71.09 → the 580.178.04 images in
+`ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → the 580.196.07 set, next paragraph), and adds `EXEC_GENERIC_BOOTLOADER` (`kgspLoadAndExecuteGenericBootloader_TU102`,
 register trace equal to the compiled 615 reference in 16 cases), the TU10x/TU11x CPU-RM class databases and the
 LibOS2 log set. Replacement-driver hardware run on one RTX 2080 (TU104, workstation, kernel 7.4.0-rc7, built from
 `a1aef522`, 2026-12-15), against the stock 615.71.09 userspace: GSP-RM 615 boot (GSP_INIT answered 510 ms after

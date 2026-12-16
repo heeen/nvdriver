@@ -381,18 +381,19 @@ PROFILE_SOURCE_FACTS_IF_USED = {
         rf"\b(?:NV_GPU_)?DEFAULT_TIMEOUT_US_{name}\b")
     for name in ("VGPU", "GRAPHICS_MODE", "COMPUTE_MODE")
 }
-# MiB numbers from `(N << 20)` reclaim macros (620.73.04+); 0 when the release has no ucode-reclaim term
+# Bytes from `(N << S)` reclaim macros (620.73.04+); 0 when the release has no ucode-reclaim term. A pattern with two
+# groups is a shifted value (`_captured_value`).
 PROFILE_SOURCE_FACTS_IF_USED.update({
-    "layout.fw_heap.ucode_reclaim_tu10x_mb": (
+    "layout.fw_heap.ucode_reclaim_tu10x": (
         "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
-        r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_TU10X\s+\((\d+)\s*<<\s*20\)", 10,
+        r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_TU10X\s+\((\d+)\s*<<\s*(\d+)\)", 10,
         "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
         r"\bfwHeapParamUcodeReclaim\b",
         r"\bfwHeapParamUcodeReclaim\b|UCODE_RECLAIM",
     ),
-    "layout.fw_heap.ucode_reclaim_ga10x_mb": (
+    "layout.fw_heap.ucode_reclaim_ga10x": (
         "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
-        r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_GA10X\s+\((\d+)\s*<<\s*20\)", 10,
+        r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_GA10X\s+\((\d+)\s*<<\s*(\d+)\)", 10,
         "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
         r"\bfwHeapParamUcodeReclaim\b",
         r"\bfwHeapParamUcodeReclaim\b|UCODE_RECLAIM",
@@ -415,6 +416,12 @@ PROFILE_SOURCE_EXPR = {
 def _live_source(path: Path) -> str:
     """The file without its C comments, so a commented-out assignment is not taken for the live one."""
     return re.sub(r"/\*.*?\*/|//[^\n]*", " ", path.read_text(), flags=re.S)
+
+
+def _captured_value(m: re.Match, base: int) -> int:
+    """The number a source pattern captured: group 1, shifted left by group 2 when the pattern has one."""
+    value = int(m.group(1), base)
+    return value << int(m.group(2)) if m.re.groups > 1 else value
 
 
 def profile_values(root: Path, facts: dict) -> tuple:
@@ -449,9 +456,9 @@ def profile_values(root: Path, facts: dict) -> tuple:
                 values[field] = 0
             continue
         path = root / rel
-        found = [m.group(1) for m in re.finditer(pattern, _live_source(path))] if path.is_file() else []
+        found = [_captured_value(m, base) for m in re.finditer(pattern, _live_source(path))] if path.is_file() else []
         if len(found) == 1:
-            values[field] = int(found[0], base)
+            values[field] = found[0]
         else:
             missing[field] = f"{rel}: /{pattern}/ matches {len(found)} times ({found}), used in {use_rel}"
     for field, (rel, pattern, expr) in PROFILE_SOURCE_EXPR.items():
@@ -462,15 +469,6 @@ def profile_values(root: Path, facts: dict) -> tuple:
         else:
             missing[field] = (f"{rel}: /{pattern}/ matches {n} times" if n
                               else f"{rel}: /{pattern}/ not found (the expression changed)")
-    # reclaim macros are captured as MiB; the profile stores bytes (same unit as the other size fields)
-    for mb_field, byte_field in (
-        ("layout.fw_heap.ucode_reclaim_tu10x_mb", "layout.fw_heap.ucode_reclaim_tu10x"),
-        ("layout.fw_heap.ucode_reclaim_ga10x_mb", "layout.fw_heap.ucode_reclaim_ga10x"),
-    ):
-        if mb_field in values:
-            values[byte_field] = int(values.pop(mb_field)) << 20
-        elif mb_field in missing:
-            missing[byte_field] = missing.pop(mb_field)
     return values, missing
 
 

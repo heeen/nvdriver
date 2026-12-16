@@ -53,7 +53,7 @@ firmware is loaded at the first open).
 The profile sets the RM API interface of the whole module, as a stock driver serves one release: every GPU it runs
 is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x (and GB20x on 620.73.04), and
 on TU10x/TU11x when the profile's OGKM Turing Booters match a bundled set (`Firmware::tu_booters`: 615.71.09 →
-`V580_178_04` in `ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → `V580_196_07` in `ucode/580.196.07/`, by sha256
+`V580_178_04` in `ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → `V580_196_07` in `ucode/580.196.07/`, by
 content match — no per-release Booter copy). Turing GSP-RM also asks for `EXEC_GENERIC_BOOTLOADER`. 615 Turing has
 run on one RTX 2080; Turing under 620.73.04 / 620.85.02 / 621.73.03 is offline-only so far (see
 `docs/PARITY_AND_UNLOCKS.md`). A machine with other GPUs keeps `ga10x_gsp_rm=580`. With a profile,

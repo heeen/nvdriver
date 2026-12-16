@@ -175,7 +175,7 @@ const RPC_TIMEOUTS_FATAL: u32 = 3;
 const RPC_SIGNAL_POLL_US: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
 
-// ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x and TU10x/TU11x, boot and unload only) ----
+// ---- GMCAPI GSP-RM, 615.71.09 and later (module parameter `ga10x_gsp_rm=<release>`, AD10x and TU10x/TU11x, boot and unload only) ----
 /// A firmware name of the active driver profile (`nvidia/<release>/...`, stored NUL-terminated) as `request_fw_path`
 /// takes it. Empty profile fields (absent GB20x FMC/bootloader names) stay empty.
 fn profile_fw(z: &'static [u8]) -> &'static [u8] {
@@ -820,7 +820,7 @@ pub(crate) struct Ga10xGsp {
     /// The records already taken are dropped from the front before it grows ([`Self::reserve_spill_slot`]).
     posted_spill: AutoKernelVec<PostedEvent>,
     posted_spill_head: usize,
-    /// GSP-RM 615.71.09 instead of 580.178.04 (`ga10x_gsp_rm=615`).
+    /// A GMCAPI GSP-RM (615.71.09 and later, `ga10x_gsp_rm=<release>`) instead of 580.
     pub gmc: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: Radix3,
@@ -5098,7 +5098,7 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
     )
 }
 
-// ---- GSP-RM 615.71.09: transport, GSP_INIT, events, GSP_SUSPEND ----
+// ---- GMCAPI GSP-RM (615.71.09 and later): transport, GSP_INIT, events, GSP_SUSPEND ----
 
 /// Offsets in the element scratch: the element header, then the NVDM payload (RM RPC header or `GMCAPI_HEADER`),
 /// then the GMCAPI data.
@@ -6830,7 +6830,8 @@ pub(crate) fn boot(
     }
     // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
     // (580.196.07 on TU102 / TU116 / GA102 when driver_version is 580.196.07, else 580.178.04; its .fwversion is
-    // checked) or, with ga10x_gsp_rm=615, GSP-RM 615.71.09, and speaks that ABI whatever `gsp_abi` says
+    // checked) or, with ga10x_gsp_rm=<release>, that GMCAPI GSP-RM (615.71.09 and later), and speaks that ABI
+    // whatever `gsp_abi` says
     if crate::gsp_bringup::gsp_abi() != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
         note(
             pci,

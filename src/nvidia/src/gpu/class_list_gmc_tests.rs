@@ -94,7 +94,11 @@ fn tu104_class_list_is_turing() {
             matches!(t, 1 | 9..=13 | 19 | 27)
         }
     }
-    let profile = crate::profile::PROFILES[0];
+    let profile = crate::profile::PROFILES
+        .iter()
+        .find(|p| p.version == "615.71.09")
+        .copied()
+        .unwrap();
     let db = local_class_db(profile, 0x160, 4).expect("TU104 admitted");
     let mut out = [0u32; CLASSLIST_MAX];
     let n = class_list(db, &Tu104, &mut out).unwrap();
