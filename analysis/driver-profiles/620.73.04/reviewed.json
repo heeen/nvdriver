@@ -53,23 +53,23 @@
  },
  "function:_gpushareddataGetPollDataUnion": {
   "evidence": "cbd1d9a72e63c7d1",
-  "note": "Cited in rmapi/rusd.rs; already on the GMCAPI path used by 620.85.02+. 620.73.04 references.json is a broader extraction (138 vs 125 symbols) than 620.85.02 and newly records this symbol vs 615; no additional port for selecting 620.73.04."
+  "note": "Master rmapi/rusd.rs cites 615.71.09 gpu_user_shared_data.c. Body absent in 580.178.04; differs 615.71.09:543 vs 620.73.04:606 (serverutil client walk -> rusdObjList listIterAll + GPU lock assert); identical in 620.73.04/620.85.02. Semantics unchanged (polledDataMask union, pollingIntervalMs min). Our helper at rmapi/rusd.rs:703-716 already matches that; no port."
  },
  "function:_issuePteDescRpc": {
   "evidence": "3fc2d1625b11455c",
-  "note": "Cited in vgpu_mediator.rs; large-RPC / PTE-desc fragmentation already implemented on master for GMCAPI. Recorded in 620.73.04 references.json only (not in 620.85.02 extraction)."
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:2313/2542/2542); 580.178.04:2252 differs only vgpu_rpc_message_header_v -> rpcGetVgpuMessageHeader(pRpc). No wire-format change; no port."
  },
  "function:_issueRpcLarge": {
   "evidence": "d392119382e57392",
-  "note": "Cited in ga10x_gsp.rs / ga10x_gsp.rs / gsp_rpc.rs; multi-record RPC already matches stock rpc.c _issueRpcLarge on master. 620.73.04 references.json newly records the symbol vs 615."
+  "note": "Master ga10x_gsp.rs / gsp_rpc.rs match stock rpc.c fragmentation. Body identical in 620.73.04/620.85.02 (rpc.c:2315); vs 615.71.09:2111 the only delta is GSP_RM_CONTROL diagnostic logging (controlCmd capture, richer timeout / NV_ERR_NO_MEMORY reasssembly prints) — no record layout, sequence, or continuation-record change. 580.178.04 additionally lacks the rpcGetVgpuMessageHeader accessor refactor. Logging-only delta not ported; our large-RPC path unchanged."
  },
  "function:_vgpuGspSendRequest": {
   "evidence": "373b2631f2dd1953",
-  "note": "Cited in vgpu_mediator.rs; vGPU GSP request path already on master. Extraction-only delta vs 615 in 620.73.04 references.json."
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (rpc.c:1248/1277/1348/1348)."
  },
  "function:_vgpuGspTeardownCommunicationWithPlugin": {
   "evidence": "bd61596fd202028e",
-  "note": "Cited in vgpu_mediator.rs; teardown path already on master. Extraction-only delta vs 615 in 620.73.04 references.json."
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (rpc.c:1288/1319/1390/1390)."
  },
  "function:embeddedParamCopyIn": {
   "evidence": "613819df306d95fe",
@@ -81,11 +81,11 @@
  },
  "function:kcrashcatEngineGetScratchOffsets_TU102": {
   "evidence": "b3e7d25d07200012",
-  "note": "Cited in ga10x_gsp.rs for CrashCat scratch layout; TU102 helper already wired on master. Turing-named symbol recorded in 620.73.04 references; no new Turing boot path in this profile."
+  "note": "Master ga10x_gsp.rs dump_gmc cites this TU102 scratch layout. Body identical in 580.178.04/615.71.09/620.73.04/620.85.02 (kernel_crashcat_engine_tu102.c:60)."
  },
  "function:kgspGetBinArchiveGspRmBoot_GA100": {
   "evidence": "a91575c132e1815f",
-  "note": "Cited in gsp_ucode.rs for GA100 boot archive bytes; already present on master. Extraction-only delta vs 615."
+  "note": "Master gsp_ucode.rs cites g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c at 580.178.04. Getter body is `return &archive` in all four releases. Compressed UCODE_IMAGE payload (811 B) is byte-identical across 580.178.04/615.71.09/620.73.04/620.85.02; 615+ only re-encodes the array as NvU64. No firmware update; no port."
  },
  "function:nvGpuOpsRetainChannel": {
   "evidence": "4185a9dc1a0b6879",
@@ -97,7 +97,7 @@
  },
  "function:rpcRmApiAlloc_GSP": {
   "evidence": "cc2b0c289b593d90",
-  "note": "Cited in vgpu_mediator.rs; GSP alloc RPC already on master. Extraction-only delta vs 615."
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:10941/11716/11716); vs 580.178.04:11138 the only delta is late rpc_params = &rpcGetVgpuMessageData(pRpc)->gsp_rm_alloc_v03_00 after rpcWriteCommonHeader (same cleanup as rpcRmApiControl_GSP). Zero wire-format change; no port."
  },
  "function:rpcRmApiControl_GSP": {
   "evidence": "0573e784e00b6d0f",
@@ -105,15 +105,15 @@
  },
  "function:rpcRmApiDupObject_GSP": {
   "evidence": "9a5e0c750a2bf433",
-  "note": "Cited in vgpu_mediator.rs; GSP dup RPC already on master. Extraction-only delta vs 615."
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:11063/11838/11838); vs 580.178.04:11259 only late rpc_params via rpcGetVgpuMessageData. Zero wire-format change; no port."
  },
  "function:rpcRmApiFree_GSP": {
   "evidence": "bc7a7a0e38ad4187",
-  "note": "Cited in vgpu_mediator.rs; GSP free RPC already on master. Extraction-only delta vs 615."
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:11116/11891/11891); vs 580.178.04:11311 only late rpc_params via rpcGetVgpuMessageData. Zero wire-format change; no port."
  },
  "function:rpcWriteCommonHeader": {
   "evidence": "3c8c2112be62a870",
-  "note": "Cited in ga10x_gsp.rs for zeroing/writing rpc_message_header_v before large RPC records; already matches stock on master. Extraction-only delta vs 615."
+  "note": "Master ga10x_gsp.rs zeros/writes rpc_message_header_v before large RPC records. Body in rmapi/rpc_common.c identical in 615.71.09/620.73.04/620.85.02 (:124); vs 580.178.04:124 only vgpu_rpc_message_header_v -> rpcGetVgpuMessageHeader(pRpc). Same header fields written; no port."
  },
  "function:translateAllocFlagsToVASpaceFlags": {
   "evidence": "86bd390ff013ca0d",
@@ -121,11 +121,11 @@
  },
  "function:vgpuGspMakeBufferAddress": {
   "evidence": "ff919274547e89d8",
-  "note": "Cited in vgpu_mediator.rs; already on master. Extraction-only delta vs 615."
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c:1283. Body identical in 615.71.09/620.73.04/620.85.02 (rpc.c:1212/1283/1283); vs 580.178.04:1184 adds VGPU_SHARED_MEMORY_BUFFER_SIZE_8K and early-return on invalid space/size. Our make_buffer_address follows the 615+ body; no further port."
  },
  "function:vgpuGspSetupBuffers": {
   "evidence": "54d5b4a5f2d1b45c",
-  "note": "Cited in vgpu_mediator.rs; already on master. Extraction-only delta vs 615."
+  "note": "Master vgpu_mediator.rs cites 620.73.04 rpc.c. Body identical in 620.73.04/620.85.02 (rpc.c:1621); vs 615.71.09:1550 adds _setupGspMCTPRpc, _configureGspRpcPath, and _configureGspMCTPEvents after shared-memory init; vs 580.178.04 also the pVGpu NULL checks. MCTP host-plugin bring-up is not ported into the mediator (wire ABI already has MCTP caps); follow-up if in-tree host setup needs those calls."
  },
  "gmcapi:0x30002": {
   "evidence": "65d539dd7ac937a4",
