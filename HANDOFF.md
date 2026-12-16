@@ -4,6 +4,25 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-00000000. Display LUT / colour management for every nvdisplay class (2026-12-16)
+
+- The default LUT, the per-head LUT buffers and the DRM `DEGAMMA_LUT` / `CTM` / `GAMMA_LUT` properties are no
+  longer limited to C57E..C67E. `kms_lut_family` picks the stock HAL per window class:
+  - C37E (Volta, `nvkms-evo3.c` `EvoFlipC3` / `EvoSetOutputLutC3` / `SetCscMatrixC3`): no default LUT
+    (`needDefaultLutSurface` FALSE), LUTs as UNORM14 (`ColorToLUTEntry`, new `nv_rs_lut_unorm16_to_evo14`, host
+    tested), no VSS header, input LUT `SIZE_1025 / UNITY / INDEX`, output LUT `SIZE_1025 / UNITY / INTERPOLATE`,
+    ctxdma 0 disables; CSC in `SET_CSC_RED2RED..` (19 bits) enabled by `SET_PARAMS.CSC`; head usage bounds now
+    grant `OUTPUT_LUT_USAGE_1025` (0x24).
+  - C57E..C67E: unchanged on the wire.
+  - C97E+ (Blackwell, `nvkms-evo4.c` `EvoSetILUTSurfaceAddressC9` / `SetOLUTSurfaceAddress`): the same LUTs by
+    vidmem address (`SURFACE_ADDRESS_HI/LO_ILUT` 0x688/0x68c, head `..._OLUT` 0x2158/0x215c, TARGET
+    PHYSICAL_NVM), so Blackwell windows compose and the cursor can enable (bead nvd-j8t.35).
+- Each LUT slot is now its own surface (13 per device) so a C97 address is just `vram_offset`.
+- nvidia_rs_drm exposes the colour properties on every CRTC, as stock does. SD-17 narrowed to dither, format
+  bounds, the notifier wait and NVKMS `SET_LUT`.
+- `[T]` TU104 (cycle 63): cursor enable/disable, legacy gamma, CTM swap, degamma all visible by webcam, 0 CMDre,
+  taint 12289. C37E and C97E+ are offline only (no Volta display / Blackwell card here).
+
 ## 0-0000000. DRM colour management: GAMMA_LUT / DEGAMMA_LUT / CTM on Turing (2026-12-16)
 
 - nvidia_rs_drm now exposes `DEGAMMA_LUT`, `CTM`, `GAMMA_LUT` (1024 entries) and the legacy gamma size on
