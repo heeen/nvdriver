@@ -207,8 +207,9 @@ void nv_rs_ga10x_text(struct nv_rs_pci *pci, const char *what, u32 a, u32 b, u32
 
     if (!text)
         len = 0;
+    /* ratelimited: a display exception repeats per update (120/s with a moving cursor) */
     if (dev)
-        dev_err(dev, "ga10x: %s %u %u %u: %.*s\n", what ? what : "", a, b, c,
+        dev_err_ratelimited(dev, "ga10x: %s %u %u %u: %.*s\n", what ? what : "", a, b, c,
                 (int)min_t(u32, len, 256), text ? (const char *)text : "");
 }
 
