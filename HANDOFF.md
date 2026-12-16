@@ -4,6 +4,15 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-00. Workstation IOMMU: `amd_iommu=off` -> `iommu=pt` (2026-12-16, user decision)
+
+- `amd_iommu=off` predates every recorded session (in `grub.ucf-dist` dated 2025-10-28, likely from 2022 NVIDIA
+  framebuffer debugging); no reason was ever written down. Switched to passthrough so IOMMU groups / VFIO VMs exist
+  while host DMA stays untranslated; full translation is a later step.
+- After the reboot: `dmesg | grep -iE 'AMD-Vi|IOMMU|IO_PAGE_FAULT'`, the GPU's group
+  (`/sys/bus/pci/devices/0000:01:00.0/iommu_group/devices`), then the usual nvidia_rs swap + greeter and watch for
+  IO_PAGE_FAULT. Rollback: `amd_iommu=off` back in `/etc/default/grub` (or `e` in the GRUB menu once).
+
 ## 0-0. Workstation RTX 2080 (TU104, GSP): dynamic BAR1 arena for VRAM above the window (2026-12-16, bead nvd-j8t.28)
 
 - **Bug:** with a 256 MiB BAR1 and 8 GiB VRAM, `Ga10xMem::bar1_identity` mapped only VRAM `[0, 256 MiB)` 1:1, so
