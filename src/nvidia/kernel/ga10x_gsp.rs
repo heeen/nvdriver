@@ -237,6 +237,8 @@ const GPU_TIMEOUT_US: u64 = 4_000_000;
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
 const NV_ERR_TIMEOUT: u32 = 0x65;
+/// `OS_HYPERVISOR_UNKNOWN` (`nv-hypervisor.h`): what `hypervisorGetHypervisorType` returns on bare metal.
+const OS_HYPERVISOR_UNKNOWN: u32 = 4;
 
 fn fw_errno(e: fw::Error) -> i32 {
     match e {
@@ -4165,7 +4167,7 @@ impl Ga10xGsp {
                 self.sysmem_flush.addr(),
             )
             .map_err(fw_errno)?;
-            256
+            fsp::FMC_ARGS_GMC_BYTES
         } else {
             fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
             fsp::FMC_ARGS_BYTES

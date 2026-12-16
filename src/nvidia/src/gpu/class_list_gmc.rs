@@ -29,7 +29,6 @@ pub enum Eng {
     Bus,
     Sw,
     HdaCodec,
-    Sec2,
     KernelMemorySystem,
     KernelDisplay,
     ConfCompute,
