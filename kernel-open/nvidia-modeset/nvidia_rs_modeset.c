@@ -5858,6 +5858,25 @@ static bool kms_dp_select_sst_rate(const u8 *caps, u32 caps_len,
 	return false;
 }
 
+/* NV0073_CTRL_CMD_DP_CTRL (NV0073_CTRL_DP_CTRL_PARAMS, 28 bytes): cmd at +0x08, data at +0x0c,
+ * which RM rewrites with the trained lane count / link bw, err at +0x10. */
+static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 cmd, u32 data,
+			   u32 *out_data, u32 *err)
+{
+	u8 params[28];
+	u32 st;
+
+	memset(params, 0, sizeof(params));
+	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+	memcpy(params + 0x08, &cmd, sizeof(cmd));
+	memcpy(params + 0x0c, &data, sizeof(data));
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_DP_CTRL, params, sizeof(params));
+	memcpy(out_data, params + 0x0c, sizeof(*out_data));
+	memcpy(err, params + 0x10, sizeof(*err));
+	return st;
+}
+
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				  u32 sor, u32 head, u32 sor_proto,
 				  const struct nv_rs_kms_mode_timings *mode,
@@ -5870,7 +5889,6 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u32 caps_len = 0U;
 	bool caps_ok;
 	int rx_st;
-	u8 params[28];
 	/* SET_LANE_COUNT_ENABLE | SET_LINK_BW_ENABLE | SET_ENHANCED_FRAMING (0x83). */
 	u32 cmd = 0x00000083U;
 	u32 max_bw = 0x1eU; /* Allow HBR3 (8.1G) on DP 1.4a GPUs (Ada/Ampere/Turing/Blackwell). */
@@ -5976,7 +5994,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		u8 dpcd_60[NV_DPCD14_DSC_CAPS_LEN];
 		u8 fec_cap = 0U;
 		struct nv_rs_dp_dsc_mode dsc_mode;
-		u32 err = 0U, stream_st = 0U;
+		u32 err = 0U, stream_st = 0U, trained_data = 0U;
 		bool manual_ok = false, lt_ok = false, fec_ok = false;
 		bool sink_dsc_ok = false, stream_ok = false;
 		u64 nominal_uncomp_bps =
@@ -6079,32 +6097,19 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		/* NV0073_DP_CMD_ENABLE_FEC_TRUE causes RM to write Sink DPCD 0x00120 FEC_READY
 		 * before link training; track it immediately so any abort/rejection clears it. */
 		kms_dp_mark_dsc_cleanup(dev, 0U, 0U, dpy_id);
-		memset(params, 0, sizeof(params));
-		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-		memcpy(params + 0x08, &cmd, sizeof(cmd));
-		memcpy(params + 0x0c, &data, sizeof(data));
-		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				    NV0073_CMD_DP_CTRL, params, sizeof(params));
-		memcpy(&err, params + 0x10, sizeof(err));
+		st = kms_dp_ctrl_gsp(dev, dpy_id, cmd, data, &trained_data, &err);
 		lt_ok = (st == 0) && ((err & NV0073_DP_ERR_ENABLE_FEC) == 0U);
 		if (!lt_ok) {
 			cmd |= 0x00004000U; /* FALLBACK_CONFIG_TRUE */
-			memset(params, 0, sizeof(params));
-			memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-			memcpy(params + 0x08, &cmd, sizeof(cmd));
-			memcpy(params + 0x0c, &data, sizeof(data));
-			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-					    NV0073_CMD_DP_CTRL, params, sizeof(params));
-			memcpy(&err, params + 0x10, sizeof(err));
+			st = kms_dp_ctrl_gsp(dev, dpy_id, cmd, data, &trained_data, &err);
 			lt_ok = (st == 0) && ((err & NV0073_DP_ERR_ENABLE_FEC) == 0U);
 		}
 
 		/* Verify actual trained link rate & lane count returned in DP_CTRL params.data
 		 * (ctrl0073dp.h:383-394); recompute PPS/watermarks if RM fell back. */
 		if (lt_ok) {
-			u32 trained_data = 0U, trained_bw, trained_lanes;
+			u32 trained_bw, trained_lanes;
 
-			memcpy(&trained_data, params + 0x0c, sizeof(trained_data));
 			trained_lanes = trained_data & 0x1fU;
 			trained_bw = (trained_data >> 8) & 0xffU;
 			if ((trained_lanes != 1U && trained_lanes != 2U && trained_lanes != 4U) ||
@@ -6217,6 +6222,7 @@ rm_sst:
 	 * sessions without boot takeover keep RM auto-watermarks. */
 	{
 		u32 tu = 0U, wm = 0U, hb = 0U, vb = 0U;
+		u32 trained_data = 0U, dp_err = 0U;
 		bool have_wm;
 		int last_wm_rc = 0;
 
@@ -6256,32 +6262,23 @@ rm_sst:
 		if (dev->dp_manual_enabled && attached && !flush_entered)
 			return kms_fail(false, "dpy 0x%x: SOR %u flush mode not entered", dpy_id, sor);
 
-		memset(params, 0, sizeof(params));
-		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-		memcpy(params + 0x08, &cmd, sizeof(cmd));
-		memcpy(params + 0x0c, &data, sizeof(data));
-		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				    NV0073_CMD_DP_CTRL, params, sizeof(params));
+		st = kms_dp_ctrl_gsp(dev, dpy_id, cmd, data, &trained_data, &dp_err);
 		if (st != 0) {
+			kms_fail(0, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u 10bpc=%d refused st=0x%x err=0x%x; retrying with fallback",
+				 dpy_id, link_bw, eff_max_lanes, is_10bpc, st, dp_err);
 			/* Stock ctrl0073dp.h: NV0073_CTRL_DP_CMD_FALLBACK_CONFIG_TRUE is bit 14 (0x4000). */
 			cmd |= 0x00004000U;
-			memset(params, 0, sizeof(params));
-			memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-			memcpy(params + 0x08, &cmd, sizeof(cmd));
-			memcpy(params + 0x0c, &data, sizeof(data));
-			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-					    NV0073_CMD_DP_CTRL, params, sizeof(params));
+			st = kms_dp_ctrl_gsp(dev, dpy_id, cmd, data, &trained_data, &dp_err);
 		}
 
 		if (flush_entered)
 			flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
 
 		if (st == 0U && flush_ok && dev->dp_manual_enabled) {
-			u32 trained_data = 0U, trained_bw, trained_lanes;
+			u32 trained_bw, trained_lanes;
 			u32 stream_st = 0U;
 			int wm_rc = 0;
 
-			memcpy(&trained_data, params + 0x0c, sizeof(trained_data));
 			trained_lanes = trained_data & 0x1fU;
 			trained_bw = (trained_data >> 8) & 0xffU;
 			if ((trained_lanes != 1U && trained_lanes != 2U && trained_lanes != 4U) ||
@@ -6308,12 +6305,9 @@ rm_sst:
 			}
 		}
 		if (st != 0U || !flush_ok) {
-			u32 dp_err = 0U;
-
-			/* NV0073_CTRL_DP_CTRL_PARAMS.err (+0x10): bit 4 CLOCK_RECOVERY, 5
+			/* NV0073_CTRL_DP_CTRL_PARAMS.err: bit 4 CLOCK_RECOVERY, 5
 			 * CHANNEL_EQUALIZATION, 11:8 CR_DONE_LANE, 15:12 EQ_DONE_LANE, 29
 			 * LINK_STATUS_DISCONNECTED, 30 INVALID_PARAMETER, 31 LINK_TRAINING. */
-			memcpy(&dp_err, params + 0x10, sizeof(dp_err));
 			return kms_fail(false, "dpy 0x%x: DP_CTRL train bw=0x%x lanes=%u st=0x%x err=0x%x flush=%d",
 					dpy_id, link_bw, eff_max_lanes, st, dp_err, flush_ok);
 		}
@@ -6334,7 +6328,8 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 	/* Stock nvRmSetDpmsEvo hands DP sinks to DPLib and never sends this control
 	 * for them; GSP-RM refuses it there and a refused head disable stayed -EBUSY.
 	 * shortcut: no DPCD 0x600 D0/D3 (DPLib setPanelPowerParams) and no link
-	 * power-down (powerdownLink), add both if a DP sink needs them. */
+	 * power-down (powerdownLink): in RM's automatic DP mode GSP-RM refuses the
+	 * 0-lane DP_CTRL of powerdownLink (NV_ERR_GENERIC, tried 2026-12-16). */
 	if (dev->dp_dpy_mask & dpy_id)
 		return 0;
 	memset(params, 0, sizeof(params));
