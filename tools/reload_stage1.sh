@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Safely reload Stage 1 live desktop stack:
 #   nvidia_rs.ko + nvidia_rs_modeset_bridge.ko + stock nvidia-modeset.ko + stock nvidia-drm.ko
-# for the installed driver release (tools/desktop_release.sh: 580.x or 615.71.09; NV_RS_DRIVER_VERSION
-# overrides). For 615.71.09 build the bridge with `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`.
+# for the installed driver release (tools/desktop_release.sh: 580.x or 615.71.09; 620.x has no Stage 1;
+# NV_RS_DRIVER_VERSION overrides). For 615.71.09 build the bridge with `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`.
 # Run from an SSH session (stopping the display manager ends any active graphical session): gdm3 under systemd,
 # the enabled display manager service under runit (tools/desktop_release.sh, nv_rs_dm_service).
 # The replacements must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh).
@@ -23,6 +23,11 @@ PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
 . "${REPO_ROOT}/tools/desktop_release.sh"
 nv_rs_desktop_lock || exit 1
 nv_rs_desktop_release "${KVER}"
+if ! nv_rs_form_has_stage "${NV_RS_FORM}" 1; then
+    echo "error: ${NV_RS_RELEASE} has no Stage 1 (the bridge cannot serve its stock nvidia-modeset.ko); boot the" \
+        "Stage 2 entry, or select another release with NV_RS_DRIVER_VERSION" >&2
+    exit 1
+fi
 if [ "${NV_RS_FORM}" = 580 ]; then
     STOCK_MODESET="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-modeset)"
     STOCK_DRM="$(nv_rs_stock_580_pair_ko "${KVER}" nvidia-drm)"

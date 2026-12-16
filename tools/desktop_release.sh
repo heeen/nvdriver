@@ -11,6 +11,9 @@
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
 #   (`make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`, MODULE_VERSION = the release); the stock modules are
 #   where modinfo finds them. Stage 1 only: Stage 2's nvkms-api.h is 580's.
+# - 620.x: Stage 2 only (nvidia_rs_modeset.ko speaks 620's NVKMS ABI per client, picked at ALLOC_DEVICE). nvidia_rs
+#   runs GSP-RM 580 and reports the client's version (driver_version=auto with strict_version_check=0, the module
+#   defaults). No Stage 1: the bridge cannot serve stock 620 nvidia-modeset.ko (nvidia_get_rm_ops has another CRC).
 
 # The exact release, not the major: `ga10x_gsp_rm=615` would pick the newest compiled-in 615 profile, and the
 # firmware nvidia_rs loads is nvidia/<release>/ (as in tools/ada_single_gpu_trial.sh).
@@ -67,7 +70,7 @@ nv_rs_stock_ko() { # nv_rs_stock_ko KVER MODULE
     modinfo -k "$1" -n "$2" 2>/dev/null
 }
 
-# Sets NV_RS_RELEASE and NV_RS_FORM (580 or 615). The release is NV_RS_DRIVER_VERSION when set, else the version
+# Sets NV_RS_RELEASE and NV_RS_FORM (580, 615 or 620). The release is NV_RS_DRIVER_VERSION when set, else the version
 # of the installed stock nvidia-modeset.ko (the module Stage 1 loads), else NV_RS_RELEASE_DEFAULT.
 nv_rs_desktop_release() { # nv_rs_desktop_release KVER
     local ko
@@ -86,11 +89,21 @@ nv_rs_desktop_release() { # nv_rs_desktop_release KVER
     case "${NV_RS_RELEASE}" in
         580.*) NV_RS_FORM=580 ;;
         "${NV_RS_RELEASE_615}") NV_RS_FORM=615 ;;
+        620.*) NV_RS_FORM=620 ;;
         *)
             echo "error: driver release '${NV_RS_RELEASE}' is not supported by the nvidia_rs desktop" \
-                "(580.x or ${NV_RS_RELEASE_615}); for the 580 Stage 2 stack alone set NV_RS_DRIVER_VERSION=580.178.04" >&2
+                "(580.x, ${NV_RS_RELEASE_615} or 620.x); for the 580 Stage 2 stack alone set NV_RS_DRIVER_VERSION=580.178.04" >&2
             return 1
             ;;
+    esac
+}
+
+# 0 when FORM has desktop Stage N: Stage 1 (stock nvidia-modeset.ko through the bridge) for 580 and 615, Stage 2
+# (nvidia_rs_modeset.ko, no stock module) for 580 and 620.
+nv_rs_form_has_stage() { # nv_rs_form_has_stage FORM N
+    case "$1:$2" in
+        580:1 | 580:2 | 615:1 | 620:2) return 0 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -101,6 +114,7 @@ nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
     case "$1" in
         580) printf '%s\n' "gsp_abi=580 driver_version=$2" ;;
         615) printf '%s\n' "gsp_abi=580 ga10x_gsp_rm=$2 driver_version=$2" ;;
+        620) printf '%s\n' "driver_version=auto" ;;
         *) echo "error: unknown desktop release form '$1'" >&2; return 1 ;;
     esac
 }
@@ -460,7 +474,7 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
 # replaces anything: the installed hook would refuse what the install puts in its place (nv_rs_hook_differs), there is
 # no hook (an interrupted uninstall removes it first: the entries left have no known owner and may select a kernel the
 # new hook refuses), or both are 615 and the hook was written for another kernel (a 615 hook loads nothing in a kernel
-# other than its INSTALL_KVER, whose stock modules it pins). A 580 hook loads from the booted kernel's module tree
+# other than its INSTALL_KVER, whose stock modules it pins). A 580 or 620 hook loads from the booted kernel's module tree
 # whatever kernel it was written for, so the entries of another kernel keep working with the hook a 580 install
 # writes and stay published until its final regeneration, as long as that hook binds the same GPU (PCI_BDF): with
 # another target an entry of another kernel would run a hook that may not bind there, so they are withdrawn. Sets
@@ -471,7 +485,7 @@ nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
     if nv_rs_hook_differs "$1" "$2" || [ ! -f "${NV_RS_BOOT_HOOK}" ]; then
         return 0
     fi
-    if [ "$1" = 580 ]; then
+    if [ "$1" != 615 ]; then
         [ "${HOOK_TARGET}" != "$4" ]
     else
         [ "${HOOK_KVER}" != "$3" ] || [ "${HOOK_TARGET}" != "$4" ]
