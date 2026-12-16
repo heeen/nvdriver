@@ -412,7 +412,12 @@ pub const GB20X_NON_WPR_HEAP_R620: u64 = 0x135_0000;
 /// `7 MiB (OS carveout) + 18 MiB (base RM) + 55 MiB (ucode reclaim)` = `80 MiB`.
 pub const GB20X_HEAP_EXTRA_R620: u32 = 0x500_0000;
 
-/// Returns the WPR2 & boot parameters for `profile`, adjusting `Blackwell2` and GMCAPI releases (`gmc`).
+/// Returns the WPR2 & boot parameters for `profile`, adjusting `Blackwell2` GMCAPI FMC boots (`gmc`).
+///
+/// Non-GB20x GMC returns [`wpr_params_for_profile`] unchanged: the GMC gate admits only AD10x and GB20x, and only
+/// FMC boots call this helper, so a generic `+0x40_0000` heap bump has no reachable stock path to cite
+/// (`kgspGetFwHeapSize*` / `kgspCalculateFbLayout*` in ogkm-620.85.02 size from architecture carveouts, not that
+/// constant).
 pub const fn wpr_params_for_boot(
     profile: &super::chip_arch::ChipProfile,
     vgpu_host: bool,
@@ -431,8 +436,6 @@ pub const fn wpr_params_for_boot(
         p.heap_extra_bytes = GB20X_HEAP_EXTRA_R620;
         p.non_wpr_heap_size = GB20X_NON_WPR_HEAP_R620;
         p.pmu_reserved_size = GB20X_PMU_RESERVED_R620;
-    } else {
-        p.heap_extra_bytes = p.heap_extra_bytes.saturating_add(0x40_0000);
     }
     p
 }
@@ -1602,6 +1605,7 @@ mod tests {
         let p_gb202_gmc = wpr_params_for_boot(&gb202, false, true);
         assert_eq!(p_gb202_gmc.non_wpr_heap_size, GB20X_NON_WPR_HEAP_R620);
         assert_eq!(p_gb202_gmc.pmu_reserved_size, GB20X_PMU_RESERVED_R620);
+        assert_eq!(p_gb202_gmc.heap_extra_bytes, GB20X_HEAP_EXTRA_R620);
         assert_eq!(
             calculate_wpr_heap_size(
                 16 << 30,
@@ -1613,6 +1617,11 @@ mod tests {
                 0
             ),
             178 << 20
+        );
+        // Non-GB20x GMC leaves the profile WPR params alone (no unsourced +4 MiB).
+        assert_eq!(
+            wpr_params_for_boot(&ad102, false, true),
+            wpr_params_for_profile(&ad102, false)
         );
 
         assert_eq!(gsp_classes_for_profile(&tu102).unwrap().compute, 0xc5c0);
