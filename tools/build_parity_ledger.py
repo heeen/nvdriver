@@ -682,7 +682,10 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
             if "return -EOPNOTSUPP;" not in body or idx in conditional_hw_guard_cmds:
                 ported_bodies[idx] = body
 
-    excluded_nvkms: dict[int, str] = {}
+    excluded_nvkms: dict[int, str] = {
+        60: "cmd=60 SET_FLIPLOCK_GROUP refused: no hardware fliplock in nvidia_rs_modeset "
+        "(docs/STOCK_DIVERGENCES.md SD-15)",
+    }
 
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
