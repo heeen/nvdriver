@@ -4,6 +4,29 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-000000. Hardware cursor on Turing: window composition needs the default LUT (2026-12-16)
+
+Bead nvd-j8t.3 signature B (`CMDre 0 200 1 5 43` on every cursor enable, so no pointer in KWin) is fixed.
+Found by hot-loading stock 620 (`nv620-spike/swap-out.sh`, back with `swap-in.sh` + `reload-rs.sh`) and
+diffing armed display state from BAR0 (`nv620-spike/disp-state-dump.py`).
+
+- Our window sat in `COMPOSITION_CONTROL = BYPASS` (its reset value); a cursor cannot blend over a bypassed
+  window (code 0x43).
+- Leaving bypass on nvdisplay 3 (C57E..C67E) needs what stock always programs: a default LUT surface in
+  vidmem with an FP16 identity ILUT (window) and a fixed-point identity OLUT at +0x2100 (head), OCSC0 identity
+  with +0x20 offsets, `OLUT_FP_NORM_SCALE`, then depth composition. Missing ILUT: window code 0x2d; missing
+  OLUT: window code 0x0f.
+- Interlocking the core with a window whose owner changes in the same update is refused (core 0x25, window
+  0x2e); stock never does it. Ownership is now armed in its own core update first (SD-16).
+- Also stock parity now: core notifier ctxdma bound at channel alloc (signature A, `CMDre 0 208 41 7 0`, gone),
+  ctxdma PTE_KIND/hash flags, `PRESENT_CONTROL`, interlock flags on every UPDATE.
+- What the hardware checks (one build, `lut_test` variants, `nv620-spike/luttest-run.sh`): that a valid LUT is
+  enabled, not what it holds. Inverted ramp, all zeros and SEGMENTED mode all compose and take the cursor with
+  zero CMDre (colours wrong: inverted cursor, black, black). OLUT DIRECT8 / 261 entries is refused at modeset
+  (`CMDre 0 2280 10504 4 1`). The identity contents are needed only for correct colours.
+- Verified on DP-5 4K120 with `nv620-spike/cursor-repro` + webcam: magenta 64x64 cursor visible, zero CMDre
+  from module load through cursor on/off. Remaining divergences: SD-16, SD-17 (C97E+ stays in bypass).
+
 ## 0-00000. NVENC / NVDEC on nvidia_rs (RTX 2080, 620.73.04 userspace, 2026-12-16)
 
 - ffmpeg h264_nvenc 1080p30 (150 frames, 7.7x realtime, PSNR Y 44.9 dB) and hevc_nvenc 4K60 (1.2x)
