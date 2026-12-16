@@ -4,6 +4,26 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-000000. Live trial: TU104 on GSP-RM 620.73.04 (nvd-0ri, 2026-12-16)
+
+- Build: worktree /home/florian/src-misc/nvdriver-turing620, branch `turing-620` @ 024f69457 (master + rebased
+  PR #995 620.73.04 profile + turing-615 + content-based Turing Booter gate; Booters = bundled 580.196.07 set).
+- Boot-only, user-approved: FLR cycle (nv620-spike/flr-cycle.sh) with
+  `NV_RS_KO_DIR=<turing620>/kernel-open NO_DISPLAY=1 NO_GREETER=1
+  NV_RS_EXTRA="ga10x_gsp=1 ga10x_gsp_rm=620.73.04 driver_version=620.73.04"`; firmware
+  /lib/firmware/nvidia/620.73.04/{gsp,ucodes}_tu10x.bin. Then nvidia-smi, CUDA smoke, then back to spike-620
+  (plain flr-cycle.sh). Known risk from the 615 run: ENOMEM on a 2 MiB GFP_DMA32 alloc (compact memory first).
+- Result (cycle 74, 20:58): GSP-RM 620.73.04 does NOT boot on TU104. FWSEC-FRTS ok (WPR2 1ffe000..1ffee00),
+  Booter Load ok (mbox0 0), GSP-RM LibOS starts and logs its memory map (heap 1f8500000..1fed8dfff), then
+  "status queue not linked within 4 s"; GSP mailbox0 0xca, DEBUGINFO (CrashCat WFL0) 0x11dead, CPUCTL 0.
+  boot failed -110; Booter Unload failed (mbox0 0x88, mbox1 0xff), WPR2 left up. (615.71.09 on the same card
+  linked the queue 160 ms after Booter Load.) Logs: nv620-spike/flr-cycle-74.log, turing620-dmesg-74.txt.
+- Stuck after it: teardown -5 kept the DMA ownership pin (refcnt 1, GPU unbound), and turing-620 (master-based)
+  has no debugfs release_retained, so cycle 75 (control run with ga10x_gsp_rm=615.71.09) failed at
+  `rmmod nvidia_rs`. Needs a reboot (default boot = stock 620 DKMS; then swap-in.sh + flr-cycle.sh for
+  spike-620). Lesson: a trial build must carry release_retained (spike-620 c9baa79b) before it touches the card.
+- reload-rs.sh gained opt-in NV_RS_EXTRA (extra nvidia_rs params) and NO_DISPLAY=1 (nvidia_rs only + UVM node).
+
 ## 0-000001. Greeter fence stall fixed (nvd-6t1); nvidia_rs tracepoints (2026-12-16)
 
 - New tracepoints (kernel-open/nvidia/nv_rs_trace.h, emitters + NV_RS_FAIL/CHECK/WAIT_TIMEOUT in
