@@ -4,6 +4,15 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-000000. spike-620 rebased onto origin/master 481909521 (2026-12-16)
+
+- 40 commits replayed (4594c55d, 7073cf22 dropped as superseded upstream); divergences between our and upstream's
+  implementations are logged in `target/rebase/DIVERGENCES.md`. Backup branch `spike-620-pre-rebase` = 23dbf63d.
+- Gate: all non-root steps PASS after `db33a78a` (upstream's duplicate nv_rs_pci_gpu_id in tests/kernel-unit).
+- Hardware: FLR cycle 64 on the RTX 2080 with the rebased modules: greeter renders with the hardware cursor, no
+  CMDre/Xid, taint 12289. New: fbdev=1 fails at 4K (upstream forces fbdev into system pages, which get no
+  ContextDma at 33 MiB under iommu=pt): DIVERGENCES #13, bead filed.
+
 ## 0-00000000. Display LUT / colour management for every nvdisplay class (2026-12-16)
 
 - The default LUT, the per-head LUT buffers and the DRM `DEGAMMA_LUT` / `CTM` / `GAMMA_LUT` properties are no
