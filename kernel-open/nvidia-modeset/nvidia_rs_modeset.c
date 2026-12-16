@@ -1671,7 +1671,21 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						&ch_p, sizeof(ch_p));
 			KMS_MARK("core-channel-alloc");
 			if (st == 0) {
+				u32 bind_st;
+
 				dev->core_ch_ready = true;
+				/* Stock nvRMSetupEvoCoreChannel binds the core notifier
+				 * ctxdma to the core channel right after allocating it;
+				 * SET_CONTEXT_DMA_NOTIFIER with an unbound ctxdma is a
+				 * GSP-RM display exception (Xid 56, CMDre 0x208 err 7). */
+				if (dev->notify_ready && !nvdisp_core_is_c9_plus(dev)) {
+					bind_st = nv_rs_modeset_gsp_bind_ctxdma(dev->gpu_id, h_client,
+										NV_KMS_H_CORE_CH,
+										NV_KMS_H_SYNC_PB_CTX);
+					if (bind_st != 0)
+						dev->notify_ready = kms_fail(false,
+							"core notifier ctxdma bind: status 0x%x", bind_st);
+				}
 				/* Program the core window bounds the engine needs before
 				 * any window channel runs (nouveau corec57d_init()).
 				 * The batch is one notifier packet plus three packets per
@@ -1686,20 +1700,12 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					bool notifier_ok = true;
 
 					if (!nvdisp_core_is_c9_plus(dev)) {
-						u32 bind_st = nv_rs_modeset_gsp_bind_ctxdma(
-							dev->gpu_id, h_client,
-							NV_KMS_H_CORE_CH,
-							NV_KMS_H_SYNC_PB_CTX);
-
-						if (bind_st == 0) {
-							nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-									NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
-									NV_KMS_H_SYNC_PB_CTX);
-						} else {
-							pr_warn("nvidia_rs_modeset: failed to bind core notifier ctxdma (rc=0x%x)\n",
-								bind_st);
-							notifier_ok = false;
-						}
+						/* Stock's steady state (nvEvoSetNotifierC3, HW bug
+						 * 1945716): handle 0 unless an update asks for a
+						 * notification, which this driver never does. */
+						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+								NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+								0U);
 					} else {
 						u64 addr = dev->notify_pb.dma_addr;
 
