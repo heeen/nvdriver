@@ -840,7 +840,6 @@ struct nv_rs_kms_head_state {
 	u32  hw_sor_proto;
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
-	u32  hw_fb_format;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -5780,6 +5779,12 @@ try_uncomp_sst:
 		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 				    NV0073_CMD_DP_CTRL, params, sizeof(params));
 		if (st != 0) {
+			u32 first_err = 0U;
+
+			/* The retry below reuses params: report the first refusal and its err word. */
+			memcpy(&first_err, params + 0x10, sizeof(first_err));
+			kms_fail(0, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u 10bpc=%d refused st=0x%x err=0x%x; retrying with fallback",
+				 dpy_id, link_bw, eff_max_lanes, is_10bpc, st, first_err);
 			/* Stock ctrl0073dp.h: NV0073_CTRL_DP_CMD_FALLBACK_CONFIG_TRUE is bit 14 (0x4000). */
 			cmd |= 0x00004000U;
 			memset(params, 0, sizeof(params));
@@ -6451,6 +6456,11 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 
 	kfree(plan);
+	/* A 10 bpc refusal is routine: the caller retries at 8 bpc, and only that failing is an error. */
+	if (rc == -EINVAL && !is_10bpc)
+		kms_fail(0, "dpy 0x%x: no SOR carries %ux%u pclk %llu at 8 bpc (%llu Mbps, sink bw 0x%x lanes %u, rx %d, manual %d)",
+			 dpy_id, mode->hdisplay, mode->vdisplay, pclk_hz,
+			 req_mbps, sink_max_bw, sink_max_lanes, rx_st, dev->dp_manual_enabled);
 	return rc;
 }
 
@@ -6618,7 +6628,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 			hs->hw_cursor_handle_id = 0;
 			hs->hw_cursor_w = 0;
-			hs->hw_fb_format = 0;
 			memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 			drain_ok = kms_dp_drain_head_pending_mask(dev, hs, prev_dpy);
 			if (!power_off_ok || !drain_ok)
@@ -6631,9 +6640,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	needs_modeset = !hs->hw_active ||
 			hs->hw_detach_pending ||
 			hs->hw_dpy_id != commit->dpy_id ||
-			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
-			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
-			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
+			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0;
+	/* No modeset for a surface format change: DRM treats it as a plane update and never disables
+	 * the CRTC around it, and retraining the DP link of a live head makes GSP-RM refuse DP_CTRL
+	 * (NV_ERR_GENERIC) and stop answering. The window converts the surface format; the OR depth
+	 * stays what the last modeset chose, as stock nvkms leaves it to the modeset.
+	 * shortcut: that depth follows the surface at modeset time; stock derives it from the dpy. */
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
 	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
@@ -6659,7 +6671,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 128U))
 		return kms_fail(-EBUSY, "head %u: window push buffer full", head);
 
-	/* 1. Full Core modeset (ONLY on off->on, mode change, connector change, or bpc change).
+	/* 1. Full Core modeset (ONLY on off->on, mode change, or connector change).
 	 * Programming Core FIRST guarantees window ownership, format/usage bounds, SOR crossbar,
 	 * and DP/HDMI link training are active before the first Window channel flip. */
 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
@@ -6713,6 +6725,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				return vrc;
 			}
 		}
+		pr_info("nvidia_rs_modeset: head %u modeset dpy 0x%x %ux%u pclk %llu fb %p4cc -> %u bpc (hw_active %d, hw_dpy 0x%x)\n",
+			head, commit->dpy_id, m->hdisplay, m->vdisplay, pclk_hz, &commit->fb_format,
+			is_10bpc ? 10U : 8U, hs->hw_active, hs->hw_dpy_id);
 		tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 		ctrl_or = 0x00000001U |
 			  (is_10bpc ? 0x50U : 0x40U) |
@@ -6946,7 +6961,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_dsc_enabled = (hs->pending_dsc_plan.dsc_enabled != 0U);
 		hs->hw_dsc_plan = hs->pending_dsc_plan;
 		hs->hw_mode = commit->mode;
-		hs->hw_fb_format = commit->fb_format;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
 		kms_audio_enable_head(dev, head, hs, commit);

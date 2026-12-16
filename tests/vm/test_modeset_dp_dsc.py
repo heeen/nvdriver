@@ -1791,7 +1791,6 @@ struct nv_rs_kms_head_state {
     struct nv_rs_dp_dsc_plan hw_dsc_plan;
     u64  hw_cursor_handle_id;
     u32  hw_cursor_w;
-    u32  hw_fb_format;
     struct nv_rs_kms_mode_timings hw_mode;
     bool crc_notifier_ready;
 };
@@ -2090,7 +2089,7 @@ fn main() {{
         needs_modeset_stmt = extract_block(
             commit_fn,
             "\tneeds_modeset = !hs->hw_active ||",
-            "nvdisp_fourcc_is_10bpc(hs->hw_fb_format));",
+            "sizeof(hs->hw_mode)) != 0;",
         )
         harness = f"""
 {DISABLE_ORDER_HEADER}
@@ -2126,7 +2125,6 @@ int main(void) {{
     dev.core_pb.cpu_va = &dummy_pb;
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
-    dev.heads[0].hw_fb_format = 10U;
     dev.heads[0].hw_mode.dummy = 42U;
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dsc_plan.dsc_enabled = 1U;
@@ -2177,7 +2175,6 @@ int main(void) {{
     dev.heads[0].hw_dsc_enabled = false;
     dev.heads[0].hw_detach_pending = false;
     dev.heads[0].hw_disable_cleanup_pending = false;
-    dev.heads[0].hw_fb_format = 10U;
     dev.heads[0].hw_mode.dummy = 42U;
     assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
     assert(kickoff_calls == 3U && teardown_calls == 2U && pwr_off_calls == 2U);
@@ -3629,7 +3626,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
-    u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
