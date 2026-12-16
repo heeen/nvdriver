@@ -5528,8 +5528,10 @@ impl Ga10xGsp {
     /// (`NV_PFALCON_FALCON_DEBUGINFO`, signature 0xdead in bits 15:0 when a crash report exists) and the four
     /// falcon scratch groups it points into (`kcrashcatEngineGetScratchOffsets_TU102`), the put pointer and first
     /// words of every LibOS log buffer, and the first 32 entry words of LOGINIT, LOGROOT and LOGKRNL.
+    /// Host mirrors are filled first so debugfs `gsp_logs` still has the rings after a retained teardown.
     #[inline(never)]
     fn dump_gmc(&mut self) {
+        self.drain_logs();
         self.error(
             b"gmc: GSP mailbox0, mailbox1, DEBUGINFO (CrashCat WFL0), RISC-V CPUCTL\0",
             u64::from(self.frd(GSP, 0x040)),
