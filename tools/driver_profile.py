@@ -1026,6 +1026,9 @@ def render_profile(version: str) -> str:
               "    firmware: Firmware {",
               f"        gsp_ga10x: {rust_bytes(f'nvidia/{version}/gsp_ga10x.bin', nul=True)},",
               f"        ucodes_ga10x: {rust_bytes(f'nvidia/{version}/ucodes_ga10x.bin', nul=True)},",
+              # GB20x FSP/FMC names live under nvidia/gb202/gsp/; only 620.73.04 ships that path today.
+              f"        gsp_fmc_gb20x: {rust_bytes(f'nvidia/gb202/gsp/fmc-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
+              f"        gsp_bootloader_gb20x: {rust_bytes(f'nvidia/gb202/gsp/bootloader-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
               "    },",
               "    layout: Layout {"]
     lines += render_struct("layout", values["layout"], 8)

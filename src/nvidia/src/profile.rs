@@ -74,9 +74,14 @@ impl DriverProfile {
 }
 
 /// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
+///
+/// `gsp_fmc_gb20x` / `gsp_bootloader_gb20x` are the GB20x FSP/FMC names (`nvidia/gb202/gsp/...`). Empty when the
+/// release has no GB20x FMC path; callers must fail rather than invent a path.
 pub struct Firmware {
     pub gsp_ga10x: &'static [u8],
     pub ucodes_ga10x: &'static [u8],
+    pub gsp_fmc_gb20x: &'static [u8],
+    pub gsp_bootloader_gb20x: &'static [u8],
 }
 
 /// Structure layouts and constants the GMCAPI path reads or fills (`tools/gmc_facts.py` `PROFILE_FACTS`).

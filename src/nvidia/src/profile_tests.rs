@@ -33,6 +33,19 @@ fn every_profile_is_consistent() {
         assert_eq!(p.identity.driver_version, p.version.as_bytes());
         assert!(p.firmware.gsp_ga10x.ends_with(b"/gsp_ga10x.bin\0"));
         assert!(p.firmware.ucodes_ga10x.ends_with(b"/ucodes_ga10x.bin\0"));
+        if p.version == "620.73.04" {
+            assert_eq!(
+                p.firmware.gsp_fmc_gb20x,
+                b"nvidia/gb202/gsp/fmc-620.73.04.bin\0"
+            );
+            assert_eq!(
+                p.firmware.gsp_bootloader_gb20x,
+                b"nvidia/gb202/gsp/bootloader-620.73.04.bin\0"
+            );
+        } else {
+            assert!(p.firmware.gsp_fmc_gb20x.is_empty());
+            assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
+        }
         // the tables are sorted by (class, id) and the resource list names each class once
         for pair in p.tables.methods.windows(2) {
             assert!((pair[0].class, pair[0].id) < (pair[1].class, pair[1].id));
@@ -215,4 +228,6 @@ fn the_615_profile_equals_the_former_constants() {
         p.firmware.ucodes_ga10x,
         b"nvidia/615.71.09/ucodes_ga10x.bin\0"
     );
+    assert!(p.firmware.gsp_fmc_gb20x.is_empty());
+    assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
 }
