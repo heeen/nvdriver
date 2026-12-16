@@ -12,6 +12,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
+use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
@@ -1326,23 +1327,10 @@ pub struct TsgGrCtx {
     pub vram: u64,
 }
 
+pub use nv_rs_core::gpu::gv100_ce_scrub::ScrubCeOutcome;
+
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
 /// (`NV01_MEMORY_LOCAL_USER` `0x40`) and fast golden GR context cloning.
-/// Outcome of an internal GV100 CE scrub/copy request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ScrubCeOutcome {
-    /// CE operation completed cleanly.
-    Done,
-    /// CE scrubber is unavailable (never initialized or cleanly retired); no CE work is in flight,
-    /// so PRAMIN fallback is safe where permitted.
-    Unavailable,
-    /// A timed-out CE operation could not be retired (`TSG_PREEMPT`/runlist `PENDING` or channel
-    /// busy/loaded remained set). CE work may still be in flight; callers must fail closed and
-    /// must not fall back to PRAMIN. `submitted` is `true` only when this call submitted a CE
-    /// operation targeting the caller's destination range (requiring quarantine of that range).
-    RetirePending { submitted: bool },
-}
-
 #[derive(Clone, Copy)]
 pub struct ScrubCeState {
     pub active: bool,
@@ -1716,6 +1704,7 @@ pub struct LiveEngine {
     pub used_runlists: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
+    channel_tracking_failed: bool,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
@@ -1987,6 +1976,7 @@ impl LiveEngine {
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
+            channel_tracking_failed: false,
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             irq_armed: false,
             irq_handle: core::ptr::null_mut(),
@@ -2052,7 +2042,7 @@ impl LiveEngine {
 
     fn record_channel(&mut self, channel: u32) {
         if !self.tracked_channels.as_slice().contains(&channel) {
-            let _ = self.tracked_channels.push(channel);
+            self.channel_tracking_failed |= self.tracked_channels.push(channel).is_none();
         }
     }
 
@@ -7557,15 +7547,29 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
-        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
-            nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
-                dst_phys.wrapping_add(done),
-                src_phys.wrapping_add(done),
-                rem,
-                SCRUB_SEM_VA,
-                seq,
-                scratch,
-            )
+        self.scrub_ce_transfer(
+            CopyPath::Local {
+                dst: dst_phys,
+                src: src_phys,
+                bytes,
+            },
+            runlists,
+        )
+    }
+
+    /// Keep both endpoints pinned until completion or confirmed retirement.
+    /// Only Done permits publishing the destination, even after a partial copy.
+    #[inline(never)]
+    pub fn scrub_ce_transfer(
+        &mut self,
+        path: CopyPath<'_>,
+        runlists: &dyn RunlistOwner,
+    ) -> ScrubCeOutcome {
+        let Some(bytes) = path.copy_size() else {
+            return ScrubCeOutcome::Unavailable;
+        };
+        self.scrub_ce_chunks(bytes, runlists, |done, _, seq, scratch| {
+            encode_copy_at(path, done, SCRUB_SEM_VA, seq, scratch)
         })
     }
 
@@ -7612,8 +7616,8 @@ impl LiveEngine {
             let Some((dwords, covered)) = encoded else {
                 return ScrubCeOutcome::Unavailable;
             };
-            if dwords == 0 || covered == 0 {
-                break;
+            if dwords == 0 || covered == 0 || covered > rem {
+                return ScrubCeOutcome::Unavailable;
             }
             match self.scrub_ce_submit(dwords, seq, 2_000_000, runlists) {
                 ScrubCeOutcome::Done => {}
@@ -13303,7 +13307,75 @@ impl LiveEnginePool {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+impl LiveEnginePool {
+    fn eviction_ready(&self, gpu: u32) -> bool {
+        // The node lock serializes RM, not submissions from already bound channels.
+        self.by_gpu(gpu).is_some_and(|e| {
+            e.arch_mode == EngineArchMode::VoltaGv100
+                && !e.pci.is_null()
+                && e.scrub_ce.active
+                && !e.ce_topo_hw_dirty
+                && !e.ce_topo_switch_pending
+                && e.used_runlists == 1 << SCRUB_RUNLIST
+                && matches!(e.tracked_channels.as_slice(), [id] if *id == u32::from(SCRUB_CHID))
+        }) && self.engines.iter().all(|e| {
+            !e.channel_tracking_failed
+                && !e.pt_quiescence_unconfirmed()
+                && ((e.active && e.gpu_id == gpu)
+                    || (!e.active && e.used_runlists == 0 && e.tracked_channels.is_empty()))
+        })
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::rmapi::gpu::EvictionEngine for LiveEnginePool {
+    fn hardware_pinned(&self, source: &nv_rs_core::rmapi::memory::Object) -> bool {
+        let nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. } = source.backing else {
+            return true;
+        };
+        offset
+            .checked_add(bytes)
+            .is_none_or(|end| crate::uvm_interface_ffi::fb_pinned(self, source.gpu, offset..end))
+    }
+
+    fn copy_eviction(
+        &mut self,
+        gpu: u32,
+        path: CopyPath<'_>,
+        runlists: &dyn RunlistOwner,
+    ) -> ScrubCeOutcome {
+        if !self.eviction_ready(gpu) {
+            return ScrubCeOutcome::Unavailable;
+        }
+        self.by_gpu_mut(gpu)
+            .map_or(ScrubCeOutcome::Unavailable, |e| {
+                e.scrub_ce_transfer(path, runlists)
+            })
+    }
+
+    fn eviction_retired(&mut self, gpu: u32, runlists: &dyn RunlistOwner) -> bool {
+        self.by_gpu_mut(gpu)
+            .is_some_and(|e| !e.scrub_ce.retire_pending || e.stop_scrub_ce(runlists))
+    }
+}
+
 impl Engine for LiveEnginePool {
+    #[cfg(not(nv_rs_edu_guest))]
+    fn eviction_engine(
+        &mut self,
+        gpu: u32,
+    ) -> Option<&mut dyn nv_rs_core::rmapi::gpu::EvictionEngine> {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
+        }
+        if unsafe { nv_rs_rmapi_gtt_evict_enabled() } && self.eviction_ready(gpu) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
     }
@@ -14443,6 +14515,29 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn eviction_requires_exclusive_scrub_channel() {
+        let mut pool = LiveEnginePool::new();
+        let e = &mut pool.engines[0];
+        e.active = true;
+        e.gpu_id = 7;
+        e.pci = core::ptr::dangling_mut();
+        e.arch_mode = EngineArchMode::VoltaGv100;
+        e.scrub_ce.active = true;
+        e.used_runlists = 1 << SCRUB_RUNLIST;
+        e.record_channel(u32::from(SCRUB_CHID));
+        assert!(pool.eviction_ready(7));
+        assert!(!pool.eviction_ready(8));
+        pool.engines[1].active = true;
+        assert!(!pool.eviction_ready(7));
+        pool.engines[1].active = false;
+        pool.engines[0].channel_tracking_failed = true;
+        assert!(!pool.eviction_ready(7));
+        pool.engines[0].channel_tracking_failed = false;
+        pool.engines[0].record_channel(1);
+        assert!(!pool.eviction_ready(7));
+    }
 
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
         nv_rs_core::mmu::bar2_setup::Plan::new(nv_rs_core::mmu::bar2_setup::Inputs {
