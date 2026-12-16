@@ -70,21 +70,11 @@ void nv_rs_boot_dump_bytes(const char *tag, const u8 *buf, u32 size)
         pr_info("NVRS-OURDUMP %s <null-or-empty>\n", tag ? tag : "");
         return;
     }
+    /* 16 bytes a line, the last one as long as what is left: %*ph prints exactly that many, with no zero padding */
     for (off = 0; off < size; off += 16) {
-        u32 n = size - off;
-        u8 b[16];
-        u32 i;
+        u32 n = min_t(u32, size - off, 16);
 
-        if (n > 16)
-            n = 16;
-        for (i = 0; i < 16; i++)
-            b[i] = (i < n) ? buf[off + i] : 0;
-        pr_info("NVRS-OURDUMP %s %u "
-                "%02x %02x %02x %02x %02x %02x %02x %02x "
-                "%02x %02x %02x %02x %02x %02x %02x %02x\n",
-                tag ? tag : "", off,
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        pr_info("NVRS-OURDUMP %s %u %*ph\n", tag ? tag : "", off, (int)n, buf + off);
     }
 }
 

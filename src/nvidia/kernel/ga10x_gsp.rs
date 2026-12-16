@@ -31,6 +31,10 @@ use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, kchan, msgq_gmc};
 
+// `gsp_boot_dump=1` lines; a child module for the private state of `Ga10xGsp`
+#[path = "gsp_boot_dump.rs"]
+mod gsp_boot_dump;
+
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -59,10 +63,6 @@ unsafe extern "C" {
     fn nv_rs_gsp_radix3_abandon_pci(handle: *mut c_void);
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
-    fn nv_rs_gsp_boot_dump_enabled() -> bool;
-    fn nv_rs_boot_dump_scalar(tag: *const u8, value: u64);
-    fn nv_rs_boot_dump_bytes(tag: *const u8, buf: *const u8, size: u32);
-    fn nv_rs_boot_dump_liboslog(idx: u32, id8: u64, size: u64, pa: u64);
     fn nv_rs_ga10x_text(
         pci: *mut c_void,
         what: *const u8,
@@ -825,6 +825,9 @@ pub(crate) struct Ga10xGsp {
     posted_spill_head: usize,
     /// A GMCAPI GSP-RM (615.71.09 and later, `ga10x_gsp_rm=<release>`) instead of 580.
     pub gmc: bool,
+    /// `gsp_boot_dump=1` (read once when the boot starts) on the GMCAPI path: `NVRS-OURDUMP` lines, see
+    /// [`gsp_boot_dump`].
+    boot_dump: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: Radix3,
     ucodes_len: u64,
@@ -853,151 +856,6 @@ impl Ga10xGsp {
 
     fn error(&self, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
         error(self.pci, what, a, b, c, d);
-    }
-
-    /// `gsp_boot_dump=1` on the GMCAPI (driver profile) path only; no behaviour change when off.
-    fn boot_dump_on(&self) -> bool {
-        self.gmc && unsafe { nv_rs_gsp_boot_dump_enabled() }
-    }
-
-    fn boot_dump_scalar(&self, tag: &'static [u8], value: u64) {
-        if self.boot_dump_on() {
-            unsafe { nv_rs_boot_dump_scalar(tag.as_ptr(), value) };
-        }
-    }
-
-    fn boot_dump_bytes(&self, tag: &'static [u8], buf: &[u8]) {
-        if self.boot_dump_on() && !buf.is_empty() {
-            unsafe { nv_rs_boot_dump_bytes(tag.as_ptr(), buf.as_ptr(), buf.len() as u32) };
-        }
-    }
-
-    /// Pre-Booter Load dumps matching stock `NVRS-STOCKDUMP` tags (BRIEF8 / stock620-bootdump).
-    /// Uses `self.elem` scratch so the frame stays under the 1 KiB module-gate limit.
-    #[inline(never)]
-    fn boot_dump_pre_booter(&mut self, meta_dma: u64) {
-        if !self.boot_dump_on() {
-            return;
-        }
-        let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        // WPRMETA
-        {
-            let page = &mut elem[..256];
-            fw::zero(page);
-            if self.wpr_meta.read(&mut self.dma, 0, page).is_ok() {
-                self.boot_dump_bytes(b"WPRMETA\0", page);
-            }
-        }
-        // GSPARGS
-        {
-            let n = nv_rs_core::profile::current().layout.rm_args.bytes as usize;
-            let n = if n == 0 || n > 256 { 200 } else { n };
-            let page = &mut elem[..n];
-            fw::zero(page);
-            if self.rmargs.read(&mut self.dma, 0, page).is_ok() {
-                self.boot_dump_bytes(b"GSPARGS\0", page);
-            }
-        }
-        // LIBOSARGS until zero terminator (page lives in elem)
-        {
-            let page = &mut elem[..GSP_PAGE as usize];
-            fw::zero(page);
-            if self.libos.read(&mut self.dma, 0, page).is_ok() {
-                let mut n = 0usize;
-                while n + fw::LIBOS_ARG_BYTES <= page.len() {
-                    let e = &page[n..n + fw::LIBOS_ARG_BYTES];
-                    let mut z = true;
-                    for &b in e {
-                        if b != 0 {
-                            z = false;
-                            break;
-                        }
-                    }
-                    if z {
-                        break;
-                    }
-                    n += fw::LIBOS_ARG_BYTES;
-                }
-                self.boot_dump_scalar(b"LIBOSARGS.count\0", (n / fw::LIBOS_ARG_BYTES) as u64);
-                if n > 0 {
-                    self.boot_dump_bytes(b"LIBOSARGS\0", &page[..n]);
-                }
-            }
-        }
-        for (i, (name, size)) in self.logs_gmc().iter().enumerate() {
-            if !self.logs[i].live {
-                continue;
-            }
-            unsafe {
-                nv_rs_boot_dump_liboslog(
-                    i as u32,
-                    fw::libos_id8(name),
-                    *size,
-                    self.logs[i].addr(),
-                );
-            }
-        }
-        {
-            let (cmd, stat) = Self::stat_queue_offset_gmc();
-            let hdr = &mut elem[..256];
-            fw::zero(hdr);
-            if self.shm.read(&mut self.dma, cmd, hdr).is_ok() {
-                self.boot_dump_bytes(b"MSGQ.cmd\0", hdr);
-            }
-            fw::zero(hdr);
-            if self.shm.read(&mut self.dma, stat, hdr).is_ok() {
-                self.boot_dump_bytes(b"MSGQ.stat\0", hdr);
-            }
-        }
-        // SYSINFO / REGISTRY fold into GSP_INIT on GMCAPI; not built pre-Booter here.
-        self.boot_dump_scalar(b"SYSINFO.count\0", 0);
-        self.boot_dump_scalar(b"REGISTRY.size\0", 0);
-
-        self.boot_dump_scalar(b"BOOTERLOAD.sysmemAddrOfData\0", meta_dma);
-        self.boot_dump_scalar(b"BOOTERLOAD.mailbox0\0", meta_dma as u32 as u64);
-        self.boot_dump_scalar(b"BOOTERLOAD.mailbox1\0", meta_dma >> 32);
-        self.boot_dump_scalar(b"BOOTERLOAD.frtsOffset\0", self.wpr.frts_offset);
-        self.boot_dump_scalar(b"BOOTERLOAD.frtsSize\0", self.wpr.frts_size);
-
-        let wpr2_lo = self.rd(nv_rs_core::gpu::gsp_boot::riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO);
-        let wpr2_hi = self.rd(nv_rs_core::gpu::gsp_boot::riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI);
-        self.boot_dump_scalar(b"WPR2.ADDR_LO\0", u64::from(wpr2_lo));
-        self.boot_dump_scalar(b"WPR2.ADDR_HI\0", u64::from(wpr2_hi));
-        self.boot_dump_scalar(b"WPR2.lo_val\0", u64::from(wpr2_lo >> 4));
-        self.boot_dump_scalar(b"WPR2.hi_val\0", u64::from(wpr2_hi >> 4));
-        self.boot_dump_scalar(b"WPR2.frtsOffset\0", self.wpr.frts_offset);
-        self.boot_dump_scalar(b"WPR2.frtsSize\0", self.wpr.frts_size);
-        self.boot_dump_scalar(b"WPR2.gspFwWprStart\0", self.wpr.gsp_fw_wpr_start);
-        self.boot_dump_scalar(b"WPR2.gspFwWprEnd\0", self.wpr.gsp_fw_wpr_end);
-        self.boot_dump_scalar(b"BOOTERLOAD.t0_ns\0", now_ns());
-    }
-
-    fn boot_dump_booter_result(&self, m0: u32, m1: u32, status: u64) {
-        self.boot_dump_scalar(b"BOOTERLOAD_RESULT.mailbox0\0", u64::from(m0));
-        self.boot_dump_scalar(b"BOOTERLOAD_RESULT.mailbox1\0", u64::from(m1));
-        self.boot_dump_scalar(b"BOOTERLOAD_RESULT.status\0", status);
-    }
-
-    fn boot_dump_initdone_wait(&self, t0: u64) {
-        if !self.boot_dump_on() {
-            return;
-        }
-        let mb0 = self.frd(GSP, 0x040);
-        let dbg = self.frd(GSP, flcn_off::DEBUGINFO);
-        self.boot_dump_scalar(b"INITDONE.wait_s\0", (now_ns() - t0) / NS_PER_S);
-        self.boot_dump_scalar(b"INITDONE.wait_mailbox0\0", u64::from(mb0));
-        self.boot_dump_scalar(b"INITDONE.wait_DEBUGINFO\0", u64::from(dbg));
-    }
-
-    fn boot_dump_initdone_linked(&self, t0: u64) {
-        if !self.boot_dump_on() {
-            return;
-        }
-        let mb0 = self.frd(GSP, 0x040);
-        let dbg = self.frd(GSP, flcn_off::DEBUGINFO);
-        self.boot_dump_scalar(b"INITDONE.dt_ns\0", now_ns() - t0);
-        self.boot_dump_scalar(b"INITDONE.mailbox0\0", u64::from(mb0));
-        self.boot_dump_scalar(b"INITDONE.DEBUGINFO\0", u64::from(dbg));
     }
 
     fn rd(&self, a: u32) -> u32 {
@@ -3850,6 +3708,7 @@ impl Ga10xGsp {
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver)
         };
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
+        self.boot_dump = self.gmc && gsp_boot_dump::param_enabled();
         if self.gmc {
             // GMCAPI: Booters follow the bundled set the profile's OGKM Turing Booters equal
             // (`Firmware::tu_booters`, content/sha256 match). GSP-RM still comes from the profile's
@@ -4594,7 +4453,7 @@ impl Ga10xGsp {
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
             let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
-            self.boot_dump_booter_result(m0, m1, if m0 != 0 { u64::from(m0) } else { 0 });
+            self.boot_dump_booter_result(m0, m1);
             if m0 != 0 {
                 self.error(
                     b"booter-load: mailbox (mbox0, mbox1)\0",
@@ -5940,7 +5799,7 @@ impl Ga10xGsp {
             }
             let now = now_ns();
             if now.saturating_sub(last_wait_dump) >= NS_PER_S {
-                self.boot_dump_initdone_wait(t0);
+                self.boot_dump_initdone(t0, gsp_boot_dump::InitDone::Waiting);
                 last_wait_dump = now;
             }
             if now > end {
@@ -5958,7 +5817,7 @@ impl Ga10xGsp {
             }
             sleep_us(10);
         }
-        self.boot_dump_initdone_linked(t0);
+        self.boot_dump_initdone(t0, gsp_boot_dump::InitDone::Linked);
         self.note(
             b"gmc: status queue linked (ms after booter-load, msgCount)\0",
             (now_ns() - t0) / 1_000_000,

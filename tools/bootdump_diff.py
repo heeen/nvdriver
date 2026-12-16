@@ -3,15 +3,20 @@
 
 Both drivers print the boot inputs to dmesg, one tag per structure:
 
-    <PREFIX> <tag> <byte-offset> <16 hex bytes>     (blob, 16 bytes per line)
+    <PREFIX> <tag> <byte-offset> <hex bytes>        (blob, 16 bytes per line, the last may be shorter)
     <PREFIX> <tag> = 0x...                          (scalar)
 
 The stock build (stock620-bootdump/bootdump.patch) uses `NVRS-STOCKDUMP`, ours uses
 `NVRS-OURDUMP`. This tool reassembles the bytes of each tag in each capture and prints a
-field-by-field diff of WPRMETA (GspFwWprMetaV1, 256 B), GSPARGS (GSP_ARGUMENTS_CACHED,
-200 B) and LIBOSARGS (LibosMemoryRegionInitArgument[], 32 B each, up to the all-zero
-terminator). Field offsets are the x86_64 620.73.04 ones from
-nv620-spike/stock620-bootdump/README.md.
+field-by-field diff of WPRMETA (GspFwWprMeta, 256 B), GSPARGS (GSP_ARGUMENTS_CACHED) and
+LIBOSARGS (LibosMemoryRegionInitArgument[], 32 B each, up to the all-zero terminator).
+The field offsets and the structure sizes are the compiler's, from
+analysis/driver-profiles/<release>/facts.json (`--release`, default 620.73.04).
+
+The stock printer pads the last line of a blob to 16 bytes with zeros, ours prints only the
+bytes that are left: both are compared as the structure's own size. SYSINFO.count and
+REGISTRY.size are stock-only tags (GMCAPI folds both into GSP_INIT): with `--scalars` they are
+listed as not comparable.
 
 Fields that hold addresses (sysmem pointers, physical addresses, FB layout offsets) are
 expected to differ between boots and drivers: they are shown and marked `addr`, and do not
@@ -23,70 +28,115 @@ a line with byte offset 0 starts a new buffer for that tag.
 
 Usage:
     python3 tools/bootdump_diff.py STOCK_DMESG OUR_DMESG
-        [--prefix-stock NVRS-STOCKDUMP] [--prefix-ours NVRS-OURDUMP] [--scalars]
+        [--prefix-stock NVRS-STOCKDUMP] [--prefix-ours NVRS-OURDUMP] [--scalars] [--release 620.73.04]
 
 Exit status: 0 after a successful parse (differences are informational), 2 on bad
 arguments or an unreadable file.
 """
 import argparse
+import json
+from pathlib import Path
 import re
 import sys
 
 DEFAULT_PREFIX_STOCK = "NVRS-STOCKDUMP"
 DEFAULT_PREFIX_OURS = "NVRS-OURDUMP"
 
-# Field tables: (offset, name, size in bytes, is_addr). A size above 8 prints as hex bytes.
-WPRMETA_SIZE = 256
-WPRMETA_FIELDS = [
-    (0, "magic", 8, False), (8, "revision", 8, False),
-    (16, "sysmemAddrOfRadix3Elf", 8, True), (24, "sizeOfRadix3Elf", 8, False),
-    (32, "sysmemAddrOfBootloader", 8, True), (40, "sizeOfBootloader", 8, False),
-    (48, "bootloaderCodeOffset", 8, False), (56, "bootloaderDataOffset", 8, False),
-    (64, "bootloaderManifestOffset", 8, False),
-    (72, "sysmemAddrOfSignature", 8, True), (80, "sizeOfSignature", 8, False),
-    (88, "gspFwRsvdStart", 8, True), (96, "nonWprHeapOffset", 8, True),
-    (104, "nonWprHeapSize", 8, False), (112, "gspFwWprStart", 8, True),
-    (120, "gspFwHeapOffset", 8, True), (128, "gspFwHeapSize", 8, False),
-    (136, "gspFwOffset", 8, True), (144, "bootBinOffset", 8, True),
-    (152, "frtsOffset", 8, True), (160, "frtsSize", 8, False),
-    (168, "gspFwWprEnd", 8, True), (176, "fbSize", 8, True),
-    (184, "vgaWorkspaceOffset", 8, True), (192, "vgaWorkspaceSize", 8, False),
-    (200, "bootCount", 8, False), (208, "reserved1[16]", 16, False),
-    (224, "sysmemAddrOfCrashReportQueue", 8, True), (232, "sizeOfCrashReportQueue", 4, False),
-    (236, "reserved2", 4, False), (240, "gspFwHeapVfPartitionCount", 1, False),
-    (241, "flags", 1, False), (242, "pagingConfig", 2, False), (244, "reserved3", 4, False),
-    (248, "verified", 8, False),
+# Field tables: (offset, name, size in bytes, is_addr). A size above 8 prints as hex bytes. The offsets of
+# GspFwWprMeta and GSP_ARGUMENTS_CACHED are the compiler's, from analysis/driver-profiles/<release>/facts.json
+# (tools/gmc_facts.py FACTS: `wpr.*`, `args.*`); the sizes and the address flags are those of the member types.
+# Bytes that no member below covers (padding, reserved fields, the union members this tool does not name) are
+# compared as raw `(gap)` fields.
+DEFAULT_RELEASE = "620.73.04"
+FACTS_ROOT = Path(__file__).resolve().parents[1] / "analysis" / "driver-profiles"
+
+# (member of GspFwWprMeta, size, is_addr)
+WPRMETA_MEMBERS = [
+    ("magic", 8, False), ("revision", 8, False),
+    ("sysmemAddrOfRadix3Elf", 8, True), ("sizeOfRadix3Elf", 8, False),
+    ("sysmemAddrOfBootloader", 8, True), ("sizeOfBootloader", 8, False),
+    ("bootloaderCodeOffset", 8, False), ("bootloaderDataOffset", 8, False),
+    ("bootloaderManifestOffset", 8, False),
+    ("sysmemAddrOfSignature", 8, True), ("sizeOfSignature", 8, False),
+    ("gspFwRsvdStart", 8, True), ("nonWprHeapOffset", 8, True),
+    ("nonWprHeapSize", 8, False), ("gspFwWprStart", 8, True),
+    ("gspFwHeapOffset", 8, True), ("gspFwHeapSize", 8, False),
+    ("gspFwOffset", 8, True), ("bootBinOffset", 8, True),
+    ("frtsOffset", 8, True), ("frtsSize", 8, False),
+    ("gspFwWprEnd", 8, True), ("fbSize", 8, True),
+    ("vgaWorkspaceOffset", 8, True), ("vgaWorkspaceSize", 8, False),
+    ("bootCount", 8, False),
+    ("sysmemAddrOfCrashReportQueue", 8, True), ("sizeOfCrashReportQueue", 4, False),
+    ("gspFwHeapVfPartitionCount", 1, False), ("flags", 1, False), ("pagingConfig", 2, False),
+    ("pmuReservedSize", 4, False), ("verified", 8, False),
 ]
 
-# GSP_ARGUMENTS_CACHED. The {pa,size} argument pairs are split into two fields. The layouts
-# of srInitArguments (16 B) are not named in the README, so it is compared as raw bytes;
-# vbiosOverrideArgs and ctxswDumpArgs are assumed to be {pa,size} like their neighbours.
-GSPARGS_SIZE = 200
-MSGQ_BASE = 16
-GSPARGS_FIELDS = [
-    (0, "magic", 4, False), (4, "size", 2, False), (6, "reserved[2]", 2, False),
-    (8, "flags", 8, False),
-    (MSGQ_BASE + 0, "msgq.flags", 8, False),
-    (MSGQ_BASE + 8, "msgq.sharedMemPhysAddr", 8, True),
-    (MSGQ_BASE + 16, "msgq.cmdQueueOffset", 8, False),
-    (MSGQ_BASE + 24, "msgq.statQueueOffset", 8, False),
-    (MSGQ_BASE + 32, "msgq.queueElementHdrSize", 4, False),
-    (MSGQ_BASE + 36, "msgq.queueElementSizeMin", 4, False),
-    (MSGQ_BASE + 40, "msgq.queueElementSizeMax", 4, False),
-    (MSGQ_BASE + 44, "msgq.queueHeaderAlign", 4, False),
-    (MSGQ_BASE + 48, "msgq.queueElementAlign", 4, False),
-    (MSGQ_BASE + 52, "msgq.pageTableEntryCount", 4, False),
-    (MSGQ_BASE + 56, "msgq.(pad)", 8, False),
-    (80, "srInitArguments", 16, False), (96, "reserved2[4]", 4, False),
-    (100, "gpuInstance", 4, False),
-    (104, "profilerArgs.pa", 8, True), (112, "profilerArgs.size", 8, False),
-    (120, "sysmemHeapArgs.pa", 8, True), (128, "sysmemHeapArgs.size", 8, False),
-    (136, "rmStateMonitorBufferArgs.pa", 8, True),
-    (144, "rmStateMonitorBufferArgs.size", 8, False),
-    (152, "bindataArgs.radix3", 8, True), (160, "bindataArgs.size", 8, False),
-    (168, "vbiosOverrideArgs.pa", 8, True), (176, "vbiosOverrideArgs.size", 8, False),
-    (184, "ctxswDumpArgs.pa", 8, True), (192, "ctxswDumpArgs.size", 8, False),
+# (fact, displayed name, size, is_addr) of GSP_ARGUMENTS_CACHED. The message queue arguments are shown as `msgq.*`.
+GSPARGS_SCALARS = [
+    ("args.magic", "magic", 4, False), ("args.size", "size", 2, False), ("args.flags", "flags", 8, False),
+    ("args.mq.flags", "msgq.flags", 8, False), ("args.mq.sharedMemPhysAddr", "msgq.sharedMemPhysAddr", 8, True),
+    ("args.mq.cmdQueueOffset", "msgq.cmdQueueOffset", 8, False),
+    ("args.mq.statQueueOffset", "msgq.statQueueOffset", 8, False),
+    ("args.mq.queueElementHdrSize", "msgq.queueElementHdrSize", 4, False),
+    ("args.mq.queueElementSizeMin", "msgq.queueElementSizeMin", 4, False),
+    ("args.mq.queueElementSizeMax", "msgq.queueElementSizeMax", 4, False),
+    ("args.mq.queueHeaderAlign", "msgq.queueHeaderAlign", 4, False),
+    ("args.mq.queueElementAlign", "msgq.queueElementAlign", 4, False),
+    ("args.mq.pageTableEntryCount", "msgq.pageTableEntryCount", 4, False),
+    ("args.srInitArguments", "srInitArguments", 16, False), ("args.gpuInstance", "gpuInstance", 4, False),
 ]
+# (fact, name, name of the address member): each is {pa or radix3, size}. A release without ctxswDumpArgs has no
+# room for it: its offset is the end of the structure.
+GSPARGS_PAIRS = [
+    ("args.profilerArgs", "profilerArgs", "pa"), ("args.sysmemHeapArgs", "sysmemHeapArgs", "pa"),
+    ("args.rmStateMonitorBufferArgs", "rmStateMonitorBufferArgs", "pa"),
+    ("args.bindataArgs", "bindataArgs", "radix3"), ("args.vbiosOverrideArgs", "vbiosOverrideArgs", "pa"),
+    ("args.ctxswDumpArgs", "ctxswDumpArgs", "radix3"),
+]
+
+# Stock tags that GMCAPI has no counterpart for: SYSINFO and REGISTRY are not built before Booter Load but fold
+# into the GSP_INIT payload, so our dump has no such lines.
+NOT_COMPARABLE_ON_GMCAPI = ("SYSINFO.count", "REGISTRY.size")
+
+
+def load_facts(release):
+    """The `facts` dict of analysis/driver-profiles/<release>/facts.json; SystemExit when it has none."""
+    path = FACTS_ROOT / release / "facts.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))["facts"]
+    except (OSError, ValueError, KeyError) as e:
+        raise SystemExit("bootdump_diff: no layout facts of release %s (%s): %s" % (release, path, e))
+
+
+def with_gaps(fields, size):
+    """`fields` in offset order, with a raw `(gap)` field for every byte range no field covers up to `size`."""
+    out, pos = [], 0
+    for off, name, width, is_addr in sorted(fields):
+        if off > pos:
+            out.append((pos, "(gap)", off - pos, False))
+        out.append((off, name, width, is_addr))
+        pos = max(pos, off + width)
+    if size > pos:
+        out.append((pos, "(gap)", size - pos, False))
+    return out
+
+
+def wprmeta_table(facts):
+    """(fields, size) of GspFwWprMeta."""
+    fields = [(facts["wpr." + m], m, width, is_addr) for m, width, is_addr in WPRMETA_MEMBERS]
+    return with_gaps(fields, facts["wpr.sizeof"]), facts["wpr.sizeof"]
+
+
+def gspargs_table(facts):
+    """(fields, size) of GSP_ARGUMENTS_CACHED of the release."""
+    size = facts["args.sizeof"]
+    fields = [(facts[fact], name, width, is_addr) for fact, name, width, is_addr in GSPARGS_SCALARS]
+    for fact, name, first in GSPARGS_PAIRS:
+        if facts[fact] + 16 <= size:
+            fields += [(facts[fact], "%s.%s" % (name, first), 8, True),
+                       (facts[fact] + 8, name + ".size", 8, False)]
+    return with_gaps(fields, size), size
+
 
 # LibosMemoryRegionInitArgument, repeated every LIBOS_ENTRY_SIZE bytes.
 LIBOS_ENTRY_SIZE = 32
@@ -206,10 +256,18 @@ def diff_fields(out, fields, stock, ours, tally, base=0, indent="  ", hints=()):
                    % (indent, base + off, name, render(a), render(b), status, hint))
 
 
+def without_line_padding(blob, size):
+    """`blob` without the zero bytes that pad its last 16-byte line past `size` (the stock printer always pads a
+    line, ours prints what is left: both are the structure's `size` bytes)."""
+    if blob is not None and size < len(blob) <= -(-size // 16) * 16 and all(v == 0 for v in blob[size:]):
+        return blob[:size]
+    return blob
+
+
 def section_fixed(out, title, tag, fields, size, stock, ours):
     """Diff a fixed-size structure; returns its Tally."""
     tally = Tally()
-    a, b = stock.blob(tag), ours.blob(tag)
+    a, b = (without_line_padding(d.blob(tag), size) for d in (stock, ours))
     out.append("== %s (%s, %d bytes) ==" % (title, tag, size))
     for who, blob in (("stock", a), ("ours", b)):
         if blob is None:
@@ -272,18 +330,21 @@ def section_scalars(out, stock, ours):
     for tag in sorted(set(stock.scalars) | set(ours.scalars)):
         a, b = stock.scalars.get(tag), ours.scalars.get(tag)
         status = "n/a" if a is None or b is None else ("same" if a == b else "differs")
+        if tag in NOT_COMPARABLE_ON_GMCAPI:
+            status = "not comparable on GMCAPI (folded into GSP_INIT)"
         out.append("  %-34s stock=%-20s ours=%-20s %s" % (
             tag, "n/a" if a is None else "0x%x" % a, "n/a" if b is None else "0x%x" % b, status))
 
 
-def build_report(stock, ours, show_scalars=False):
-    """Return (report lines, total Tally) for two parsed dumps."""
+def build_report(stock, ours, show_scalars=False, release=DEFAULT_RELEASE):
+    """Return (report lines, total Tally) for two parsed dumps of `release`."""
     out, total = [], Tally()
-    total.add(section_fixed(out, "GspFwWprMetaV1", "WPRMETA", WPRMETA_FIELDS, WPRMETA_SIZE,
-                            stock, ours))
+    facts = load_facts(release)
+    fields, size = wprmeta_table(facts)
+    total.add(section_fixed(out, "GspFwWprMeta", "WPRMETA", fields, size, stock, ours))
     out.append("")
-    total.add(section_fixed(out, "GSP_ARGUMENTS_CACHED", "GSPARGS", GSPARGS_FIELDS,
-                            GSPARGS_SIZE, stock, ours))
+    fields, size = gspargs_table(facts)
+    total.add(section_fixed(out, "GSP_ARGUMENTS_CACHED", "GSPARGS", fields, size, stock, ours))
     out.append("")
     total.add(section_libos(out, stock, ours))
     if show_scalars:
@@ -308,6 +369,8 @@ def main(argv=None):
     ap.add_argument("--prefix-stock", default=DEFAULT_PREFIX_STOCK)
     ap.add_argument("--prefix-ours", default=DEFAULT_PREFIX_OURS)
     ap.add_argument("--scalars", action="store_true", help="also list the scalar tags")
+    ap.add_argument("--release", default=DEFAULT_RELEASE,
+                    help="release of both captures, whose layout facts give the field offsets (default %(default)s)")
     try:
         args = ap.parse_args(argv)
     except SystemExit as e:
@@ -318,7 +381,7 @@ def main(argv=None):
     except OSError as e:
         print("bootdump_diff: %s" % e, file=sys.stderr)
         return 2
-    report, _ = build_report(stock, ours, args.scalars)
+    report, _ = build_report(stock, ours, args.scalars, args.release)
     print("\n".join(report))
     return 0
 

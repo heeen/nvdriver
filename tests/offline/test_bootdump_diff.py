@@ -60,6 +60,11 @@ def blob_lines(prefix, tag, data, stamp):
             for i, off in enumerate(range(0, len(data), 16))]
 
 
+def padded_blob_lines(prefix, tag, data, stamp):
+    """As the stock printer: every line has 16 bytes, the last one zero-padded."""
+    return blob_lines(prefix, tag, bytes(data) + bytes(-len(data) % 16), stamp)
+
+
 def capture(prefix, radix3_addr, radix3_size, shared_pa, libos_pa):
     lines = ["[    0.000001] unrelated kernel line"]
     lines += blob_lines(prefix, "WPRMETA", wprmeta(radix3_addr, radix3_size), 10.0)
@@ -126,6 +131,44 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("ours: tag GSPARGS not found", r.stdout)
         self.assertIn("MISSING", r.stdout)
+
+    def test_padded_and_short_last_lines_are_the_same_structure(self):
+        # GSPARGS is 200 bytes: stock prints 13 lines, the last one padded to 16 bytes; ours stops at the 8th byte
+        stock = (padded_blob_lines("NVRS-STOCKDUMP", "WPRMETA", wprmeta(0x1000, 0x2000), 10.0)
+                 + padded_blob_lines("NVRS-STOCKDUMP", "GSPARGS", gspargs(0xaa000), 10.1))
+        ours = (blob_lines("NVRS-OURDUMP", "WPRMETA", wprmeta(0x9000, 0x2000), 10.0)
+                + blob_lines("NVRS-OURDUMP", "GSPARGS", gspargs(0xcc000), 10.1))
+        self.assertEqual(len(stock[-1].split()), 4 + 16)
+        self.assertEqual(len(ours[-1].split()), 4 + 8)
+        self.stock.write_text("\n".join(stock) + "\n")
+        self.ours.write_text("\n".join(ours) + "\n")
+        out = self.run_tool(str(self.stock), str(self.ours)).stdout
+        self.assertNotIn("reassembled", out)
+        self.assertIn("2 addr differences (expected), 0 DIFF", out)
+        # a pad that is not zero is not padding
+        dump = bootdump_diff.parse_dump(blob_lines("P", "GSPARGS", gspargs(1) + b"\0" * 7 + b"\x01", 1.0), "P")
+        self.assertEqual(len(bootdump_diff.without_line_padding(dump.blob("GSPARGS"), 200)), 208)
+
+    def test_layout_comes_from_the_release_facts(self):
+        wpr, wpr_size = bootdump_diff.wprmeta_table(bootdump_diff.load_facts("620.73.04"))
+        args, args_size = bootdump_diff.gspargs_table(bootdump_diff.load_facts("620.73.04"))
+        old, old_size = bootdump_diff.gspargs_table(bootdump_diff.load_facts("615.71.09"))
+        for fields, size in ((wpr, wpr_size), (args, args_size), (old, old_size)):
+            pos = 0
+            for off, _, width, _ in fields:  # every byte is in exactly one field
+                self.assertEqual(off, pos)
+                pos += width
+            self.assertEqual(pos, size)
+        self.assertEqual((wpr_size, args_size, old_size), (256, 200, 184))
+        self.assertIn((184, "ctxswDumpArgs.radix3", 8, True), args)
+        self.assertFalse([f for f in old if f[1].startswith("ctxswDumpArgs")])
+        self.assertIn((160, "frtsSize", 8, False), wpr)
+
+    def test_stock_only_scalars_are_not_comparable(self):
+        text = self.stock.read_text() + "[   10.4] NVRS-STOCKDUMP SYSINFO.count = 0x5\n"
+        self.stock.write_text(text)
+        out = self.run_tool(str(self.stock), str(self.ours), "--scalars").stdout
+        self.assertIn("not comparable on GMCAPI", self.line(out, "SYSINFO.count"))
 
     def test_bad_arguments_and_unreadable_file(self):
         self.assertEqual(self.run_tool(str(self.stock)).returncode, 2)

@@ -113,6 +113,10 @@ FACTS = {
     "args.rmStateMonitorBufferArgs": "offsetof(GSP_ARGUMENTS_CACHED, rmStateMonitorBufferArgs)",
     "args.bindataArgs": "offsetof(GSP_ARGUMENTS_CACHED, bindataArgs)",
     "args.vbiosOverrideArgs": "offsetof(GSP_ARGUMENTS_CACHED, vbiosOverrideArgs)",
+    # ctxswDumpArgs follows vbiosOverrideArgs in the releases that have it (620 and later). The member is not in 615,
+    # where `offsetof` would not compile; this is where it starts, and a release without it has
+    # `args.ctxswDumpArgs + 16 > args.sizeof` (`tools/bootdump_diff.py` tests exactly that).
+    "args.ctxswDumpArgs": "offsetof(GSP_ARGUMENTS_CACHED, vbiosOverrideArgs) + sizeof(((GSP_ARGUMENTS_CACHED *)0)->vbiosOverrideArgs)",
     "GSP_ARGUMENTS_MAGIC_VALUE": "GSP_ARGUMENTS_MAGIC_VALUE",
     "GSP_ARGUMENTS_FLAG_IN_PM_TRANSITION": "GSP_ARGUMENTS_FLAG_IN_PM_TRANSITION",
     "GSP_ARGUMENTS_FLAG_STACK_IN_DMEM": "GSP_ARGUMENTS_FLAG_STACK_IN_DMEM",
@@ -265,6 +269,16 @@ INVARIANTS = {
     "GSP_FW_WPR_META_REVISION": None,
     "static.sizeof": None,
 }
+
+# the other named members of GspFwWprMeta, for the field table of `tools/bootdump_diff.py` (the union members
+# `partitionRpc*`, `elf*` and `gspFwHeapFreeList*` are not named there: their bytes are compared raw)
+FACTS.update({f"wpr.{member}": f"offsetof(GspFwWprMeta, {member})" for member in (
+    "magic", "sysmemAddrOfRadix3Elf", "sizeOfRadix3Elf", "sysmemAddrOfBootloader", "sizeOfBootloader",
+    "bootloaderCodeOffset", "bootloaderDataOffset", "bootloaderManifestOffset", "sysmemAddrOfSignature",
+    "sizeOfSignature", "gspFwRsvdStart", "nonWprHeapOffset", "nonWprHeapSize", "gspFwWprStart", "gspFwHeapOffset",
+    "gspFwHeapSize", "gspFwOffset", "bootBinOffset", "frtsOffset", "frtsSize", "gspFwWprEnd", "fbSize",
+    "vgaWorkspaceOffset", "vgaWorkspaceSize", "bootCount", "sysmemAddrOfCrashReportQueue",
+    "sizeOfCrashReportQueue", "gspFwHeapVfPartitionCount", "pmuReservedSize", "verified")})
 
 PRELUDE_SOURCE = "src/kernel/gpu/gsp/message_queue_cpu.c"
 EXTRA_HEADERS = (
