@@ -2217,18 +2217,12 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`, exact 620.85.02.
-    /// Keep failures fatal here: this release's Turing RM unconditionally queries
-    /// the normal OOMRPT region. A successful boot without the input is not valid.
-    /// Other release profiles retain their current input contract until reviewed.
+    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`: every R620+ release (620.73.04, 620.85.02,
+    /// 621.73.03 `kernel_gsp.c`) passes the OOMRPT region unconditionally; 615 has none. Keep failures fatal
+    /// here: R620 RM queries the region, and a 620.73.04 TU104 boot without it stalls after LibOS start.
     #[inline(never)]
     fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
-        if !self.gmc
-            || !core::ptr::eq(
-                nv_rs_core::profile::current(),
-                &nv_rs_core::profile::v620_85_02::PROFILE,
-            )
-        {
+        if !self.gmc || nv_rs_core::profile::current().major() < 620 {
             return Ok(());
         }
         self.oom_report
