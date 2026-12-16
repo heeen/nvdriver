@@ -203,10 +203,13 @@ const LOGS_TU: [&[u8]; 2] = [b"LOGINIT", b"LOGRM"];
 const LOGS_580: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
 /// Host copy of each LibOS log ring, as many GSP rings long: one 64 KiB LOGRM ring holds about one modeset
 /// burst, so the records are copied out at stock's `kgspDumpGspLogs` points (the RPC wait loop, event drains).
-/// shortcut: fixed 128 rings (8 MiB per ring), make it a module parameter if that proves too small or large.
-/// Stock divergence SD-13 (stock decodes into the RM log).
+/// shortcut: a fixed 128 rings of each log (8 MiB of a 64 KiB ring, 0.5 MiB of a 4 KiB one), make it a module
+/// parameter if that proves too small or large. Stock divergence SD-13 (stock decodes into the RM log).
 const LOG_MIRROR_RINGS: u64 = 128;
-const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 8) as usize;
+/// The host copy of a log ring of `ring_bytes` (its put qword, then `LOG_MIRROR_RINGS` rings of qwords).
+const fn log_mirror_bytes(ring_bytes: u64) -> usize {
+    (LOG_MIRROR_RINGS * (ring_bytes - 8) + 8) as usize
+}
 /// 615 on TU10x/TU11x/GA100 (`kgspGetLibosVersion` 2): the tasks without `NV_FIRMWARE_LIBOS2_SUPPORTED` are skipped
 /// and `kgspHasLibosKernelLogging` is false, which leaves `LOGINIT` and `LOGRM`.
 const LOGS_GMC_LIBOS2: [(&[u8], u64); 2] =
@@ -1014,7 +1017,8 @@ impl Ga10xGsp {
                 continue;
             };
             let ring = unsafe { core::slice::from_raw_parts(cpu.cast_const(), bytes) };
-            let mirror = unsafe { core::slice::from_raw_parts_mut(m, LOG_MIRROR_BYTES) };
+            let mirror_bytes = log_mirror_bytes(self.log_ring_bytes(i));
+            let mirror = unsafe { core::slice::from_raw_parts_mut(m, mirror_bytes) };
             let put = nv_rs_core::le::idx::u64(ring, 0);
             let mut seen = self.log_seen[i];
             if put < seen {
@@ -1028,7 +1032,7 @@ impl Ga10xGsp {
             let from = seen.max(put.saturating_sub((bytes / 8 - 1) as u64));
             if from > seen {
                 self.log_lost[i] += from - seen;
-                let mirror_cap = (LOG_MIRROR_BYTES / 8 - 1) as u64;
+                let mirror_cap = (mirror_bytes / 8 - 1) as u64;
                 mirror_span(mirror, None, seen.max(from.saturating_sub(mirror_cap)), from);
             }
             mirror_span(mirror, Some(ring), from, put);
@@ -1053,7 +1057,8 @@ impl Ga10xGsp {
             };
             let log = &self.logs[i];
             let ring: &[u8] = if !self.log_mirror[i].is_null() {
-                unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), LOG_MIRROR_BYTES) }
+                let bytes = log_mirror_bytes(self.log_ring_bytes(i));
+                unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), bytes) }
             } else if log.live
                 && let Ok((cpu, bytes)) = (unsafe { self.dma.shared_cpu_ptr(&log.backing, &log.mapping) })
             {
@@ -1079,6 +1084,15 @@ impl Ga10xGsp {
             }
         }
         done
+    }
+
+    /// The size of log ring `i`: its region of the GMCAPI profile's LibOS version, else the 580 rings' 64 KiB.
+    fn log_ring_bytes(&self, i: usize) -> u64 {
+        if self.gmc {
+            self.logs_gmc().get(i).map_or(fw::LIBOS_LOG_BYTES, |l| l.1)
+        } else {
+            fw::LIBOS_LOG_BYTES
+        }
     }
 
     /// 615: the LibOS log regions of this GPU's LibOS version.
@@ -1988,7 +2002,7 @@ impl Ga10xGsp {
                 self.logs[i].alloc_into(&mut self.dma, *size)?;
                 // same host mirror as the 580 path: debugfs gsp_logs outlives a failed GMCAPI boot
                 if self.log_mirror[i].is_null() {
-                    self.log_mirror[i] = alloc_zeroed(LOG_MIRROR_BYTES);
+                    self.log_mirror[i] = alloc_zeroed(log_mirror_bytes(*size));
                 }
                 self.log_seen[i] = 0;
                 let log_dma = self.logs[i].addr();
@@ -2009,7 +2023,7 @@ impl Ga10xGsp {
             self.logs[i].alloc_into(&mut self.dma, fw::LIBOS_LOG_BYTES)?;
             // a mirror that cannot be had leaves debugfs serving the live ring
             if self.log_mirror[i].is_null() {
-                self.log_mirror[i] = alloc_zeroed(LOG_MIRROR_BYTES);
+                self.log_mirror[i] = alloc_zeroed(log_mirror_bytes(fw::LIBOS_LOG_BYTES));
             }
             self.log_seen[i] = 0;
             let log_dma = self.logs[i].addr();

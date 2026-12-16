@@ -173,8 +173,8 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
 
 ### SD-13: GSP logs go to a host mirror, not to the kernel log
 - **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
-- **nvdriver:** copies the raw rings at the same points into a fixed 128-ring host mirror, read out by tools; nothing
-  at frame rate reaches dmesg.
+- **nvdriver:** copies the raw rings at the same points into a host mirror of 128 rings of each log (sized from the
+  ring: 8 MiB for a 64 KiB log, 0.5 MiB for a 4 KiB one), read out by tools; nothing at frame rate reaches dmesg.
 - **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_sites.tsv`).
 - **Suspect it when:** GSP log records are missing (mirror wrapped) around a failure.
 - **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
