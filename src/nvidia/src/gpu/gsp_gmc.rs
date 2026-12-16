@@ -7,6 +7,8 @@
 //! `tools/oracle_gsp_615.py` against NVIDIA's open kernel modules at tag 615.71.09, compiled with that tree's own
 //! include paths and defines; the procedures cite the reference function they follow.
 use crate::gpu::ga10x_gsp::{wr16, wr32, wr64, Result};
+use crate::gpu::gsp_hs_falcon::{flcn_off, loader_aperture_target};
+use nv_rs_abi::NvStatus;
 
 /// `RM_PAGE_SIZE` / `RM_PAGE_SHIFT` (`rm_page_size.h`).
 pub const RM_PAGE_SIZE: u64 = 4096;
@@ -1362,7 +1364,7 @@ pub enum StaticInfoError {
 impl StaticInfoError {
     pub const fn nv_status(&self) -> u32 {
         match self {
-            Self::BadKey { .. } => 0x1f,
+            Self::BadKey { .. } => NvStatus::INVALID_ARGUMENT.0,
             Self::Nvkv(crate::gpu::nvkv::DecodeError::OutOfRange { .. }) => 0x5b,
             Self::Nvkv(crate::gpu::nvkv::DecodeError::InvalidCommand { .. }) => 0x24,
         }
@@ -1977,7 +1979,7 @@ fn hs_dma_transfer(
 ) -> core::result::Result<(), u32> {
     use hs_regs::*;
     if size > HS_DMA_MAX {
-        return Err(0x1f);
+        return Err(NvStatus::INVALID_ARGUMENT.0);
     }
     io.poll(DMATRFCMD, DMATRFCMD_FULL, 0)?;
     io.wr(DMATRFBASE, (src >> 8) as u32);
@@ -2006,7 +2008,7 @@ pub fn exec_hs_binary(
 ) -> core::result::Result<(), u32> {
     use hs_regs::*;
     if p.ucode_imem_size > HS_DMA_MAX || p.ucode_dmem_size > HS_DMA_MAX {
-        return Err(0x1f);
+        return Err(NvStatus::INVALID_ARGUMENT.0);
     }
     if let Err(s) = io.wait_processor_suspend() {
         let _ = io.rd(MAILBOX0); // printed by the reference
@@ -2074,12 +2076,12 @@ pub fn dmem_copy_tu102(
         return Ok(());
     }
     if dst & 3 != 0 || src.len() & 3 != 0 {
-        return Err(0x1f);
+        return Err(NvStatus::INVALID_ARGUMENT.0);
     }
     // kflcnMaskDmemAddr_TU102 (OFFS 7:2 | BLK 15:8), AINCW
-    wr(0x1c0, (dst & 0xfffc) | 1 << 24);
+    wr(flcn_off::DMEMC_0, (dst & 0xfffc) | flcn_off::MEMC_AINCW);
     for i in (0..src.len()).step_by(4) {
-        wr(0x1c4, crate::le::idx::u32(src, i));
+        wr(flcn_off::DMEMD_0, crate::le::idx::u32(src, i));
     }
     Ok(())
 }
@@ -2098,17 +2100,21 @@ pub fn imem_copy_tu102(
         return Ok(());
     }
     if dst & 0xff != 0 || src.len() & 3 != 0 {
-        return Err(0x1f);
+        return Err(NvStatus::INVALID_ARGUMENT.0);
     }
     // kflcnMaskImemAddr_TU102 (OFFS 7:2 | BLK 15:8), AINCW, SECURE
-    wr(0x180, (dst & 0xfffc) | 1 << 24 | u32::from(secure) << 28);
+    let secure = if secure { flcn_off::IMEMC_SECURE } else { 0 };
+    wr(
+        flcn_off::IMEMC_0,
+        (dst & 0xfffc) | flcn_off::MEMC_AINCW | secure,
+    );
     let mut tag = tag >> 8;
     for (w, i) in (0..src.len()).step_by(4).enumerate() {
         if w & 63 == 0 {
-            wr(0x188, tag & 0xffff);
+            wr(flcn_off::IMEMT_0, tag & 0xffff);
             tag = tag.wrapping_add(1);
         }
-        wr(0x184, crate::le::idx::u32(src, i));
+        wr(flcn_off::IMEMD_0, crate::le::idx::u32(src, i));
     }
     Ok(())
 }
@@ -2138,9 +2144,9 @@ pub struct GenericBlParams {
     /// `RM_FLCN_BL_DMEM_DESC`, written to DMEM as GSP-RM sent it
     pub dmem_desc: [u8; crate::gpu::ga10x_gsp::BL_DMEM_DESC_BYTES],
     pub dmem_desc_size: u32,
-    /// `ADDR_SYSMEM` (1) or `ADDR_FBMEM` (2)
+    /// `kchan::ADDR_SYSMEM` or `kchan::ADDR_FBMEM`
     pub addr_space: u32,
-    /// `NV_MEMORY_CACHED` (0) or `NV_MEMORY_UNCACHED` (1)
+    /// `kchan::MEMORY_CACHED` or `kchan::MEMORY_UNCACHED`
     pub cpu_cache_attrib: u32,
 }
 
@@ -2186,20 +2192,19 @@ pub fn setup_loader(
     use hs_regs::*;
     let bl_size = bl.code_size.next_multiple_of(BLK);
     // the reference reads blSize bytes of its bindata image, which always holds them
-    let code = bl.image.get(..bl_size as usize).ok_or(0x1fu32)?;
+    let code = bl
+        .image
+        .get(..bl_size as usize)
+        .ok_or(NvStatus::INVALID_ARGUMENT.0)?;
     disable_ctx_req(io);
-    let target = match (addr_space, cpu_cache_attrib) {
-        (2, _) => 0, // ADDR_FBMEM: LOCAL_FB
-        (1, 0) => 1, // ADDR_SYSMEM, NV_MEMORY_CACHED: COHERENT_SYSMEM
-        (1, 1) => 2, // ADDR_SYSMEM, NV_MEMORY_UNCACHED: NONCOHERENT_SYSMEM
-        _ => return Err(0x1f),
-    };
+    let target =
+        loader_aperture_target(addr_space, cpu_cache_attrib).ok_or(NvStatus::INVALID_ARGUMENT.0)?;
     let cfg = FBIF_TRANSCFG0 + 4 * ctx_dma;
     let v = io.rd(cfg);
     io.wr(cfg, (v & !0x7) | target | 1 << 2);
     dmem_copy_tu102(&mut |o, v| io.wr(FALCON + o, v), 0, desc)?;
     // HWCFG.IMEM_SIZE (8:0, blocks); the reference's NvU32 arithmetic wraps
-    let imem_blocks = io.rd(FALCON + 0x108) & 0x1ff;
+    let imem_blocks = io.rd(FALCON + crate::gpu::falcon_ls_start::HWCFG) & 0x1ff;
     let dst = imem_blocks.wrapping_sub(bl_size / BLK) << 8;
     let tag = bl.start_tag << 8;
     imem_copy_tu102(&mut |o, v| io.wr(FALCON + o, v), dst, code, false, tag)?;
@@ -2220,8 +2225,10 @@ pub fn exec_generic_bootloader(
 ) -> core::result::Result<(), u32> {
     use hs_regs::*;
     let ctx_dma = p.ctx_dma();
-    if ctx_dma >= 8 || p.dmem_desc_size as usize != crate::gpu::ga10x_gsp::BL_DMEM_DESC_BYTES {
-        return Err(0x1f);
+    if ctx_dma >= flcn_off::FBIF_TRANSCFG_SIZE_1
+        || p.dmem_desc_size as usize != crate::gpu::ga10x_gsp::BL_DMEM_DESC_BYTES
+    {
+        return Err(NvStatus::INVALID_ARGUMENT.0);
     }
     if let Err(s) = io.wait_processor_suspend() {
         let _ = io.rd(MAILBOX0); // printed by the reference

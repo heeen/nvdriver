@@ -341,6 +341,11 @@ pub fn init_wpr_meta_gb10b(inp: &Gh100WprInputs) -> GspFwWprMeta {
     m
 }
 
+/// `GSP_FW_HEAP_PARAM_SIZE_PER_GB` (`gsp_fw_heap.h`): 96 KiB, all architectures.
+pub const GSP_FW_HEAP_PARAM_SIZE_PER_GB: u64 = 96 << 10;
+/// `GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE` (`gsp_fw_heap.h`): 48 KiB for each of 2048 channels.
+pub const GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE: u64 = (48 << 10) * 2048;
+
 /// Chip-resolved inputs for OGKM `_kgspCalculateFwHeapSize` (`gsp_fw_heap.h` + HAL carveout/base/reclaim).
 ///
 /// Baremetal max (`libos*_max_mb`) is not a field: stock only applies it to registry overrides
@@ -483,12 +488,11 @@ pub const fn calculate_wpr_heap_size(
         };
         return (clamped as u64) << 20;
     }
-    // gsp_fw_heap.h: SIZE_PER_GB (96 KiB), CLIENT_ALLOC_SIZE ((48 KiB)*2048)
     let p = FwHeapSizeParams {
         os_carveout: 0,
         base_rm: (extra_bytes as u64).wrapping_add(vgpu_extra_bytes as u64),
-        size_per_gb: 96 << 10,
-        client_alloc: (48 << 10) * 2048,
+        size_per_gb: GSP_FW_HEAP_PARAM_SIZE_PER_GB,
+        client_alloc: GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE,
         ucode_reclaim: 0,
         min_mb,
     };

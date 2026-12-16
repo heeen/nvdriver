@@ -26,9 +26,10 @@ use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+use nv_rs_core::gpu::gsp_hs_falcon::flcn_off;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
-use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
+use nv_rs_core::gpu::{gsp_gmc, gsp_xid, kchan, msgq_gmc};
 
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -188,14 +189,14 @@ fn profile_fw(z: &'static [u8]) -> &'static [u8] {
 /// (`_kgspInitLibosLoggingStructures`: task logs with the default registry sizes, then `LOGKRNL`;
 /// `nv_firmware_get_task_log_infos`). The 580 path keeps its three.
 const LOGS_GMC_LIBOS3: [(&[u8], u64); 8] = [
-    (b"LOGINIT", 0x1_0000),
-    (b"LOGINTR", 0x1_0000),
-    (b"LOGRM", 0x1_0000),
-    (b"LOGMNOC", 0x1_0000),
-    (b"LOGDBG", 0x1_0000),
+    (b"LOGINIT", fw::LIBOS_LOG_BYTES),
+    (b"LOGINTR", fw::LIBOS_LOG_BYTES),
+    (b"LOGRM", fw::LIBOS_LOG_BYTES),
+    (b"LOGMNOC", fw::LIBOS_LOG_BYTES),
+    (b"LOGDBG", fw::LIBOS_LOG_BYTES),
     (b"LOGROOT", 0x1000),
     (b"LOGRMON", 0x1000),
-    (b"LOGKRNL", 0x1_0000),
+    (b"LOGKRNL", fw::LIBOS_LOG_BYTES),
 ];
 /// 580: the LibOS log regions of `kgspSetupLibosInitArgs` in `logs` order; LOGINTR is LibOS3 only.
 const LOGS_TU: [&[u8]; 2] = [b"LOGINIT", b"LOGRM"];
@@ -208,7 +209,8 @@ const LOG_MIRROR_RINGS: u64 = 128;
 const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 8) as usize;
 /// 615 on TU10x/TU11x/GA100 (`kgspGetLibosVersion` 2): the tasks without `NV_FIRMWARE_LIBOS2_SUPPORTED` are skipped
 /// and `kgspHasLibosKernelLogging` is false, which leaves `LOGINIT` and `LOGRM`.
-const LOGS_GMC_LIBOS2: [(&[u8], u64); 2] = [(b"LOGINIT", 0x1_0000), (b"LOGRM", 0x1_0000)];
+const LOGS_GMC_LIBOS2: [(&[u8], u64); 2] =
+    [(b"LOGINIT", fw::LIBOS_LOG_BYTES), (b"LOGRM", fw::LIBOS_LOG_BYTES)];
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
@@ -219,6 +221,7 @@ const GMC_RX_STALL_RETRIES: u8 = 8;
 /// 100 us apart, before the transport is stopped. A read that keeps failing then costs well under a millisecond
 /// under the RM lock instead of the poll deadline (stock does not retry it at all).
 const GMC_HEAD_READ_RETRIES: u32 = 3;
+const NS_PER_S: u64 = 1_000_000_000;
 /// `GPU_TIMEOUT_DEFAULT` for the falcon waits.
 const GPU_TIMEOUT_US: u64 = 4_000_000;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
@@ -984,8 +987,8 @@ impl Ga10xGsp {
             return;
         }
         let mb0 = self.frd(GSP, 0x040);
-        let dbg = self.frd(GSP, 0x094); // NV_PFALCON_FALCON_DEBUGINFO
-        self.boot_dump_scalar(b"INITDONE.wait_s\0", (now_ns() - t0) / 1_000_000_000);
+        let dbg = self.frd(GSP, flcn_off::DEBUGINFO);
+        self.boot_dump_scalar(b"INITDONE.wait_s\0", (now_ns() - t0) / NS_PER_S);
         self.boot_dump_scalar(b"INITDONE.wait_mailbox0\0", u64::from(mb0));
         self.boot_dump_scalar(b"INITDONE.wait_DEBUGINFO\0", u64::from(dbg));
     }
@@ -995,7 +998,7 @@ impl Ga10xGsp {
             return;
         }
         let mb0 = self.frd(GSP, 0x040);
-        let dbg = self.frd(GSP, 0x094);
+        let dbg = self.frd(GSP, flcn_off::DEBUGINFO);
         self.boot_dump_scalar(b"INITDONE.dt_ns\0", now_ns() - t0);
         self.boot_dump_scalar(b"INITDONE.mailbox0\0", u64::from(mb0));
         self.boot_dump_scalar(b"INITDONE.DEBUGINFO\0", u64::from(dbg));
@@ -1366,8 +1369,14 @@ impl Ga10xGsp {
         fw::write_bl_dmem_desc(&mut desc, code, code + u64::from(f.code_bytes()), &f)
             .map_err(fw_errno)?;
         self.tu_reset(GSP)?;
-        // ADDR_SYSMEM, NV_MEMORY_CACHED: COHERENT_SYSMEM
-        gsp_gmc::setup_loader(&mut GspHs(self), &desc, fw::BL_CTX_DMA, 1, 0, &gsp_gmc::GenericBl::TU102)
+        gsp_gmc::setup_loader(
+            &mut GspHs(self),
+            &desc,
+            fw::BL_CTX_DMA,
+            kchan::ADDR_SYSMEM,
+            kchan::MEMORY_CACHED,
+            &gsp_gmc::GenericBl::TU102,
+        )
             .map_err(|_| EINVAL)?;
         self.tu_start(GSP, which, None)
     }
@@ -2435,7 +2444,7 @@ impl Ga10xGsp {
         }
         let (mut off, mut left) = (0usize, len);
         while left > 0 {
-            let end = now_ns() + 1_000_000_000;
+            let end = now_ns() + NS_PER_S;
             let free = loop {
                 let rptr = self.shm_rd32(q.cmdq_read_ptr()) % cnt;
                 let mut free = rptr + cnt - wptr - 1;
@@ -5243,7 +5252,7 @@ impl Ga10xGsp {
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let elements = msgq_gmc::bytes_to_elements(msgq_gmc::ELEMENT_HDR_BYTES.saturating_add(size));
-        let default_end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let default_end = now_ns() + u64::from(elements.max(1)) * NS_PER_S;
         let end = match deadline {
             Some(d) => default_end.min(d),
             None => default_end,
@@ -5612,7 +5621,7 @@ impl Ga10xGsp {
                 );
                 // kgspLoadAndExecuteHsBinary_HAL: NOT_SUPPORTED on TU10x/TU11x/GA100
                 let r = if self.tu_falcons() {
-                    Err(0x56)
+                    Err(nv_rs_abi::NvStatus::NOT_SUPPORTED.0)
                 } else {
                     gsp_gmc::exec_hs_binary(&mut GspHs(self), &p)
                 };
@@ -5630,7 +5639,7 @@ impl Ga10xGsp {
                 let r = if self.tu_falcons() {
                     gsp_gmc::exec_generic_bootloader(&mut GspHs(self), &p, &gsp_gmc::GenericBl::TU102)
                 } else {
-                    Err(0x56)
+                    Err(nv_rs_abi::NvStatus::NOT_SUPPORTED.0)
                 };
                 self.gmc_falcon_result(b"gmc: EXEC_GENERIC_BOOTLOADER done, GSP core resumed (mailbox0)\0", r)?;
             }
@@ -5691,7 +5700,7 @@ impl Ga10xGsp {
             b"gmc: GSP mailbox0, mailbox1, DEBUGINFO (CrashCat WFL0), RISC-V CPUCTL\0",
             u64::from(self.frd(GSP, 0x040)),
             u64::from(self.frd(GSP, 0x044)),
-            u64::from(self.frd(GSP, 0x094)),
+            u64::from(self.frd(GSP, flcn_off::DEBUGINFO)),
             u64::from(self.frd(GSP, RV + 0x388)),
         );
         for g in 0..4u32 {
@@ -5924,7 +5933,7 @@ impl Ga10xGsp {
                 break;
             }
             let now = now_ns();
-            if now.saturating_sub(last_wait_dump) >= 1_000_000_000 {
+            if now.saturating_sub(last_wait_dump) >= NS_PER_S {
                 self.boot_dump_initdone_wait(t0);
                 last_wait_dump = now;
             }

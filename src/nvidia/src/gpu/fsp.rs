@@ -12,7 +12,7 @@
 
 use super::ga10x_gsp::{copy, rd32, span, span_mut, wr32, wr64, zero, Error, Result};
 use super::gsp_boot::riscv_reg::NV_PGSP_FALCON_HWCFG2;
-use super::gsp_boot::GspFirmwareChipFamily;
+use super::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
 use super::gsp_rpc::mctp_create_nvdm_header;
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
@@ -54,6 +54,8 @@ const SIGNATURE_BYTES: usize = 96;
 
 /// `sizeof(GSP_FMC_BOOT_PARAMS)`.
 pub const FMC_ARGS_BYTES: usize = 88;
+/// `GSP_ACR_BOOT_GSP_RM_PARAMS::gspRmDescSize` (`gspifpub.h`): `sizeof(GspFwWprMeta)`.
+const WPR_META_BYTES: u32 = size_of::<GspFwWprMeta>() as u32;
 /// `GSP_DMA_TARGET_COHERENT_SYSTEM`.
 const DMA_TARGET_COHERENT_SYSTEM: u32 = 1;
 
@@ -174,7 +176,7 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
     zero(out);
     // bootGspRmParams
     wr32(out, 8, DMA_TARGET_COHERENT_SYSTEM)?;
-    wr32(out, 12, 256)?; // sizeof(GspFwWprMeta)
+    wr32(out, 12, WPR_META_BYTES)?;
     wr64(out, 16, wpr_meta_dma)?;
     wr32(out, 36, 1)?; // bIsGspRmBoot
                        // gspRmParams
@@ -210,7 +212,7 @@ pub fn write_fmc_args_gmc(
     // tdisp_mgr.c:66+70 early return). kernel_gsp_gh100.c:500-527.
     // bootGspRmParams (+64)
     wr32(out, 64, DMA_TARGET_COHERENT_SYSTEM)?;
-    wr32(out, 68, 256)?; // sizeof(GspFwWprMeta)
+    wr32(out, 68, WPR_META_BYTES)?;
     wr64(out, 72, wpr_meta_dma)?;
     wr32(out, 92, 1)?; // bIsGspRmBoot
                        // bIcuEnabled @94: 0 — PDB_PROP_GPU_ICU_COMPONENT_SUPPORTED is TRUE
@@ -260,7 +262,7 @@ pub fn can_send(io: &mut impl RegisterIo) -> core::result::Result<bool, NvStatus
 /// `kfspSendPacket_GH100`: writes one packet into the FSP's EMEM and rings the queue.
 pub fn send(io: &mut impl RegisterIo, packet: &[u8]) -> core::result::Result<(), NvStatus> {
     if packet.is_empty() || packet.len() > CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
-        return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+        return Err(NvStatus::INVALID_ARGUMENT);
     }
     io.write32(EMEMC, EMEMC_AINCW)?;
     for w in packet.as_chunks::<4>().0 {
