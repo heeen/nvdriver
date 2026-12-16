@@ -590,7 +590,8 @@ static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
  * GEM / PRIME / DMA-BUF / mmap Operations
  * ========================================================================= */
 
-/* Vidmem has no BAR1 address until the CPU maps it (kms_map_bar1 in nvidia_rs_modeset). */
+/* Vidmem has no BAR1 address until the CPU maps it (kms_map_bar1 in nvidia_rs_modeset);
+ * stock divergence SD-3. */
 static bool nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_memory *mem)
 {
 	return mem && mem->is_vidmem && nv_dev && nv_dev->kms_dev &&
@@ -900,7 +901,8 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
 #endif
 			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
-			/* Keep `vma->vm_pgoff` rooted at `obj->vma_node` for both static and
+			/* Stock divergence SD-4 (stock remaps the whole range at mmap).
+			 * Keep `vma->vm_pgoff` rooted at `obj->vma_node` for both static and
 			 * dynamic BAR1 so `unmap_mapping_range` zaps every VMA on GPU removal,
 			 * matching stock 580 `__nv_drm_gem_nvkms_handle_vma_fault` (#1525). */
 			vma->vm_ops = &nv_rs_gem_bar1_vm_ops;

@@ -796,6 +796,8 @@ impl Ga10xMem {
     ///
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
+    ///
+    /// Stock divergence SD-1: stock maps all of BAR1 on demand; here only the arena above the window is.
     #[inline(never)]
     pub fn bar1_identity(&mut self, chip: nv_rs_core::gpu::chip_arch::BootId) -> Result<(), i32> {
         let kind = fw::Bar1Invalidate::from_boot(chip);
@@ -1096,6 +1098,7 @@ impl Ga10xMem {
             if cleared && self.bar1_dyn_sync().is_ok() {
                 self.bar1_dyn.finish_unmap_va(ops.as_slice());
             } else {
+                // Stock divergence SD-2.
                 // shortcut: the range stays out of the free list for good, as a stale translation may still name it;
                 // retry it later (GV100's `pending_unmap_ops`) if this ever shows up.
                 crate::ga10x_gsp::error(

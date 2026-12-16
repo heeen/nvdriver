@@ -199,6 +199,7 @@ const LOGS_580: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
 /// Host copy of each LibOS log ring, as many GSP rings long: one 64 KiB LOGRM ring holds about one modeset
 /// burst, so the records are copied out at stock's `kgspDumpGspLogs` points (the RPC wait loop, event drains).
 /// shortcut: fixed 128 rings (8 MiB per ring), make it a module parameter if that proves too small or large.
+/// Stock divergence SD-13 (stock decodes into the RM log).
 const LOG_MIRROR_RINGS: u64 = 128;
 const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 8) as usize;
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.

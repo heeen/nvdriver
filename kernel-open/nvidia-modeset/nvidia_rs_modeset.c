@@ -3494,6 +3494,7 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
  * through the ContextDma and needs none. Order: RM's own BAR1 mapping, the static BAR1
  * window, then the dynamic arena. The arena pages stay until the memory is freed.
  * shortcut: no unmap on the last CPU unmap (stock drops it then); add when the arena fills.
+ * Stock divergence SD-3 (docs/STOCK_DIVERGENCES.md).
  */
 static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
 {
@@ -3592,7 +3593,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			 * NVKMS_RM_HEAP_ID, type NVOS32_TYPE_PRIMARY, flags ALIGNMENT_FORCE |
 			 * FORCE_MEM_GROWS_UP, attr FORMAT (+ DEPTH/COMPR for block linear) | VIDMEM |
 			 * PHYSICALITY_CONTIGUOUS, attr2 GPU_CACHEABLE_NO | ISO_YES, alignment
-			 * NV_EVO_SURFACE_ALIGNMENT. The kind hint for block linear is nvdriver's own. */
+			 * NV_EVO_SURFACE_ALIGNMENT. The kind hint for block linear is nvdriver's own
+			 * (stock divergence SD-6). */
 			u32 owner_tag = 0xdcbaU;
 			u32 alloc_type = 8U;
 			u32 alloc_flags = 0x00000102U;
@@ -5816,7 +5818,7 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 	 * for them; GSP-RM refuses it there and a refused head disable stayed -EBUSY.
 	 * shortcut: no DPCD 0x600 D0/D3 (DPLib setPanelPowerParams) and no link
 	 * power-down (powerdownLink): in RM's automatic DP mode GSP-RM refuses the
-	 * 0-lane DP_CTRL of powerdownLink (NV_ERR_GENERIC, tried 2026-12-16). */
+	 * 0-lane DP_CTRL of powerdownLink (NV_ERR_GENERIC, tried 2026-12-16). Stock divergence SD-7. */
 	if (dev->dp_dpy_mask & dpy_id)
 		return 0;
 	memset(params, 0, sizeof(params));
@@ -6426,7 +6428,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 /* The output starts at the framebuffer's depth and, as stock nvDowngradeColorBpc after a failed
  * DP IsModePossible, drops from 10 to 8 bpc when the link cannot carry 10.
- * shortcut: stock goes on to 6 bpc for RGB; nothing here programs a 6 bpc PIXEL_DEPTH yet. */
+ * shortcut: stock goes on to 6 bpc for RGB; nothing here programs a 6 bpc PIXEL_DEPTH yet (stock divergence SD-8). */
 static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					  u32 connector_type, u32 sor_index,
 					  const struct nv_rs_kms_mode_timings *mode,
@@ -6605,7 +6607,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	 * the CRTC around it, and retraining the DP link of a live head makes GSP-RM refuse DP_CTRL
 	 * (NV_ERR_GENERIC) and stop answering. The window converts the surface format; the OR depth
 	 * stays what the last modeset chose, as stock nvkms leaves it to the modeset.
-	 * shortcut: that depth follows the surface at modeset time; stock derives it from the dpy. */
+	 * shortcut: that depth follows the surface at modeset time; stock derives it from the dpy (stock divergence SD-9). */
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
 	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
@@ -10411,7 +10413,7 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 		kms_dev = NULL;
 	}
 
-	/* shortcut: the 620-only maxWidth/HeightInPixels and allmCapable stay 0, like the
+	/* shortcut (stock divergence SD-10): the 620-only maxWidth/HeightInPixels and allmCapable stay 0, like the
 	 * device caps in this driver's ALLOC_DEVICE reply; fill them once caps are reported.
 	 * Exact 580 NvKmsQueryDpyDynamicDataReply starting at +0x818 (0x8910 bytes):
 	 * reply+0x000 name[128], reply+0x080 maxPixelClockKHz(u32), reply+0x084 connected(u8),
@@ -10557,7 +10559,7 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 	int mrc, rc;
 	/* 620 inserts a 16-byte dpyOutputColor before modeIndex, so its reply starts at
 	 * +0xe0; inside the reply only yuv420Mode moved, and it stays 0 (NONE) here.
-	 * shortcut: dpyOutputColor is not checked against the mode, as stock 620 does. */
+	 * shortcut: dpyOutputColor is not checked against the mode, as stock 620 does (stock divergence SD-11). */
 	const bool abi_620 = READ_ONCE(f->abi_620);
 	const u32 req_len = abi_620 ? 0xe0u : 0xd0u;
 
@@ -11770,6 +11772,7 @@ static long kms_vblank_sem_request(const struct nv_rs_kms_ioctl_params *p, u32 c
 /*
  * shortcut: stock imports a useFd surface's RM object at REGISTER_SURFACE; here the
  * retained export fd is imported (0x3d06) through a temporary fd at ENABLE time.
+ * Stock divergence SD-12.
  */
 static struct nv_rs_kms_memory *kms_vblank_sem_map(struct nv_rs_kms_device *dev,
 						   struct file *rm_filp, u64 size)
@@ -12232,7 +12235,8 @@ struct nv_rs_modeset_rm_ops_layout {
 static const char nv_rs_modeset_version[] = "580.178.04";
 static struct nv_rs_modeset_rm_ops_layout nv_rs_rm_ops;
 
-/* Revokes BAR1 KMS/DRM mappings on `gpu_id`. When `include_static` is false (suspend
+/* Stock divergence SD-5: stock keeps BAR1 mappings across suspend.
+ * Revokes BAR1 KMS/DRM mappings on `gpu_id`. When `include_static` is false (suspend
  * and runtime teardown), only dynamic BAR1 mappings (`bar1_cookie != 0`) are revoked so
  * surviving static BAR1 allocations remain usable after resume. When `include_static` is
  * true (permanent PCI removal), static BAR1 mappings are also revoked and drained (#1525). */

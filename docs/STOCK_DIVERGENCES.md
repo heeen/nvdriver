@@ -1,0 +1,150 @@
+# Divergences from stock behaviour
+
+Every place where nvdriver knowingly does something other than stock NVIDIA (580.178.04, or 620.73.04 for the 620
+ABI) is listed here, with the stock reference, nvdriver's reason, and the symptom that should lead back to it. Stock
+often does a thing for a reason nobody wrote down: when a bug looks unexplained, check this list for the area first.
+
+Rules (AGENTS.md §1.4):
+- A divergence is any behaviour that differs from stock on purpose: a shortcut, a simplification, a different
+  mechanism, a missing step. Unknown or accidental differences are bugs, not entries.
+- Each entry has an ID (`SD-<n>`, never reused). The code site says `stock divergence SD-<n>` in its comment, so
+  `rg 'SD-<n>\b'` finds both ends.
+- When a divergence is removed, mark the entry **Closed** with the commit instead of deleting it.
+- "Stock's likely reason" is a guess unless it cites a source; label it so.
+
+Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason**, **Suspect it when**, **Code**,
+**Status**.
+
+---
+
+## Memory and BAR1
+
+### SD-1: BAR1 is a fixed 1:1 window plus an on-demand arena
+- **Stock:** CPU-RM builds its own BAR1 VA space and maps every CPU mapping on demand, reusing mappings
+  (`kbusInitBar1_GM107`, `kbusMapFbAperture_GM107`); 64 KiB pages when BAR1 <= 256 MiB
+  (`kbusDetermineBar1Force64KBMapping`). Nothing is mapped permanently except RM's own needs.
+- **nvdriver (GSP GPUs, `Ga10xMem::bar1_identity`):** BAR1 below `client_base` + 2 MiB maps VRAM 1:1 for good
+  (page-table pool, probe page); only the rest (about 146 MiB of 256 on TU104) is an on-demand arena of 64 KiB pages.
+- **Why:** the page-table pool is written by the CPU through BAR1 and needs a fixed mapping; the arena was added on
+  top of the earlier all-identity window (nvd-j8t.28).
+- **Stock's likely reason:** with on-demand mapping all of BAR1 is shared by whoever maps now; no fixed carve-out
+  wastes it, and any VRAM offset is mappable.
+- **Suspect it when:** a CPU map fails with -12 / `NV_ERR_NO_MEMORY` (arena full); dma-buf export, P2P through
+  BAR1 or `nv_rs_modeset_vram_alloc(BAR1-mappable)` fails for memory above about 110 MiB (they only use the static
+  window); `BAR1: static map past the window refused` in dmesg.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`bar1_identity`, `bar1_dyn_*`), `src/nvidia/src/mmu/bar1_dynamic.rs`
+  (`init_window`), `rmapi_memory.rs` (`gsp_bar1_static_check`).
+- **Status:** open.
+
+### SD-2: an arena unmap that is not confirmed retires the range
+- **Stock:** (GV100 path in this tree) keeps such ranges as `pending_unmap_ops` and retries.
+- **nvdriver:** the VA range is left out of the free list for good and an error is noted.
+- **Why:** a stale BAR1 TLB entry may still name the range; never handing it out again is the safe minimum.
+- **Suspect it when:** `BAR1 arena: unmap not confirmed, range retired` appears; the arena slowly shrinks.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`bar1_dyn_unmap`).
+- **Status:** open.
+
+### SD-3: KMS memory gets BAR1 on first CPU use and keeps it until free
+- **Stock:** nvidia-drm maps dumb buffers up front at creation (`nv_drm_dumb_create`: "Always map dumb buffer
+  memory up front", `ioremap_wc`); other NVKMS memory is CPU-mapped through `mapMemory` when a mapping is requested
+  and unmapped with it.
+- **nvdriver:** `kms_alloc_memory` and imports take no BAR1. `kms_map_bar1` (ops `map_bar1`) maps on the first drm
+  mmap, vmap, prime fence context or vblank semaphore kernel map, and the mapping stays until the memory is freed.
+- **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the
+  arena (SD-1) with the greeter's buffers.
+- **Stock's likely reason (guess):** an up-front dumb-buffer map turns mmap failure into creation failure, which
+  userspace handles better than a failing mmap.
+- **Suspect it when:** an mmap/vmap of a DRM buffer fails with -ENOMEM (`kms_map_bar1: ... no BAR1 mapping`);
+  arena use grows with buffers that were once CPU-mapped.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_map_bar1`), `kernel-open/nvidia-drm/nvidia_rs_drm.c`
+  (`nv_rs_kms_mem_bar1`).
+- **Status:** open (unmap with the last CPU mapping: nvd-j8t.29).
+
+### SD-4: drm mmap of arena memory faults pages in
+- **Stock:** `nv-mmap.c` maps the whole BAR range at mmap time (`nv_io_remap_page_range`).
+- **nvdriver:** all KMS vidmem, static window and arena alike (upstream #1525), is mapped by a fault handler
+  (`nv_rs_gem_bar1_vm_ops`, `nv_rs_dyn_bar1_fault`) one page at a time, so a GPU removal can zap it too.
+- **Why:** revocation (SD-5) zaps the VMAs with `unmap_mapping_range`, and later faults SIGBUS instead of reaching
+  a reused BAR1 range.
+- **Suspect it when:** a process gets SIGBUS on mapped GPU memory (`dynamic BAR1 fault ... SIGBUS` in dmesg), or a
+  first touch of a large buffer is slow.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_gem_bar1_vm_fault`), `kernel-open/nvidia/rmapi_node.c`
+  (`nv_rs_dyn_bar1_fault`).
+- **Status:** open.
+
+### SD-5: arena mappings are revoked on suspend, park and teardown
+- **Stock:** BAR1 mappings survive suspend; RM restores BAR1 on resume.
+- **nvdriver:** arena maps are revoked (user VMAs zapped, later faults SIGBUS), and `kms_revoke_dyn_bar1` frees KMS
+  memory that holds an arena cookie.
+- **Why:** the arena page tables live in VRAM and are rebuilt at bring-up; nothing restores them yet.
+- **Suspect it when:** anything breaks after suspend/resume or a GPU park: SIGBUS in compositors, vanished
+  framebuffers, `dynamic BAR1 map ... revoked by` lines from a non-unmap caller.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_revoke_dyn_bar1_matching_locked`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_revoke_dyn_bar1`).
+- **Status:** open (nvd-j8t.29).
+
+### SD-6: block-linear KMS memory carries a kind hint
+- **Stock:** `nvKmsKapiAllocateVideoMemory` sends no PTE kind; RM picks it from the attr bits.
+- **nvdriver:** passes `caps.generic_page_kind` for block-linear allocations.
+- **Why:** kept from before the request was aligned with stock (2556f5eb); not re-derived.
+- **Suspect it when:** block-linear or compressed surfaces show corruption or fail to allocate.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`, `req_pte_kind`).
+- **Status:** open, to be checked against REA.
+
+## Display
+
+### SD-7: DPMS off on DP sends no DPCD D3 and does not power down the link
+- **Stock:** DPLib `setPanelPowerParams` writes DPCD 0x600 (D0/D3) and `powerdownLink` drops the link.
+- **nvdriver:** neither.
+- **Why:** in RM's automatic DP mode GSP-RM refuses the 0-lane DP_CTRL of `powerdownLink` (NV_ERR_GENERIC, tried
+  2026-12-16).
+- **Stock's likely reason:** lets the monitor sleep and saves link power; some sinks expect D3 before a retrain.
+- **Suspect it when:** a monitor does not sleep on DPMS off, or link training fails after DPMS on.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (DPMS path, comment "Stock nvRmSetDpmsEvo").
+- **Status:** open.
+
+### SD-8: colour depth downgrade stops at 8 bpc
+- **Stock:** `nvDowngradeColorBpc` continues to 6 bpc for RGB when 8 does not fit the link.
+- **nvdriver:** stops at 8; no 6 bpc PIXEL_DEPTH is programmed.
+- **Suspect it when:** a high mode on a narrow link (few lanes, low rate) is refused although stock shows it.
+- **Code:** `kms_validate_output_bpc_locked`.
+- **Status:** open.
+
+### SD-9: OR pixel depth follows the surface at modeset time
+- **Stock:** derives the output depth from the dpy (EDID, link), independent of the framebuffer format.
+- **nvdriver:** uses the surface depth at modeset; a later format-only flip keeps it.
+- **Suspect it when:** colour banding or wrong depth after switching between 8- and 10-bit surfaces.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (commit path, "OR depth stays what the last modeset chose").
+- **Status:** open.
+
+### SD-10: 620 QUERY_DPY_DYNAMIC_DATA leaves maxWidth/HeightInPixels and allmCapable at 0
+- **Stock 620:** fills them from the device caps and EDID.
+- **Suspect it when:** a 620 client refuses large modes or never enables ALLM.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (620 dynamic-data reply).
+- **Status:** open.
+
+### SD-11: 620 dpyOutputColor is not validated against the mode
+- **Stock 620:** checks the requested output colour (format, bpc, range) against the mode.
+- **Suspect it when:** a 620 client sets an output colour the link cannot carry and gets a black screen instead of
+  an error.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (620 validate-mode request).
+- **Status:** open.
+
+### SD-12: vblank semaphore surfaces are imported at ENABLE, not REGISTER_SURFACE
+- **Stock:** imports a useFd surface's RM object when the surface is registered.
+- **nvdriver:** imports the retained export fd through a temporary fd when the vblank semaphore is enabled.
+- **Suspect it when:** vblank semaphore enable fails (`vblank sem surface import (0x3d06) failed`) although the
+  surface registered fine.
+- **Code:** `kms_vblank_sem_map`.
+- **Status:** open.
+
+## GSP
+
+### SD-13: GSP logs go to a host mirror, not to the kernel log
+- **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
+- **nvdriver:** copies the raw rings at the same points into a fixed 128-ring host mirror, read out by tools; nothing
+  at frame rate reaches dmesg.
+- **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_sites.tsv`).
+- **Suspect it when:** GSP log records are missing (mirror wrapped) around a failure.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
+- **Status:** open.
