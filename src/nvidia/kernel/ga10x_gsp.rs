@@ -3599,7 +3599,7 @@ impl Ga10xGsp {
             0,
         );
         // GMCAPI admission: [`DriverProfile::boots`] (a usable FMC layout for GB20x).
-        if self.gmc && !nv_rs_core::profile::current().boots(self.fw_family) {
+        if self.gmc && !nv_rs_core::profile::current().boots(&self.boot_id) {
             self.error(
                 b"gmc: this driver profile does not boot this GPU (PMC_BOOT_0)\0",
                 u64::from(boot0),
@@ -4087,8 +4087,14 @@ impl Ga10xGsp {
             self.system_info()?;
         }
         let boot_len = self.boot.backing.bytes;
+        let heap = nv_rs_core::gpu::gsp_boot::FwHeapSizeParams::for_fw_family(self.fw_family);
         self.layout
-            .place_wpr2(boot_len, self.image_len, self.tu_falcons())
+            .place_wpr2(
+                boot_len,
+                self.image_len,
+                &heap,
+                self.fw_family.prescrubbed_heap_window(),
+            )
             .map_err(fw_errno)?;
         self.note(
             b"WPR2: start, heap, ELF, FRTS\0",
@@ -4106,20 +4112,12 @@ impl Ga10xGsp {
         );
         if self.is_fmc_boot() {
             use nv_rs_core::gpu::gsp_boot::{
-                calculate_wpr_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100,
-                wpr_params_for_boot, Gh100WprInputs,
+                fmc_fw_heap_size, init_wpr_meta_gb10b, init_wpr_meta_gh100, wpr_params_for_boot,
+                Gh100WprInputs,
             };
             let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
             let wp = wpr_params_for_boot(&profile, false, self.gmc);
-            let heap_size = calculate_wpr_heap_size(
-                self.layout.fb_size,
-                0,
-                wp.heap_min_mb,
-                wp.heap_max_mb,
-                wp.heap_max_mb,
-                wp.heap_extra_bytes,
-                0,
-            );
+            let heap_size = fmc_fw_heap_size(self.layout.fb_size, &profile);
             let inp = Gh100WprInputs {
                 pmu_reserved_size: wp.pmu_reserved_size as u32,
                 sysmem_addr_of_radix3_elf: radix3,
