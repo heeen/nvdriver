@@ -4,6 +4,18 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-0000000. DRM colour management: GAMMA_LUT / DEGAMMA_LUT / CTM on Turing (2026-12-16)
+
+- nvidia_rs_drm now exposes `DEGAMMA_LUT`, `CTM`, `GAMMA_LUT` (1024 entries) and the legacy gamma size on
+  C57E..C67E CRTCs (stock `drm_crtc_enable_color_mgmt`). nvidia_rs_modeset follows stock
+  `color_mgmt_config_set_luts` / `nvEvoSetLut` / `GetNewLutBuffer`: three LUT buffers per head in the default
+  LUT surface, gamma copied as UNORM16 into the OLUT half, degamma as FP16 (`nv_rs_lut_unorm16_to_fp16`,
+  bit-exact with softfloat, `tests/modeset/test_kms_lut.py`) into the ILUT half, CTM as window CSC11
+  (`SetCsc11MatrixC5`). OLUT changes go out in a core update interlocked with the window flip.
+- Verified on DP-5 with `nv620-spike/color-test` (legacy `drmModeCrtcSetGamma` 1.0/0.7/0.4 night light, CTM
+  red/blue swap, degamma square) over `fb-pattern.py` bars, webcam `nv620-spike/webcam/color-*.jpg`: each
+  visible, reset restores, zero CMDre, cursor still works. Divergences: SD-17.
+
 ## 0-000000. Hardware cursor on Turing: window composition needs the default LUT (2026-12-16)
 
 Bead nvd-j8t.3 signature B (`CMDre 0 200 1 5 43` on every cursor enable, so no pointer in KWin) is fixed.
