@@ -4,6 +4,17 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-000. Workstation RTX 2080: 620 explicit-sync ioctls and DP caps logging (2026-12-16, beads nvd-j8t.12, .32)
+
+- nvidia_rs_drm implements the 620 nvidia-drm ioctls 0x1d SEMSURF_EXPORT_TO_SYNCOBJ_POINT and 0x1e
+  SYNCOBJ_GET_SYNCFD from stock 620.73.04 `nvidia-drm-fence.c`. The stock Plasma session capture
+  (`nv620-spike/session-02`) shows glxgears and vkcube use them; NVKMS needs only cmds 0,1,16,17,59,60.
+- nvidia_rs_modeset logs each 620 NVKMS command it refuses, once ("620 NVKMS cmd N ... not ported").
+- DP: the sink (DP-5) reports base max link rate 0x14 (HBR2), extended 0x1e (HBR3); 4K@119.91 runs after
+  FLR cycle 28. One earlier boot refused it with sink bw 0x14 (bead .32); the refusal line now prints the
+  raw caps bytes.
+- Test: `nv620-spike/syncobj620-test` (render node; prints SYNCOBJ620_PASS/FAIL).
+
 ## 0-00. Workstation IOMMU: `amd_iommu=off` -> `iommu=pt` (2026-12-16, user decision)
 
 - `amd_iommu=off` predates every recorded session (in `grub.ucf-dist` dated 2025-10-28, likely from 2022 NVIDIA

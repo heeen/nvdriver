@@ -148,3 +148,12 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
 - **Suspect it when:** GSP log records are missing (mirror wrapped) around a failure.
 - **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
 - **Status:** open.
+
+### SD-14: SEMSURF_EXPORT_TO_SYNCOBJ_POINT frees its chain node on failure
+- **Stock:** 620 `nv_drm_semsurf_export_to_syncobj_point_ioctl` (`nvidia-drm-fence.c`) allocates the
+  `dma_fence_chain` before creating the semsurf fence and does not free it when that fails.
+- **nvdriver:** frees it with `dma_fence_chain_free`. Statuses and their order are unchanged.
+- **Why:** a leak on a user-triggerable error path. Stock's likely reason: oversight.
+- **Suspect it when:** never expected to matter; listed for completeness.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`).
+- **Status:** open.
