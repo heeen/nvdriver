@@ -170,71 +170,41 @@ pub fn write_cot_packet(
     wr64(p, 852, args_dma)
 }
 
-/// Writes `GSP_FMC_BOOT_PARAMS` (R580 layout): where the FMC finds `GspFwWprMeta` and where GSP-RM finds its LibOS arguments.
+/// Shared `bootGspRmParams` / `gspRmParams` fills for both R580 and R620 `GSP_FMC_BOOT_PARAMS`.
+fn write_fmc_boot_and_rm_params(
+    out: &mut [u8],
+    boot_off: usize,
+    rm_off: usize,
+    wpr_meta_dma: u64,
+    libos_dma: u64,
+) -> Result<()> {
+    wr32(out, boot_off, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr32(out, boot_off + 4, WPR_META_BYTES)?;
+    wr64(out, boot_off + 8, wpr_meta_dma)?;
+    wr32(out, boot_off + 28, 1)?; // bIsGspRmBoot
+    wr32(out, rm_off, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr64(out, rm_off + 8, libos_dma)
+}
+
+/// Writes `GSP_FMC_BOOT_PARAMS` (R580 layout, [`FMC_ARGS_BYTES`]).
 pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
     let out = span_mut(out, 0, FMC_ARGS_BYTES)?;
     zero(out);
-    // bootGspRmParams
-    wr32(out, 8, DMA_TARGET_COHERENT_SYSTEM)?;
-    wr32(out, 12, WPR_META_BYTES)?;
-    wr64(out, 16, wpr_meta_dma)?;
-    wr32(out, 36, 1)?; // bIsGspRmBoot
-                       // gspRmParams
-    wr32(out, 40, DMA_TARGET_COHERENT_SYSTEM)?;
-    wr64(out, 48, libos_dma)
+    write_fmc_boot_and_rm_params(out, 8, 40, wpr_meta_dma, libos_dma)
 }
 
 /// `sizeof(GSP_FMC_BOOT_PARAMS)` on R620 / GMCAPI (`gspifpub.h`).
 pub const FMC_ARGS_GMC_BYTES: usize = 256;
 
-/// Writes `GSP_FMC_BOOT_PARAMS` (R620 / GMCAPI layout, [`FMC_ARGS_GMC_BYTES`], `gspifpub.h`):
-/// includes `magic = 'FMC '` (`0x20434d46`), `size = 256`, `bootGspRmParams` at +64,
-/// `gspRmParams` at +128, and `gspRmMemParams.flushSysmemAddrValLo/Hi` at +192.
-///
-/// GB202..GB207 cold boot / FLR / reload (discrete, non-CC, no NVLink): stock
-/// `kgspSetupGspFmcArgs_GH100` (`kernel_gsp_gh100.c` ~490-560 in 620.73.04) fills several
-/// fields that stay zero here — see comments inside. Warm D3 / GC6 exit is not this path.
-pub fn write_fmc_args_gmc(
-    out: &mut [u8],
-    wpr_meta_dma: u64,
-    libos_dma: u64,
-    sysmem_flush_dma: u64,
-) -> Result<()> {
+/// Writes `GSP_FMC_BOOT_PARAMS` (R620 / GMCAPI layout). `gspRmMemParams` / `gspTdispParams` stay 0
+/// on GB20x (WAR_5107790 and TDISP are not set for that family).
+pub fn write_fmc_args_gmc(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
     const MAGIC_FMC: u32 = 0x2043_4d46; // (' ' << 24 | 'C' << 16 | 'M' << 8 | 'F')
     let out = span_mut(out, 0, FMC_ARGS_GMC_BYTES)?;
     zero(out);
     wr32(out, 0, MAGIC_FMC)?;
     wr32(out, 4, FMC_ARGS_GMC_BYTES as u32)?;
-    // initParams.regkeys @32: left 0. ConfCompute/KernelNvlink/TdispMgr exist on GB202
-    // (kern_gpu_gb202.c:84-95) but for non-CC / no NVLink encryption / TDISP unsupported
-    // (TDISP_SUPPORTED only GR100|GR102 in g_tdisp_mgr_nvoc.c:146-153) their gspProxyRegkeys
-    // stay 0 (conf_compute.c:94; knvlink overrides only set encryption bits;
-    // tdisp_mgr.c:66+70 early return). kernel_gsp_gh100.c:500-527.
-    // bootGspRmParams (+64)
-    wr32(out, 64, DMA_TARGET_COHERENT_SYSTEM)?;
-    wr32(out, 68, WPR_META_BYTES)?;
-    wr64(out, 72, wpr_meta_dma)?;
-    wr32(out, 92, 1)?; // bIsGspRmBoot
-                       // bIcuEnabled @94: 0 — PDB_PROP_GPU_ICU_COMPONENT_SUPPORTED is TRUE
-                       // only for GR100|GR102 (g_gpu_nvoc.c:192-201); GB202..GB207 get FALSE.
-                       // bScrubCbcSr @95: 0 — GB202..GB207 bind gpuRequiresCbcSrScrub_d69453
-                       // (returns NV_FALSE; g_gpu_nvoc.c:2183-2191, g_gpu_nvoc.h:6087-6088).
-                       // GB20B/GB20C use gpuRequiresCbcSrScrub_GB20B (TRUE on cold boot); not this path.
-                       // flags @96: 0 — PDB_PROP_GPU_SEC2_UCODE_SIDE_LOAD is always FALSE
-                       // (g_gpu_nvoc.c:202); GSP_ACR_BOOT_GSP_RM_FLAGS_SEC2_UCODE_SIDE_LOAD not set
-                       // (kernel_gsp_gh100.c:548-552).
-                       // gspRmParams (+128)
-    wr32(out, 128, DMA_TARGET_COHERENT_SYSTEM)?;
-    wr64(out, 136, libos_dma)?;
-    // gspRmMemParams.flushSysmemAddrValLo/Hi @192: stock writes the sysmemFlushBuffer only when
-    // PDB_PROP_CONFCOMPUTE_WAR_5107790_SYSMEM_FLUSH_ADDR (kernel_gsp_gh100.c:504-512). That WAR
-    // is TRUE only for GB100|GB102 (g_conf_compute_nvoc.c:189-198); GB202..GB207 leave 0.
-    // Callers for GB20x must pass 0; non-zero is for a future GB100 GMC path.
-    // gspTdispParams.bTdispEnabled @248: left 0 — stock sets NV_FALSE then only overwrites when
-    // TdispMgr is present and PDB_PROP_TDISPMGR_TDISP_ENABLED (kernel_gsp_gh100.c:498,526-527);
-    // on GB20x TDISP_SUPPORTED is FALSE so ConstructEngine never enables it (tdisp_mgr.c:70-73).
-    wr32(out, 192, sysmem_flush_dma as u32)?;
-    wr32(out, 196, (sysmem_flush_dma >> 32) as u32)
+    write_fmc_boot_and_rm_params(out, 64, 128, wpr_meta_dma, libos_dma)
 }
 
 /// `kmemsysProgramSysmemFlushBuffer_GB10B`.
@@ -431,7 +401,7 @@ mod tests {
     #[test]
     fn fmc_args_gmc_gb20x_cold_boot_is_pinned() {
         let mut a = [0xffu8; FMC_ARGS_GMC_BYTES];
-        write_fmc_args_gmc(&mut a, 0x1111_1000, 0x2222_2000, 0).unwrap();
+        write_fmc_args_gmc(&mut a, 0x1111_1000, 0x2222_2000).unwrap();
         let mut expect = [0u8; FMC_ARGS_GMC_BYTES];
         expect[..4].copy_from_slice(&0x2043_4d46u32.to_le_bytes());
         expect[4..8].copy_from_slice(&(FMC_ARGS_GMC_BYTES as u32).to_le_bytes());

@@ -246,13 +246,13 @@ fn the_615_profile_equals_the_former_constants() {
     assert_eq!(tu.gsp, p.firmware.tu10x.gsp);
     assert!(p.firmware.gsp_fmc_gb20x.is_empty());
     assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
-    // Content match: 615 → 580.178.04 set; 620.73/620.85/621.73 → 580.196.07 set (no per-release copy).
-    use crate::gpu::gsp_image::GspFwRelease;
+    // Content match: 615 → Bundled580_178_04; 620.73/620.85/621.73 → Bundled580_196_07.
+    use crate::profile::BooterSet;
     let booters = |v: &str| profile_of(v).firmware.tu_booters;
-    assert_eq!(booters("615.71.09"), Some(GspFwRelease::V580_178_04));
-    assert_eq!(booters("620.73.04"), Some(GspFwRelease::V580_196_07));
-    assert_eq!(booters("620.85.02"), Some(GspFwRelease::V580_196_07));
-    assert_eq!(booters("621.73.03"), Some(GspFwRelease::V580_196_07));
+    assert_eq!(booters("615.71.09"), Some(BooterSet::Bundled580_178_04));
+    assert_eq!(booters("620.73.04"), Some(BooterSet::Bundled580_196_07));
+    assert_eq!(booters("620.85.02"), Some(BooterSet::Bundled580_196_07));
+    assert_eq!(booters("621.73.03"), Some(BooterSet::Bundled580_196_07));
 }
 
 /// What a Turing boot under a GMCAPI profile loads (ga10x_gsp.rs `init`, `gsp_rm_load_gmc`): `tu_booters` names the
@@ -264,27 +264,29 @@ fn turing_boot_uses_bundled_booters_and_tu10x_container() {
     use crate::gpu::gsp_image::GspFwRelease;
     use crate::gpu::gsp_ucode as u;
     use crate::gpu::wpr_blob::tests::sha256;
+    use crate::profile::BooterSet;
     use std::format;
-    // (release, bundled set, TU102 Load and Unload SHA-256 prefixes, whether the release has a GspFwRelease of its own)
+    // (release, BooterSet, TU102 Load and Unload SHA-256 prefixes, whether the release has a GspFwRelease of its own)
     let table = [
         (
             "615.71.09",
-            GspFwRelease::V580_178_04,
+            BooterSet::Bundled580_178_04,
             "7bb181f544a94229",
             "5c7f1aa37d045cc2",
             false,
         ),
         (
             "620.73.04",
-            GspFwRelease::V580_196_07,
+            BooterSet::Bundled580_196_07,
             "e82757eb138b502c",
             "9082a45aab532e1b",
             true,
         ),
     ];
-    for (version, release, load_sha, unload_sha, own_release) in table {
+    for (version, set, load_sha, unload_sha, own_release) in table {
         let p = profile_of(version);
-        assert_eq!(p.firmware.tu_booters, Some(release), "{version}");
+        assert_eq!(p.firmware.tu_booters, Some(set), "{version}");
+        let release = set.gsp_fw_release();
         assert_eq!(
             GspFwRelease::from_version_bytes(p.version.as_bytes()).is_some(),
             own_release,
@@ -294,15 +296,15 @@ fn turing_boot_uses_bundled_booters_and_tu10x_container() {
         assert_eq!(
             &sha256(l)[..16],
             load_sha,
-            "{version} must pick {release:?} TU102 Load"
+            "{version} must pick {set:?} TU102 Load"
         );
         assert_eq!(
             &sha256(unload)[..16],
             unload_sha,
-            "{version} must pick {release:?} TU102 Unload"
+            "{version} must pick {set:?} TU102 Unload"
         );
         assert!(u::booters_for(F::Tu11x, release).is_some(), "{version}");
-        if release == GspFwRelease::V580_178_04 {
+        if set == BooterSet::Bundled580_178_04 {
             assert_eq!((l, unload), (u::BOOTER_LOAD_TU102, u::BOOTER_UNLOAD_TU102));
             let tu116 = u::booters_for(F::Tu11x, release).unwrap();
             assert_eq!(tu116, (u::BOOTER_LOAD_TU116, u::BOOTER_UNLOAD_TU116));
@@ -318,25 +320,40 @@ fn turing_boot_uses_bundled_booters_and_tu10x_container() {
     }
 }
 
-/// A profile whose Turing Booters match no bundled set (`tu_booters: None`) is refused for TU10x/TU11x
-/// (same predicate as ga10x_gsp.rs `init` GMCAPI gate). Synthetic: no compiled-in profile has this today.
+/// A profile that does not [`DriverProfile::boots`] a family is refused (same rule as ga10x_gsp.rs `init`).
 #[test]
 fn turing_refused_when_no_bundled_booters_match() {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
-    use crate::gpu::gsp_image::GspFwRelease;
-    // Gate predicate used by ga10x_gsp::init for GMCAPI Turing.
-    let admits = |tu_booters: Option<GspFwRelease>, family: F| match family {
-        F::Ad10x | F::Gb20x => true,
-        F::Tu10x | F::Tu11x => tu_booters.is_some(),
-        _ => false,
+    use crate::profile::{BooterSet, Firmware, FirmwareSet};
+
+    let set = |booters: Option<BooterSet>, fmc: &'static [u8]| Firmware {
+        tu10x: FirmwareSet {
+            gsp: b"\0",
+            ucodes: b"\0",
+        },
+        ga10x: FirmwareSet {
+            gsp: b"\0",
+            ucodes: b"\0",
+        },
+        gsp_fmc_gb20x: fmc,
+        gsp_bootloader_gb20x: fmc,
+        tu_booters: booters,
     };
-    assert!(!admits(None, F::Tu10x));
-    assert!(!admits(None, F::Tu11x));
-    assert!(admits(Some(GspFwRelease::V580_178_04), F::Tu10x));
-    assert!(admits(Some(GspFwRelease::V580_196_07), F::Tu11x));
-    assert!(admits(None, F::Ad10x));
-    assert!(admits(None, F::Gb20x));
-    assert!(!admits(None, F::Ga10x));
+    assert!(!set(None, b"").admits(F::Tu10x));
+    assert!(!set(None, b"").admits(F::Tu11x));
+    assert!(set(Some(BooterSet::Bundled580_178_04), b"").admits(F::Tu10x));
+    assert!(set(Some(BooterSet::Bundled580_178_04), b"").admits(F::Tu11x));
+    assert!(set(None, b"").admits(F::Ad10x));
+    assert!(!set(None, b"").admits(F::Gb20x)); // no FMC names
+    assert!(!set(None, b"").admits(F::Ga10x));
+    // 615: fmc.bytes == 0 → boots refuses GB20x even with names.
+    let p615 = profile_of("615.71.09");
+    assert_eq!(p615.layout.fmc.bytes, 0);
+    assert!(!p615.boots(F::Gb20x));
+    let p620 = profile_of("620.73.04");
+    assert_ne!(p620.layout.fmc.bytes, 0);
+    assert!(p620.boots(F::Gb20x));
+    assert!(p620.boots(F::Tu10x));
 }
 
 /// Opt-in check of a real GMCAPI Turing container, e.g.

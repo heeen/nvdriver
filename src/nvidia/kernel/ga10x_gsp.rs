@@ -1095,9 +1095,9 @@ impl Ga10xGsp {
         }
     }
 
-    /// 615: the LibOS log regions of this GPU's LibOS version.
+    /// The LibOS log regions for this GPU's [`GspFirmwareChipFamily::libos_version`].
     fn logs_gmc(&self) -> &'static [(&'static [u8], u64)] {
-        if self.tu_falcons() {
+        if self.fw_family.libos_version() == 2 {
             &LOGS_GMC_LIBOS2
         } else {
             &LOGS_GMC_LIBOS3
@@ -2093,16 +2093,19 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`: every R620+ release (620.73.04, 620.85.02,
-    /// 621.73.03 `kernel_gsp.c`) passes the OOMRPT region unconditionally; 615 has none. Keep failures fatal
-    /// here: R620 RM queries the region, and a 620.73.04 TU104 boot without it stalls after LibOS start.
+    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`: gated on `layout.oom_report_bytes`
+    /// (`GSP_OOM_REPORT_BUFFER_SIZE`; 0 in 615). Keep failures fatal here (stock divergence SD-18):
+    /// R620 RM queries the region, and a 620 TU104 boot without it stalls after LibOS start.
     #[inline(never)]
     fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
-        if !self.gmc || nv_rs_core::profile::current().major() < 620 {
+        if !self.gmc {
             return Ok(());
         }
-        self.oom_report
-            .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
+        let bytes = u64::from(nv_rs_core::profile::current().layout.oom_report_bytes);
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.oom_report.alloc_into(&mut self.dma, bytes)?;
         // Preserve the argument page while initializing every byte. Publish only
         // after the coherent backing's full fence succeeds. Partial allocations
         // remain owned by self.dma and use the existing checked fini path.
@@ -2110,20 +2113,14 @@ impl Ga10xGsp {
             core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
         };
         fw::zero(zeros);
-        for offset in (0..fw::GSP_OOM_REPORT_BYTES).step_by(GSP_PAGE as usize) {
+        for offset in (0..bytes).step_by(GSP_PAGE as usize) {
             self.oom_report.write(&mut self.dma, offset, zeros)?;
         }
         self.dma
             .flush_backing(&self.oom_report.backing)
             .map_err(|e| e.0)?;
-        fw::write_libos_arg(
-            args,
-            index,
-            fw::libos_id8(b"OOMRPT"),
-            self.oom_report.addr(),
-            fw::GSP_OOM_REPORT_BYTES,
-        )
-        .map_err(fw_errno)
+        fw::write_libos_arg(args, index, fw::libos_id8(b"OOMRPT"), self.oom_report.addr(), bytes)
+            .map_err(fw_errno)
     }
 
     /// 615: `GspMsgQueuesInit` / `_gspMsgQueueInit` (page table, `msgqTxCreate` on the command queue with
@@ -3724,13 +3721,25 @@ impl Ga10xGsp {
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
         self.boot_dump = self.gmc && gsp_boot_dump::param_enabled();
         if self.gmc {
-            // GMCAPI: Booters follow the bundled set the profile's OGKM Turing Booters equal
-            // (`Firmware::tu_booters`, content/sha256 match). GSP-RM still comes from the profile's
-            // FirmwareSet paths. 615.71.09 → V580_178_04; 620.73.04/620.85.02/621.73.03 → V580_196_07.
+            // GMCAPI: Booters follow the profile's [`BooterSet`]. GSP-RM still comes from the
+            // profile's FirmwareSet paths.
             let profile = nv_rs_core::profile::current();
-            if let Some(r) = profile.firmware.tu_booters {
+            if let Some(set) = profile.firmware.tu_booters {
+                let r = set.gsp_fw_release();
                 if booters_for(self.fw_family, r).is_some() {
                     self.release = r;
+                } else if matches!(
+                    self.fw_family,
+                    GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x
+                ) {
+                    self.error(
+                        b"gmc: admitted Turing family has no bundled Booters for its BooterSet\0",
+                        u64::from(boot0),
+                        u64::from(set as u8),
+                        0,
+                        0,
+                    );
+                    return Err(EOPNOTSUPP);
                 }
             }
         } else if booters_for(self.fw_family, nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04)
@@ -3742,31 +3751,39 @@ impl Ga10xGsp {
             // must keep the requested 580.x release so `580.196.07/gsp_ga10x.bin` is tried first.
             self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
         }
-        self.note(
-            b"GSP-RM release (580.196.07 = 1, 620.73.04 = 2, else 580.178.04)\0",
-            match self.release {
-                nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => 1,
-                nv_rs_core::gpu::gsp_image::GspFwRelease::V620_73_04 => 2,
-                _ => 0,
-            },
-            0,
-            0,
-            0,
-        );
-        // A GMCAPI driver profile boots AD10x, GB20x, and TU10x/TU11x when the release's Turing Booters
-        // match a bundled set (see Firmware::tu_booters).
-        let tu_booters = nv_rs_core::profile::current().firmware.tu_booters.is_some();
-        let gmc_ok = match self.fw_family {
-            GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x => true,
-            GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => tu_booters,
-            _ => false,
-        };
-        if self.gmc && !gmc_ok {
-            self.error(
-                b"gmc: this driver profile does not boot this GPU: AD10x/GB20x, or TU10x/TU11x with bundled Booters (PMC_BOOT_0, Turing Booters bundled)\0",
-                u64::from(boot0),
-                u64::from(tu_booters),
+        if self.gmc {
+            let set = nv_rs_core::profile::current().firmware.tu_booters;
+            self.note(
+                b"GMCAPI BooterSet (none=0, Bundled580_178_04=1, Bundled580_196_07=2)\0",
+                match set {
+                    None => 0,
+                    Some(nv_rs_core::profile::BooterSet::Bundled580_178_04) => 1,
+                    Some(nv_rs_core::profile::BooterSet::Bundled580_196_07) => 2,
+                },
                 0,
+                0,
+                0,
+            );
+        } else {
+            self.note(
+                b"GSP-RM release (580.196.07 = 1, 620.73.04 = 2, else 580.178.04)\0",
+                match self.release {
+                    nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => 1,
+                    nv_rs_core::gpu::gsp_image::GspFwRelease::V620_73_04 => 2,
+                    _ => 0,
+                },
+                0,
+                0,
+                0,
+            );
+        }
+        // GMCAPI admission: [`DriverProfile::boots`] (Turing BooterSet, usable FMC for GB20x).
+        if self.gmc && !nv_rs_core::profile::current().boots(self.fw_family) {
+            self.error(
+                b"gmc: this driver profile does not boot this GPU (PMC_BOOT_0, BooterSet/FMC)\0",
+                u64::from(boot0),
+                u64::from(nv_rs_core::profile::current().firmware.tu_booters.is_some()),
+                u64::from(nv_rs_core::profile::current().layout.fmc.bytes),
                 0,
             );
             return Err(EOPNOTSUPP);
@@ -4182,9 +4199,8 @@ impl Ga10xGsp {
         self.fmc.write(&mut self.dma, 0, fmc.image)?;
         self.fmc_args.alloc_into(&mut self.dma, GSP_PAGE)?;
         let args_len = if self.gmc {
-            // GB20x: FMC flushSysmemAddr stays 0 (WAR_5107790 is GB100|GB102 only); see
-            // fsp::write_fmc_args_gmc. The FBHUB flush buffer is still programmed separately.
-            fsp::write_fmc_args_gmc(packet, wpr_meta_dma, self.libos.addr(), 0).map_err(fw_errno)?;
+            // PARITY: only when layout.fmc.bytes != 0 (refused at admission for 615).
+            fsp::write_fmc_args_gmc(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
             fsp::FMC_ARGS_GMC_BYTES
         } else {
             fsp::write_fmc_args(packet, wpr_meta_dma, self.libos.addr()).map_err(fw_errno)?;
@@ -5498,11 +5514,10 @@ impl Ga10xGsp {
                     u64::from(p.ucode_imem_size) << 32 | u64::from(p.ucode_dmem_size),
                     u64::from(p.engine_id_mask) << 32 | u64::from(p.ucode_id),
                 );
-                // kgspLoadAndExecuteHsBinary_HAL: NOT_SUPPORTED on TU10x/TU11x/GA100
-                let r = if self.tu_falcons() {
-                    Err(nv_rs_abi::NvStatus::NOT_SUPPORTED.0)
-                } else {
-                    gsp_gmc::exec_hs_binary(&mut GspHs(self), &p)
+                use nv_rs_core::gpu::gsp_boot::GmcFalconCommand;
+                let r = match self.fw_family.gmc_falcon_command() {
+                    GmcFalconCommand::HsBinary => gsp_gmc::exec_hs_binary(&mut GspHs(self), &p),
+                    GmcFalconCommand::GenericBl => Err(nv_rs_abi::NvStatus::NOT_SUPPORTED.0),
                 };
                 self.gmc_falcon_result(b"gmc: EXEC_HS_BINARY done, GSP core resumed (mailbox0)\0", r)?;
             }
@@ -5514,11 +5529,12 @@ impl Ga10xGsp {
                     u64::from(p.cpu_cache_attrib),
                     u64::from(p.dmem_desc_size),
                 );
-                // kgspLoadAndExecuteGenericBootloader_HAL: TU10x/TU11x/GA100 only, NOT_SUPPORTED elsewhere
-                let r = if self.tu_falcons() {
-                    gsp_gmc::exec_generic_bootloader(&mut GspHs(self), &p, &gsp_gmc::GenericBl::TU102)
-                } else {
-                    Err(nv_rs_abi::NvStatus::NOT_SUPPORTED.0)
+                use nv_rs_core::gpu::gsp_boot::GmcFalconCommand;
+                let r = match self.fw_family.gmc_falcon_command() {
+                    GmcFalconCommand::GenericBl => {
+                        gsp_gmc::exec_generic_bootloader(&mut GspHs(self), &p, &gsp_gmc::GenericBl::TU102)
+                    }
+                    GmcFalconCommand::HsBinary => Err(nv_rs_abi::NvStatus::NOT_SUPPORTED.0),
                 };
                 self.gmc_falcon_result(b"gmc: EXEC_GENERIC_BOOTLOADER done, GSP core resumed (mailbox0)\0", r)?;
             }

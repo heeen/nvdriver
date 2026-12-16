@@ -72,6 +72,16 @@ impl DriverProfile {
         }
         acc
     }
+
+    /// GMCAPI admission for `family`: [`Firmware::admits`], and for GB20x also a usable
+    /// [`Layout::fmc`] (`bytes != 0`) so a 615 profile cannot receive a 620 FMC layout.
+    pub fn boots(&self, family: crate::gpu::gsp_boot::GspFirmwareChipFamily) -> bool {
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+        if matches!(family, F::Gb20x) && self.layout.fmc.bytes == 0 {
+            return false;
+        }
+        self.firmware.admits(family)
+    }
 }
 
 /// GSP-RM image and boot ucodes of one firmware container (NUL-terminated, for `request_firmware`).
@@ -82,6 +92,30 @@ pub struct FirmwareSet {
 
 /// Firmware files under `/lib/firmware/`, one set per container (`nv-firmware.h`: TU10x, TU11x and GA100 load
 /// `*_tu10x.bin`, the later chips `*_ga10x.bin`; `RmFetchGspRmImages` requires both files of the set).
+/// Bundled Turing Booter image set (`tools/extract_gsp_bindata.py::turing_booters_match`).
+///
+/// Named after the OGKM bindata release whose Load/Unload bytes the profile's Booters equal — not the
+/// GSP-RM container release.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BooterSet {
+    /// Bundled 580.178.04 TU102/TU116 Booters (615.71.09).
+    Bundled580_178_04 = 1,
+    /// Bundled 580.196.07 TU102/TU116 Booters (620.73.04 / 620.85.02 / 621.73.03).
+    Bundled580_196_07 = 2,
+}
+
+impl BooterSet {
+    /// The [`GspFwRelease`] variant that names the same bundled images.
+    pub const fn gsp_fw_release(self) -> GspFwRelease {
+        match self {
+            Self::Bundled580_178_04 => GspFwRelease::V580_178_04,
+            Self::Bundled580_196_07 => GspFwRelease::V580_196_07,
+        }
+    }
+}
+
+/// Per-container and GB20x FSP/FMC firmware path names for one release.
 ///
 /// `gsp_fmc_gb20x` / `gsp_bootloader_gb20x` are the GB20x FSP/FMC names (`nvidia/gb202/gsp/...`). Empty when the
 /// release has no GB20x FMC path; callers must fail rather than invent a path.
@@ -90,10 +124,9 @@ pub struct Firmware {
     pub ga10x: FirmwareSet,
     pub gsp_fmc_gb20x: &'static [u8],
     pub gsp_bootloader_gb20x: &'static [u8],
-    /// Bundled Booter set ([`GspFwRelease`]) whose TU102/TU116 Load/Unload equal this release's OGKM images
-    /// (sha256 match over the four packed Booters; `tools/extract_gsp_bindata.py::turing_booters_match`).
-    /// `None` → a Turing GPU cannot boot the profile.
-    pub tu_booters: Option<GspFwRelease>,
+    /// Bundled Booter set whose TU102/TU116 Load/Unload equal this release's OGKM images
+    /// (`tools/extract_gsp_bindata.py::turing_booters_match`). `None` → a Turing GPU cannot boot the profile.
+    pub tu_booters: Option<BooterSet>,
 }
 
 impl Firmware {
@@ -101,6 +134,19 @@ impl Firmware {
         match container {
             FirmwareContainer::Tu10x => &self.tu10x,
             FirmwareContainer::Ga10x => &self.ga10x,
+        }
+    }
+
+    /// Whether a GMCAPI profile with this firmware may boot `family` (Turing needs a Booter set;
+    /// AD10x always; GB20x needs non-empty FMC/bootloader names — layout usability is
+    /// [`DriverProfile::boots`]).
+    pub fn admits(&self, family: crate::gpu::gsp_boot::GspFirmwareChipFamily) -> bool {
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+        match family {
+            F::Ad10x => true,
+            F::Gb20x => !self.gsp_fmc_gb20x.is_empty() && !self.gsp_bootloader_gb20x.is_empty(),
+            F::Tu10x | F::Tu11x => self.tu_booters.is_some(),
+            _ => false,
         }
     }
 }
@@ -114,6 +160,19 @@ pub struct Layout {
     pub rm: RmLayout,
     /// `_kgspCalculateFwHeapSize` inputs from `gsp_fw_heap.h` (carveout / base / reclaim / min-max).
     pub fw_heap: FwHeap,
+    /// `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); 0 when the header is absent (615).
+    pub oom_report_bytes: u32,
+    /// `GSP_FMC_BOOT_PARAMS` sizeof/offsetof; `bytes == 0` → release has no usable R620-shaped layout.
+    pub fmc: FmcLayout,
+}
+
+/// `GSP_FMC_BOOT_PARAMS` (`gspifpub.h`) — 0-byte means the GMCAPI GB20x writer must not run.
+pub struct FmcLayout {
+    pub bytes: u32,
+    pub boot_gsp_rm_params: u32,
+    pub gsp_rm_params: u32,
+    pub gsp_rm_mem_params: u32,
+    pub gsp_tdisp_params: u32,
 }
 
 /// GSP-RM WPR heap sizing macros of one release (`gsp_fw_heap.h` / `fwHeapParam*`).

@@ -52,9 +52,16 @@ pub static PROFILE: DriverProfile = DriverProfile {
         },
         gsp_fmc_gb20x: b"",
         gsp_bootloader_gb20x: b"",
-        tu_booters: Some(crate::gpu::gsp_image::GspFwRelease::V580_196_07),
+        tu_booters: Some(BooterSet::Bundled580_196_07),
     },
     layout: Layout {
+        fmc: FmcLayout {
+            boot_gsp_rm_params: 0x40,
+            bytes: 0x100,
+            gsp_rm_mem_params: 0xc0,
+            gsp_rm_params: 0x80,
+            gsp_tdisp_params: 0xf8,
+        },
         fw_heap: FwHeap {
             base_rm_size_gh100: 0x1200000,
             base_rm_size_tu10x: 0x800000,
@@ -93,6 +100,7 @@ pub static PROFILE: DriverProfile = DriverProfile {
             ucode_imem_size: 0x28,
             ucode_imem_va: 0x20,
         },
+        oom_report_bytes: 0x4000,
         queue: QueueParams {
             command_queue_bytes: 0x40000,
             element_align: 0xc,

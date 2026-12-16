@@ -200,3 +200,15 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
   dmesg shows "SET_FLIPLOCK_GROUP ... refused".
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_set_fliplock_group`).
 - **Status:** open.
+
+### SD-18: OOMRPT LibOS region allocation failure is fatal
+- **Stock:** 620 `kgspSetupLibosInitArgs` (`kernel_gsp.c` ~8203) logs "OOM diagnostics disabled" and continues
+  with `nvStatus = NV_OK` when `_kgspAllocOomReportMemDesc` fails.
+- **nvdriver:** `append_oom_report` (gated on `layout.oom_report_bytes != 0`) returns the allocation/write error
+  to the caller, which fails the boot.
+- **Why:** a 620 TU104 boot without the OOMRPT region stalls after LibOS start; keeping the failure fatal is the
+  safer host-side behaviour until that stall is understood and matched.
+- **Stock's likely reason:** OOM diagnostics are optional; boot must not fail for a reporting buffer.
+- **Suspect it when:** GSP boot fails with a DMA alloc error around LibOS args, while stock would have continued.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`append_oom_report`).
+- **Status:** open.

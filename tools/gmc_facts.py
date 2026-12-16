@@ -129,6 +129,13 @@ FACTS = {
     "wpr.pagingConfig": "offsetof(GspFwWprMeta, pagingConfig)",
     "wpr.flags": "offsetof(GspFwWprMeta, flags)",
     "GSP_FW_WPR_META_REVISION": "GSP_FW_WPR_META_REVISION",
+    # GSP_FMC_BOOT_PARAMS (gspifpub.h). gspTdispParams is 620+ only; 615 collect omits it and
+    # profile_values stores layout.fmc.bytes = 0 for a non-R620-shaped layout.
+    "fmc.sizeof": "sizeof(GSP_FMC_BOOT_PARAMS)",
+    "fmc.bootGspRmParams": "offsetof(GSP_FMC_BOOT_PARAMS, bootGspRmParams)",
+    "fmc.gspRmParams": "offsetof(GSP_FMC_BOOT_PARAMS, gspRmParams)",
+    "fmc.gspRmMemParams": "offsetof(GSP_FMC_BOOT_PARAMS, gspRmMemParams)",
+    "fmc.gspTdispParams": "offsetof(GSP_FMC_BOOT_PARAMS, gspTdispParams)",
     # GSP-RM WPR heap sizing (gsp_fw_heap.h / _kgspCalculateFwHeapSize)
     "heap.OS_SIZE_LIBOS2": "GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS2",
     "heap.OS_SIZE_LIBOS3_BAREMETAL": "GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS3_BAREMETAL",
@@ -367,6 +374,12 @@ PROFILE_FACTS = {
     "layout.fw_heap.libos2_max_mb": "heap.LIBOS2_MAX_MB",
     "layout.fw_heap.libos3_baremetal_min_mb": "heap.LIBOS3_BAREMETAL_MIN_MB",
     "layout.fw_heap.libos3_baremetal_max_mb": "heap.LIBOS3_BAREMETAL_MAX_MB",
+    # GSP_FMC_BOOT_PARAMS (gspifpub.h); a release without the R620-shaped layout stores bytes=0 via profile_values
+    "layout.fmc.bytes": "fmc.sizeof",
+    "layout.fmc.boot_gsp_rm_params": "fmc.bootGspRmParams",
+    "layout.fmc.gsp_rm_params": "fmc.gspRmParams",
+    "layout.fmc.gsp_rm_mem_params": "fmc.gspRmMemParams",
+    "layout.fmc.gsp_tdisp_params": "fmc.gspTdispParams",
 }
 
 # Values that are local to a .c function (or a registry default), read from the source text:
@@ -397,7 +410,15 @@ PROFILE_SOURCE_FACTS_IF_USED = {
 }
 # Bytes from `(N << S)` reclaim macros (620.73.04+); 0 when the release has no ucode-reclaim term. A pattern with two
 # groups is a shifted value (`_captured_value`).
+# OOMRPT: 0 when gsp_oom_report.h / the use is absent (615); else 16 KiB from `(N * 1024)`.
 PROFILE_SOURCE_FACTS_IF_USED.update({
+    "layout.oom_report_bytes": (
+        "src/nvidia/inc/kernel/diagnostics/gsp_oom_report.h",
+        r"#define\s+GSP_OOM_REPORT_BUFFER_SIZE\s+\((\d+)U?\s*\*\s*1024U?\)", 10,
+        "src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
+        r"\bGSP_OOM_REPORT_BUFFER_SIZE\b",
+        r"\bGSP_OOM_REPORT_BUFFER_SIZE\b|OOMRPT|oom_report",
+    ),
     "layout.fw_heap.ucode_reclaim_tu10x": (
         "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
         r"#define GSP_FW_HEAP_PARAM_UCODE_RECLAIM_TU10X\s+\((\d+)\s*<<\s*(\d+)\)", 10,
@@ -472,9 +493,16 @@ def profile_values(root: Path, facts: dict) -> tuple:
         path = root / rel
         found = [_captured_value(m, base) for m in re.finditer(pattern, _live_source(path))] if path.is_file() else []
         if len(found) == 1:
-            values[field] = found[0]
+            # OOM header is `(N * 1024)`; reclaim uses `N << S` via `_captured_value`.
+            values[field] = found[0] * 1024 if field == "layout.oom_report_bytes" else found[0]
         else:
             missing[field] = f"{rel}: /{pattern}/ matches {len(found)} times ({found}), used in {use_rel}"
+    # Usable R620-shaped FMC layout requires gspTdispParams (620+). Else store bytes=0 so GB20x is refused.
+    if "layout.fmc.bytes" in values and "fmc.gspTdispParams" not in facts:
+        values["layout.fmc.bytes"] = 0
+        for k in ("boot_gsp_rm_params", "gsp_rm_params", "gsp_rm_mem_params", "gsp_tdisp_params"):
+            values[f"layout.fmc.{k}"] = 0
+        missing.pop("layout.fmc.gsp_tdisp_params", None)
     for field, (rel, pattern, expr) in PROFILE_SOURCE_EXPR.items():
         path = root / rel
         n = len(re.findall(pattern, _live_source(path))) if path.is_file() else 0

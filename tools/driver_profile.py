@@ -910,7 +910,7 @@ def render_class_db(version: str, data: dict) -> str:
 
 STRUCTS = {"layout": "Layout", "layout.queue": "QueueParams", "layout.rm_args": "RmArgs", "layout.gmc": "Gmc",
            "layout.hs": "HsParams", "layout.rm": "RmLayout", "layout.rm.channel_alloc": "ChannelAlloc",
-           "layout.fw_heap": "FwHeap", "rusd": "Rusd", "defaults": "Defaults"}
+           "layout.fw_heap": "FwHeap", "layout.fmc": "FmcLayout", "rusd": "Rusd", "defaults": "Defaults"}
 
 
 def nest(values: dict) -> dict:
@@ -993,11 +993,18 @@ def review_closes(version: str, it: dict) -> bool:
 
 
 def rust_tu_booters(match) -> str:
-    """`Option<GspFwRelease>` for the bundled Booter set `match` names (`580.178.04`), or `None`."""
+    """`Option<BooterSet>` for the bundled Booter set `match` names (`580.178.04`), or `None`."""
     if not match:
         return "None"
-    variant = "V" + match.replace(".", "_")
-    return f"Some(crate::gpu::gsp_image::GspFwRelease::{variant})"
+    # Named after the OGKM bindata release — not a GspFwRelease / "V"+version string.
+    known = {
+        "580.178.04": "Bundled580_178_04",
+        "580.196.07": "Bundled580_196_07",
+    }
+    variant = known.get(match)
+    if variant is None:
+        die(f"unknown Turing Booter set match {match!r}: extend BooterSet / rust_tu_booters")
+    return f"Some(BooterSet::{variant})"
 
 
 # The profile modules `generate` may alias to an earlier profile's: the generated file, the JSON it comes from, and
@@ -1071,9 +1078,14 @@ def render_profile(version: str) -> str:
                   f"            gsp: {rust_bytes(f'nvidia/{version}/gsp_{kind}.bin', nul=True)},",
                   f"            ucodes: {rust_bytes(f'nvidia/{version}/ucodes_{kind}.bin', nul=True)},",
                   "        },"]
-    # GB20x FSP/FMC names live under nvidia/gb202/gsp/; only 620.73.04 ships that path today.
-    lines += [f"        gsp_fmc_gb20x: {rust_bytes(f'nvidia/gb202/gsp/fmc-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
-              f"        gsp_bootloader_gb20x: {rust_bytes(f'nvidia/gb202/gsp/bootloader-{version}.bin', nul=True) if version == '620.73.04' else 'b\"\"'},",
+    # GB20x FSP/FMC request paths from analysis/driver-profiles/<ver>/gb20x-firmware.json (NUL paths),
+    # filled when the release ships those images — never a version == '…' branch in this renderer.
+    gb20x = {}
+    gb20x_path = DATA / version / "gb20x-firmware.json"
+    if gb20x_path.is_file():
+        gb20x = json.loads(gb20x_path.read_text())
+    lines += [f"        gsp_fmc_gb20x: {rust_bytes(gb20x['fmc'], nul=True) if gb20x.get('fmc') else 'b\"\"'},",
+              f"        gsp_bootloader_gb20x: {rust_bytes(gb20x['bootloader'], nul=True) if gb20x.get('bootloader') else 'b\"\"'},",
               f"        tu_booters: {rust_tu_booters(facts.get('tu_booters'))},",
               "    },",
               "    layout: Layout {"]
