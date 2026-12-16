@@ -938,16 +938,12 @@ impl Ga10xGsp {
             }
         }
         {
-            let (_, pt_bytes) = gsp_gmc::queue_page_table(
-                gsp_gmc::queue::command_queue_bytes(),
-                gsp_gmc::queue::status_queue_bytes(),
-            );
+            let (cmd, stat) = Self::stat_queue_offset_gmc();
             let hdr = &mut elem[..256];
             fw::zero(hdr);
-            if self.shm.read(&mut self.dma, pt_bytes, hdr).is_ok() {
+            if self.shm.read(&mut self.dma, cmd, hdr).is_ok() {
                 self.boot_dump_bytes(b"MSGQ.cmd\0", hdr);
             }
-            let stat = pt_bytes + gsp_gmc::queue::command_queue_bytes();
             fw::zero(hdr);
             if self.shm.read(&mut self.dma, stat, hdr).is_ok() {
                 self.boot_dump_bytes(b"MSGQ.stat\0", hdr);
@@ -1265,12 +1261,6 @@ impl Ga10xGsp {
         }
     }
 
-    /// `kflcnDisableCtxReq_TU102`: `FBIF_CTL.ALLOW_PHYS_NO_CTX`, `DMACTL` 0.
-    fn disable_ctx_req(&self, b: u32) {
-        self.fmask(b, 0x624, 0x80, 0x80);
-        self.fwr(b, 0x10c, 0);
-    }
-
     /// `s_imemCopyTo_TU102`: `src` into IMEM at `dst` through port 0 (auto-increment), each 256-byte block tagged from
     /// `tag >> 8` on.
     fn pio_imem(&self, b: u32, dst: u32, src: &[u8], secure: bool, tag: u32) -> Result<(), i32> {
@@ -1348,7 +1338,7 @@ impl Ga10xGsp {
         );
         let part = |o: u32, n: u32| fw::span(img, o as usize, n as usize).map_err(fw_errno);
         self.tu_reset(SEC2)?;
-        self.disable_ctx_req(SEC2);
+        gsp_gmc::disable_ctx_req_tu102(&mut FalconAt(self, SEC2));
         self.pio_imem(SEC2, 0, part(bt.ns_off, bt.ns_size)?, false, bt.ns_off)?;
         let sec_at = fw::align_up(u64::from(bt.ns_size), 256) as u32;
         let sec = part(u.imem_base_img, u.imem_size)?;
@@ -1762,6 +1752,21 @@ impl Ga10xGsp {
         Ok((fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr()))
     }
 
+    /// [`Self::request_fw_bytes`] for a firmware the active GMCAPI profile names (`name`, NUL-terminated or not): a
+    /// profile without one is `EINVAL`, after `missing` is logged.
+    fn request_profile_fw(
+        &mut self,
+        name: &'static [u8],
+        missing: &'static [u8],
+    ) -> Result<(*const u8, usize, *mut c_void), i32> {
+        let name = profile_fw(name);
+        if name.is_empty() {
+            self.error(missing, 0, 0, 0, 0);
+            return Err(EINVAL);
+        }
+        self.request_fw_bytes(name)
+    }
+
     /// Builds an unpatched Booter image into an empty slot.
     #[inline(never)]
     fn booter_build_image(
@@ -1861,18 +1866,10 @@ impl Ga10xGsp {
             return Ok(());
         }
         let (data, size, handle) = if self.gmc && self.fw_family == GspFirmwareChipFamily::Gb20x {
-            let name = profile_fw(nv_rs_core::profile::current().firmware.gsp_bootloader_gb20x);
-            if name.is_empty() {
-                self.error(
-                    b"gsp firmware: profile has no GB20x bootloader name\0",
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                return Err(EINVAL);
-            }
-            self.request_fw_bytes(name)?
+            self.request_profile_fw(
+                nv_rs_core::profile::current().firmware.gsp_bootloader_gb20x,
+                b"gsp firmware: profile has no GB20x bootloader name\0",
+            )?
         } else {
             self.request_fw_path(nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(
                 self.fw_family,
@@ -2172,9 +2169,7 @@ impl Ga10xGsp {
         }
         let shm_bytes = if self.gmc {
             // GspMsgQueuesInit: page table, command queue, status queue in one block
-            gsp_gmc::queue_page_table(gsp_gmc::queue::command_queue_bytes(), gsp_gmc::queue::status_queue_bytes()).1
-                + gsp_gmc::queue::command_queue_bytes()
-                + gsp_gmc::queue::status_queue_bytes()
+            Self::stat_queue_offset_gmc().1 + gsp_gmc::queue::status_queue_bytes()
         } else {
             self.queues = fw::Queues::new(QUEUE_BYTES);
             self.queues.total_bytes()
@@ -2264,7 +2259,7 @@ impl Ga10xGsp {
     /// registry, `bindataArgs` = the `ucodes_ga10x.bin` radix3 table).
     #[inline(never)]
     fn queues_init_gmc(&mut self) -> Result<(), i32> {
-        let (ptes, pt_bytes) = gsp_gmc::queue_page_table(gsp_gmc::queue::command_queue_bytes(), gsp_gmc::queue::status_queue_bytes());
+        let (ptes, pt_bytes) = gsp_gmc::queue::page_table();
         let shm_dma = self.shm.addr();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         // portMemSet(pVaKernel, 0, sharedBufSize)
@@ -4233,12 +4228,10 @@ impl Ga10xGsp {
                 .pmu_reserved_size;
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
         let (data, size, handle) = if self.gmc {
-            let name = profile_fw(nv_rs_core::profile::current().firmware.gsp_fmc_gb20x);
-            if name.is_empty() {
-                self.error(b"gsp firmware: profile has no GB20x FMC name\0", 0, 0, 0, 0);
-                return Err(EINVAL);
-            }
-            self.request_fw_bytes(name)?
+            self.request_profile_fw(
+                nv_rs_core::profile::current().firmware.gsp_fmc_gb20x,
+                b"gsp firmware: profile has no GB20x FMC name\0",
+            )?
         } else {
             self.request_fw_path(nv_rs_core::gpu::gsp_ucode::FMC_GB202_FIRMWARE)?
         };
@@ -5142,6 +5135,18 @@ fn status_payload(elem: &[u8]) -> &[u8] {
 }
 const ELEM_GMC_DATA: usize = ELEM_PAYLOAD + nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES;
 
+/// The registers of the falcon at base `.1`, for the HAL steps [`gsp_gmc`] shares between engines.
+struct FalconAt<'a>(&'a Ga10xGsp, u32);
+
+impl gsp_gmc::FalconRegs for FalconAt<'_> {
+    fn frd(&mut self, off: u32) -> u32 {
+        self.0.frd(self.1, off)
+    }
+    fn fwr(&mut self, off: u32, value: u32) {
+        self.0.fwr(self.1, off, value)
+    }
+}
+
 /// `EXEC_HS_BINARY` on the GSP falcon: register access and the HAL steps of `kgspLoadAndExecuteHsBinary_GA102`.
 struct GspHs<'a>(&'a mut Ga10xGsp);
 
@@ -5198,8 +5203,9 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
 }
 
 impl Ga10xGsp {
+    /// The offsets of the command and status queues in the shared block, after its page table.
     fn stat_queue_offset_gmc() -> (u64, u64) {
-        let pt = gsp_gmc::queue_page_table(gsp_gmc::queue::command_queue_bytes(), gsp_gmc::queue::status_queue_bytes()).1;
+        let pt = gsp_gmc::queue::page_table().1;
         (pt, pt + gsp_gmc::queue::command_queue_bytes())
     }
 

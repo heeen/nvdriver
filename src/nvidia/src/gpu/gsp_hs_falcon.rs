@@ -144,8 +144,6 @@ pub mod flcn_off {
     pub const HWCFG2_RESET_READY: u32 = 1 << 31;
     /// `NV_PFALCON_FALCON_IMEMC_AINCW` / `_DMEMC_AINCW` (`dev_falcon_v4.h`, bit 24): auto-increment on write.
     pub const MEMC_AINCW: u32 = 1 << 24;
-    /// `NV_PFALCON_FALCON_IMEMC_SECURE` (`dev_falcon_v4.h`, bit 28).
-    pub const IMEMC_SECURE: u32 = 1 << 28;
     pub const DMATRFCMD_FULL: u32 = 1 << 0;
     pub const DMATRFCMD_IDLE: u32 = 1 << 1;
     pub const DMATRFCMD_IMEM_SEC_256B: u32 = 0x0000_0614;

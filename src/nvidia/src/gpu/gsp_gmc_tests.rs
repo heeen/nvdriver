@@ -627,10 +627,6 @@ fn exec_hs_binary_matches_reference_trace() {
     }
 }
 
-mod generic_bl_vectors {
-    include!("../profile/v615_71_09/vectors/generic_bl.rs");
-}
-
 #[test]
 fn generic_bl_params_decode() {
     let mut b = std::vec![0u8; GenericBlParams::BYTES];
@@ -646,50 +642,65 @@ fn generic_bl_params_decode() {
     assert_eq!(GenericBlParams::decode(&b[..111]), None);
 }
 
+/// Every profile's `vectors/generic_bl.rs`: the same cases, each run on the stand-in bootloader with that release's
+/// recorded trace. `kgspLoadAndExecuteGenericBootloader_TU102` is the same code in every GMCAPI release, and the
+/// traces say so.
 #[test]
-fn exec_generic_bootloader_matches_reference_trace() {
-    use generic_bl_vectors::*;
-    let image: Vec<u8> = (0..BL_IMAGE_BYTES)
-        .map(|i| (i as u32).wrapping_mul(29).wrapping_add(11) as u8)
-        .collect();
-    let mut io = HsLog {
-        regs: std::vec![0; 0x4000],
-        mode: "idle",
-        dma_reads: 0,
-        fail: "",
-        log: Vec::new(),
-    };
-    for &(name, [ctx, size, space, cache, hwcfg, cfg, code], fail) in CASES {
-        io.regs.fill(0);
-        io.regs[0x624 / 4] = 0x5a5a_5a5a;
-        io.regs[0x108 / 4] = hwcfg;
-        if ctx < 8 {
-            io.regs[(0x600 / 4 + ctx) as usize] = cfg;
-        }
-        io.fail = fail;
-        io.log.push(format!("case {name}"));
-        let mut dmem_desc = [0u8; 0x54];
-        for (i, b) in dmem_desc.iter_mut().enumerate() {
-            *b = (i as u32 * 7 + 3) as u8;
-        }
-        dmem_desc[0x20..0x24].copy_from_slice(&ctx.to_le_bytes());
-        let p = GenericBlParams {
-            dmem_desc,
-            dmem_desc_size: size,
-            addr_space: space,
-            cpu_cache_attrib: cache,
+fn exec_generic_bootloader_matches_reference_trace_on_every_profile() {
+    type Case = (&'static str, [u32; 7], &'static str);
+    macro_rules! generic_bl_vectors {
+        ($($m:ident),*) => {
+            $(mod $m {
+                include!(concat!("../profile/", stringify!($m), "/vectors/generic_bl.rs"));
+            })*
+            const GENERIC_BL_PROFILES: &[(&str, usize, u32, &[Case], &[&str])] =
+                &[$((stringify!($m), $m::BL_IMAGE_BYTES, $m::BL_START_TAG, $m::CASES, $m::TRACE)),*];
         };
-        let bl = GenericBl {
-            image: &image,
-            start_tag: BL_START_TAG,
-            code_size: code,
-        };
-        let r = exec_generic_bootloader(&mut io, &p, &bl);
-        io.log.push(format!("-> {}", r.err().unwrap_or(0)));
     }
-    assert_eq!(io.log.len(), TRACE.len(), "trace length");
-    for (i, (got, want)) in io.log.iter().zip(TRACE.iter()).enumerate() {
-        assert_eq!(got, want, "trace line {i}");
+    crate::profile::with_profiles!(generic_bl_vectors);
+    for &(release, image_bytes, start_tag, cases, trace) in GENERIC_BL_PROFILES {
+        let image: Vec<u8> = (0..image_bytes)
+            .map(|i| (i as u32).wrapping_mul(29).wrapping_add(11) as u8)
+            .collect();
+        let mut io = HsLog {
+            regs: std::vec![0; 0x4000],
+            mode: "idle",
+            dma_reads: 0,
+            fail: "",
+            log: Vec::new(),
+        };
+        for &(name, [ctx, size, space, cache, hwcfg, cfg, code], fail) in cases {
+            io.regs.fill(0);
+            io.regs[0x624 / 4] = 0x5a5a_5a5a;
+            io.regs[0x108 / 4] = hwcfg;
+            if ctx < 8 {
+                io.regs[(0x600 / 4 + ctx) as usize] = cfg;
+            }
+            io.fail = fail;
+            io.log.push(format!("case {name}"));
+            let mut dmem_desc = [0u8; 0x54];
+            for (i, b) in dmem_desc.iter_mut().enumerate() {
+                *b = (i as u32 * 7 + 3) as u8;
+            }
+            dmem_desc[0x20..0x24].copy_from_slice(&ctx.to_le_bytes());
+            let p = GenericBlParams {
+                dmem_desc,
+                dmem_desc_size: size,
+                addr_space: space,
+                cpu_cache_attrib: cache,
+            };
+            let bl = GenericBl {
+                image: &image,
+                start_tag,
+                code_size: code,
+            };
+            let r = exec_generic_bootloader(&mut io, &p, &bl);
+            io.log.push(format!("-> {}", r.err().unwrap_or(0)));
+        }
+        assert_eq!(io.log.len(), trace.len(), "{release}: trace length");
+        for (i, (got, want)) in io.log.iter().zip(trace.iter()).enumerate() {
+            assert_eq!(got, want, "{release}: trace line {i}");
+        }
     }
 }
 

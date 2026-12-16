@@ -4464,17 +4464,13 @@ mod tests {
     #[test]
     fn fw_heap_size_pins_tu104_8gib_and_ad102_24gib_per_profile() {
         use crate::gpu::gsp_boot::calculate_fw_heap_size;
-        use crate::profile::PROFILES;
+        use crate::profile::{request, Request, PROFILES};
 
         fn profile(ver: &[u8]) -> &'static crate::profile::DriverProfile {
-            PROFILES
-                .iter()
-                .copied()
-                .find(|p| {
-                    let a = p.version.as_bytes();
-                    a.len() == ver.len() && crate::le::idx::eq(a, ver)
-                })
-                .expect("compiled-in profile")
+            match request(ver) {
+                Request::Profile(i) => PROFILES[i],
+                _ => panic!("no compiled-in profile for this release"),
+            }
         }
 
         // 580.178.04 / 615.71.09: no ucode reclaim

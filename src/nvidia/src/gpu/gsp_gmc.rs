@@ -6,6 +6,7 @@
 //! sent as a struct on the native path), and `GSP_ARGUMENTS_CACHED` has a new layout. Every layout constant here is checked by
 //! `tools/oracle_gsp_615.py` against NVIDIA's open kernel modules at tag 615.71.09, compiled with that tree's own
 //! include paths and defines; the procedures cite the reference function they follow.
+use crate::gpu::falcon_imem;
 use crate::gpu::ga10x_gsp::{wr16, wr32, wr64, Result};
 use crate::gpu::gsp_hs_falcon::{flcn_off, loader_aperture_target};
 use nv_rs_abi::NvStatus;
@@ -43,6 +44,10 @@ pub mod queue {
     }
     pub fn status_queue_bytes() -> u64 {
         p().status_queue_bytes as u64
+    }
+    /// [`super::queue_page_table`] of this profile's queues: `(numPtes, pageTableSize)`.
+    pub fn page_table() -> (u32, u64) {
+        super::queue_page_table(command_queue_bytes(), status_queue_bytes())
     }
 }
 
@@ -199,10 +204,7 @@ mod tests {
     #[test]
     fn default_queue_page_table_matches_get_msg_queue_params() {
         // 2 x 256 KiB = 128 pages -> 128 PTEs + ceil(128 * 8 / 4096) = 1 page of PTEs = 129; table 1032 B -> 4 KiB
-        assert_eq!(
-            queue_page_table(queue::command_queue_bytes(), queue::status_queue_bytes()),
-            (129, 0x1000)
-        );
+        assert_eq!(queue::page_table(), (129, 0x1000));
         // a 1 MiB + 256 KiB layout: 320 pages + 1 PTE page = 321 PTEs, 2568 B -> 4 KiB
         assert_eq!(queue_page_table(0x10_0000, 0x4_0000), (321, 0x1000));
         // 4 MiB + 4 MiB: 2048 pages + 4 PTE pages = 2052 PTEs, 16416 B -> 20 KiB
@@ -212,8 +214,7 @@ mod tests {
     #[test]
     fn rm_args_layout_follows_populate_gsp_rm_init_args() {
         let mut page = [0xa5u8; 0x1000];
-        let (ptes, table) =
-            queue_page_table(queue::command_queue_bytes(), queue::status_queue_bytes());
+        let (ptes, table) = queue::page_table();
         let a = RmArgs {
             shared_mem_pa: 0x1_2345_6000,
             pte_count: ptes,
@@ -2015,7 +2016,7 @@ pub fn exec_hs_binary(
         return Err(s);
     }
     io.falcon_reset()?;
-    disable_ctx_req(io);
+    disable_ctx_req_tu102(&mut GspFalcon(io));
     // TRANSCFG(0): TARGET LOCAL_FB, MEM_TYPE PHYSICAL, ENGINE_ID_FLAG BAR2_FN0
     let cfg = io.rd(FBIF_TRANSCFG0);
     io.wr(FBIF_TRANSCFG0, (cfg & !0x0001_0007) | (1 << 2));
@@ -2056,12 +2057,31 @@ pub fn exec_hs_binary(
     io.core_resume()
 }
 
+/// Register access relative to one falcon's base (`NV_PGSP`, `NV_PSEC`): the TU102 falcon HAL steps that run on
+/// either engine.
+pub trait FalconRegs {
+    fn frd(&mut self, off: u32) -> u32;
+    fn fwr(&mut self, off: u32, value: u32);
+}
+
+/// An [`HsFalconIo`] seen from the GSP falcon's base.
+struct GspFalcon<'a, I>(&'a mut I);
+
+impl<I: HsFalconIo> FalconRegs for GspFalcon<'_, I> {
+    fn frd(&mut self, off: u32) -> u32 {
+        self.0.rd(hs_regs::FALCON + off)
+    }
+    fn fwr(&mut self, off: u32, value: u32) {
+        self.0.wr(hs_regs::FALCON + off, value)
+    }
+}
+
 /// `kflcnDisableCtxReq_TU102` (the HAL of TU10x through AD10x): `FBIF_CTL.ALLOW_PHYS_NO_CTX`, `DMACTL` 0.
-fn disable_ctx_req(io: &mut impl HsFalconIo) {
-    use hs_regs::*;
-    let ctl = io.rd(FBIF_CTL);
-    io.wr(FBIF_CTL, ctl | (1 << 7));
-    io.wr(DMACTL, 0);
+pub fn disable_ctx_req_tu102(f: &mut impl FalconRegs) {
+    const FBIF_CTL: u32 = hs_regs::FBIF_CTL - hs_regs::FALCON;
+    let ctl = f.frd(FBIF_CTL);
+    f.fwr(FBIF_CTL, ctl | (1 << 7));
+    f.fwr(flcn_off::DMACTL, 0);
 }
 
 /// `s_dmemCopyTo_TU102` (`kernel_gsp_falcon_tu102.c`): `src` into DMEM at `dst` through port 0 with auto-increment.
@@ -2102,20 +2122,18 @@ pub fn imem_copy_tu102(
     if dst & 0xff != 0 || src.len() & 3 != 0 {
         return Err(NvStatus::INVALID_ARGUMENT.0);
     }
-    // kflcnMaskImemAddr_TU102 (OFFS 7:2 | BLK 15:8), AINCW, SECURE
-    let secure = if secure { flcn_off::IMEMC_SECURE } else { 0 };
-    wr(
+    // kflcnMaskImemAddr_TU102 (OFFS 7:2 | BLK 15:8), AINCW, SECURE; the sequence is the GV100 loader's
+    let Ok(()) = falcon_imem::write_words(
+        &mut |o, v| {
+            wr(o, v);
+            Ok::<(), core::convert::Infallible>(())
+        },
         flcn_off::IMEMC_0,
-        (dst & 0xfffc) | flcn_off::MEMC_AINCW | secure,
+        secure,
+        dst,
+        tag,
+        src,
     );
-    let mut tag = tag >> 8;
-    for (w, i) in (0..src.len()).step_by(4).enumerate() {
-        if w & 63 == 0 {
-            wr(flcn_off::IMEMT_0, tag & 0xffff);
-            tag = tag.wrapping_add(1);
-        }
-        wr(flcn_off::IMEMD_0, crate::le::idx::u32(src, i));
-    }
     Ok(())
 }
 
@@ -2196,14 +2214,17 @@ pub fn setup_loader(
         .image
         .get(..bl_size as usize)
         .ok_or(NvStatus::INVALID_ARGUMENT.0)?;
-    disable_ctx_req(io);
+    disable_ctx_req_tu102(&mut GspFalcon(io));
     let target =
         loader_aperture_target(addr_space, cpu_cache_attrib).ok_or(NvStatus::INVALID_ARGUMENT.0)?;
     let cfg = FBIF_TRANSCFG0 + 4 * ctx_dma;
     let v = io.rd(cfg);
     io.wr(cfg, (v & !0x7) | target | 1 << 2);
     dmem_copy_tu102(&mut |o, v| io.wr(FALCON + o, v), 0, desc)?;
-    // HWCFG.IMEM_SIZE (8:0, blocks); the reference's NvU32 arithmetic wraps
+    // HWCFG.IMEM_SIZE (8:0, blocks); the reference's NvU32 arithmetic wraps. Not `falcon_imem::bootloader_transfer`
+    // (GV100 SEC2, `_nv028470rm`): that derives the tag and size from a 16-byte metadata record and refuses an image
+    // larger than IMEM, where this follows `s_setupLoader`, which wraps; the register stream is shared
+    // (`falcon_imem::write_words`).
     let imem_blocks = io.rd(FALCON + crate::gpu::falcon_ls_start::HWCFG) & 0x1ff;
     let dst = imem_blocks.wrapping_sub(bl_size / BLK) << 8;
     let tag = bl.start_tag << 8;
@@ -2235,7 +2256,7 @@ pub fn exec_generic_bootloader(
         return Err(s);
     }
     io.falcon_reset()?;
-    disable_ctx_req(io);
+    disable_ctx_req_tu102(&mut GspFalcon(io));
     let cfg = FBIF_TRANSCFG0 + 4 * ctx_dma;
     let saved = io.rd(cfg);
     setup_loader(

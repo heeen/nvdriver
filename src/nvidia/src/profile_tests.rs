@@ -66,14 +66,19 @@ fn every_profile_is_consistent() {
     }
 }
 
+/// The compiled-in profile for a release, through the `ga10x_gsp_rm` request parser.
+fn profile_of(version: &str) -> &'static DriverProfile {
+    match request(version.as_bytes()) {
+        Request::Profile(i) => PROFILES[i],
+        other => panic!("{version}: {other:?}"),
+    }
+}
+
 /// The 615.71.09 profile carries exactly the values the 615 port had as hand-checked constants before the profiles
 /// (oracle-checked then by `tools/oracle_gsp_615.py`; now extracted by `tools/gmc_facts.py`).
 #[test]
 fn the_615_profile_equals_the_former_constants() {
-    let p = PROFILES
-        .iter()
-        .find(|p| p.version == "615.71.09")
-        .expect("615.71.09 profile");
+    let p = profile_of("615.71.09");
     let l = &p.layout;
     assert_eq!(
         (
@@ -243,92 +248,74 @@ fn the_615_profile_equals_the_former_constants() {
     assert!(p.firmware.gsp_bootloader_gb20x.is_empty());
     // Content match: 615 → 580.178.04 set; 620.73/620.85/621.73 → 580.196.07 set (no per-release copy).
     use crate::gpu::gsp_image::GspFwRelease;
-    let booters = |v: &str| {
-        crate::profile::PROFILES
-            .iter()
-            .find(|p| p.version == v)
-            .unwrap()
-            .firmware
-            .tu_booters
-    };
+    let booters = |v: &str| profile_of(v).firmware.tu_booters;
     assert_eq!(booters("615.71.09"), Some(GspFwRelease::V580_178_04));
     assert_eq!(booters("620.73.04"), Some(GspFwRelease::V580_196_07));
     assert_eq!(booters("620.85.02"), Some(GspFwRelease::V580_196_07));
     assert_eq!(booters("621.73.03"), Some(GspFwRelease::V580_196_07));
 }
 
-/// What a Turing boot under the 615 profile loads (ga10x_gsp.rs `init`, `gsprm_load_gmc`): `tu_booters` is
-/// `V580_178_04`, so Booters are the bundled 580.178.04 TU102/TU116 ones, and GSP-RM comes from the profile's
-/// tu10x container.
+/// What a Turing boot under a GMCAPI profile loads (ga10x_gsp.rs `init`, `gsp_rm_load_gmc`): `tu_booters` names the
+/// bundled set the profile's Booters equal (615: 580.178.04; 620.73/620.85/621.73: 580.196.07, no per-release
+/// `ucode/` copy), so Booters are those bundled TU102/TU116 ones, and GSP-RM comes from the profile's tu10x container.
 #[test]
-fn turing_615_boot_uses_bundled_booters_and_tu10x_container() {
+fn turing_boot_uses_bundled_booters_and_tu10x_container() {
     use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
     use crate::gpu::gsp_image::GspFwRelease;
     use crate::gpu::gsp_ucode as u;
     use crate::gpu::wpr_blob::tests::sha256;
-    let p = crate::profile::PROFILES
-        .iter()
-        .find(|p| p.version == "615.71.09")
-        .unwrap();
-    assert_eq!(p.firmware.tu_booters, Some(GspFwRelease::V580_178_04));
-    assert!(GspFwRelease::from_version_bytes(p.version.as_bytes()).is_none());
-    let release = p.firmware.tu_booters.unwrap();
-    let (l, unload) = u::booters_for(F::Tu10x, release).unwrap();
-    assert_eq!((l, unload), (u::BOOTER_LOAD_TU102, u::BOOTER_UNLOAD_TU102));
-    assert_eq!(
-        &sha256(l)[..16],
-        "7bb181f544a94229",
-        "615 must pick 580.178.04 TU102 Load"
-    );
-    assert_eq!(
-        &sha256(unload)[..16],
-        "5c7f1aa37d045cc2",
-        "615 must pick 580.178.04 TU102 Unload"
-    );
-    let (l11, u11) = u::booters_for(F::Tu11x, release).unwrap();
-    assert_eq!((l11, u11), (u::BOOTER_LOAD_TU116, u::BOOTER_UNLOAD_TU116));
-    assert_eq!(p.firmware.tu10x.gsp, b"nvidia/615.71.09/gsp_tu10x.bin\0");
-    assert_eq!(
-        p.firmware.tu10x.ucodes,
-        b"nvidia/615.71.09/ucodes_tu10x.bin\0"
-    );
-}
-
-/// What a Turing boot under the 620.73.04 profile loads: `tu_booters` is `V580_196_07` (OGKM Booters equal that
-/// bundled set; no `ucode/620.73.04/` copy), with GSP-RM from the profile's tu10x container.
-#[test]
-fn turing_620_73_boot_uses_bundled_booters_and_tu10x_container() {
-    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
-    use crate::gpu::gsp_image::GspFwRelease;
-    use crate::gpu::gsp_ucode as u;
-    use crate::gpu::wpr_blob::tests::sha256;
-    let p = crate::profile::PROFILES
-        .iter()
-        .find(|p| p.version == "620.73.04")
-        .unwrap();
-    assert_eq!(p.firmware.tu_booters, Some(GspFwRelease::V580_196_07));
-    let release = p.firmware.tu_booters.unwrap();
-    let (l, unload) = u::booters_for(F::Tu10x, release).unwrap();
-    let (l196, u196) = u::booters_for(F::Tu10x, GspFwRelease::V580_196_07).unwrap();
-    assert_eq!((l, unload), (l196, u196));
-    assert_eq!(
-        &sha256(l)[..16],
-        "e82757eb138b502c",
-        "620.73.04 must pick 580.196.07 TU102 Load"
-    );
-    assert_eq!(
-        &sha256(unload)[..16],
-        "9082a45aab532e1b",
-        "620.73.04 must pick 580.196.07 TU102 Unload"
-    );
-    let (l11, u11) = u::booters_for(F::Tu11x, release).unwrap();
-    let (l11_196, u11_196) = u::booters_for(F::Tu11x, GspFwRelease::V580_196_07).unwrap();
-    assert_eq!((l11, u11), (l11_196, u11_196));
-    assert_eq!(p.firmware.tu10x.gsp, b"nvidia/620.73.04/gsp_tu10x.bin\0");
-    assert_eq!(
-        p.firmware.tu10x.ucodes,
-        b"nvidia/620.73.04/ucodes_tu10x.bin\0"
-    );
+    use std::format;
+    // (release, bundled set, TU102 Load and Unload SHA-256 prefixes, whether the release has a GspFwRelease of its own)
+    let table = [
+        (
+            "615.71.09",
+            GspFwRelease::V580_178_04,
+            "7bb181f544a94229",
+            "5c7f1aa37d045cc2",
+            false,
+        ),
+        (
+            "620.73.04",
+            GspFwRelease::V580_196_07,
+            "e82757eb138b502c",
+            "9082a45aab532e1b",
+            true,
+        ),
+    ];
+    for (version, release, load_sha, unload_sha, own_release) in table {
+        let p = profile_of(version);
+        assert_eq!(p.firmware.tu_booters, Some(release), "{version}");
+        assert_eq!(
+            GspFwRelease::from_version_bytes(p.version.as_bytes()).is_some(),
+            own_release,
+            "{version}"
+        );
+        let (l, unload) = u::booters_for(F::Tu10x, release).unwrap();
+        assert_eq!(
+            &sha256(l)[..16],
+            load_sha,
+            "{version} must pick {release:?} TU102 Load"
+        );
+        assert_eq!(
+            &sha256(unload)[..16],
+            unload_sha,
+            "{version} must pick {release:?} TU102 Unload"
+        );
+        assert!(u::booters_for(F::Tu11x, release).is_some(), "{version}");
+        if release == GspFwRelease::V580_178_04 {
+            assert_eq!((l, unload), (u::BOOTER_LOAD_TU102, u::BOOTER_UNLOAD_TU102));
+            let tu116 = u::booters_for(F::Tu11x, release).unwrap();
+            assert_eq!(tu116, (u::BOOTER_LOAD_TU116, u::BOOTER_UNLOAD_TU116));
+        }
+        assert_eq!(
+            p.firmware.tu10x.gsp,
+            format!("nvidia/{version}/gsp_tu10x.bin\0").as_bytes()
+        );
+        assert_eq!(
+            p.firmware.tu10x.ucodes,
+            format!("nvidia/{version}/ucodes_tu10x.bin\0").as_bytes()
+        );
+    }
 }
 
 /// A profile whose Turing Booters match no bundled set (`tu_booters: None`) is refused for TU10x/TU11x
