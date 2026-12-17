@@ -6,11 +6,13 @@
 # - Adds GRUB entries for Stage 1 (580, 615) and Stage 2 (580, 620): one-shot via `sudo grub-reboot` on Ubuntu, picked in the
 #   GRUB menu elsewhere (GRUB_DEFAULT stays as it is and nothing writes grubenv)
 # - Starts its boot hook from a systemd unit (systemd) or from a core service of its own, before the services (runit)
-# - The installed driver release (tools/desktop_release.sh: 580.x or 615.71.09, NV_RS_DRIVER_VERSION overrides)
+# - The installed driver release (tools/desktop_release.sh: 580.x, 615.71.09 or 620.x, NV_RS_DRIVER_VERSION overrides)
 #   selects what Stage 1 loads; for 615.71.09 build the bridge with
 #   `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09` first. 620.x installs only Stage 2, which loads no stock
-#   module (its nvidia_rs_modeset.ko serves the 620 userspace); on another release NV_RS_DRIVER_VERSION=580.178.04
-#   installs the 580 stack (its Stage 1 entry needs the 580 stock modules)
+#   module (its nvidia_rs_modeset.ko serves the 620 userspace) and boots the release's own GSP-RM
+#   (ga10x_gsp_rm=<release>, firmware nvidia/<release>/ from the 620 package); on another release
+#   NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack (its Stage 1 entry needs the 580 stock modules)
+# - The menu entries come from nv_rs_grub_entry (tools/desktop_release.sh), which prints an entry without installing
 # - The modules must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh). On a
 #   machine without Secure Boot, module.sig_enforce or lockdown, NV_RS_ALLOW_UNSIGNED=1 accepts unsigned modules,
 #   unless an entry this install publishes (GRUB_CMDLINE_LINUX*) or one the menu already offers enforces signatures
@@ -51,8 +53,10 @@ fi
 # order as grub-mkconfig, keeping their assignments inside this subshell.
 KERNEL_CMDLINE="$(
     set +u
+    # shellcheck source=/dev/null # the machine's GRUB defaults
     . /etc/default/grub >&2
     for config in /etc/default/grub.d/*.cfg; do
+        # shellcheck source=/dev/null
         if [ -f "$config" ]; then . "$config" >&2; fi
     done
     printf '%s %s' "${GRUB_CMDLINE_LINUX_DEFAULT:-}" "${GRUB_CMDLINE_LINUX:-}"
@@ -144,6 +148,9 @@ elif [ "${NV_RS_FORM}" = 580 ]; then
             echo "note: the Stage 1 entry will refuse to load (${module}); Stage 2 does not need it" >&2
         fi
     done
+elif [ "${NV_RS_FORM}" = 620 ]; then
+    # Stage 2, the only 620 entry, boots the release's GSP-RM: checked before the entries are withdrawn (1b).
+    nv_rs_620_gsp_ok "${KVER}" "${NV_RS_RELEASE}" "${PCI_BDF}" "to withdraw the desktop entries" || exit 1
 fi
 
 # What a Stage 1 boot needs besides the release files, checked before any entry is withdrawn (1b) so that the earlier
@@ -407,7 +414,10 @@ else
     check_nvidia_rs_param pci_target "${PCI_BDF}"
     check_nvidia_rs_param runtime_engines __BOOL_TRUE__
     for arg in "${RELEASE_ARGS[@]}"; do
-        check_nvidia_rs_param "${arg%%=*}" "${arg#*=}"
+        case "${arg}" in
+            ga10x_gsp=1) check_nvidia_rs_param ga10x_gsp __BOOL_TRUE__ ;; # a bool reads back as Y
+            *) check_nvidia_rs_param "${arg%%=*}" "${arg#*=}" ;;
+        esac
     done
 fi
 
@@ -519,37 +529,9 @@ if [ "${GRUB_STYLE}" = generic ]; then
     done
     GRUB_INSMODS="${GRUB_INSMODS}	insmod $(grub-probe --target=fs /boot)"
 fi
-STAGE_CMDLINE="modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm"
-
-grub_entry() { # grub_entry N: the menu entry for Stage N
-    if [ "${GRUB_STYLE}" = generic ]; then
-        cat <<EOF
-menuentry '${GRUB_DIST} — nvidia_rs Desktop (Stage $1)' --class gnu-linux --class gnu --class os {
-	load_video
-	set gfxpayload=keep
-	insmod gzio
-${GRUB_INSMODS}
-	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} ${STAGE_CMDLINE} nv_rs_desktop=stage$1
-	initrd	${BOOT_PREFIX}/${INITRD}
-}
-EOF
-        return
-    fi
-    cat <<EOF
-menuentry 'Ubuntu — nvidia_rs Desktop (Stage $1)' --class ubuntu --class gnu-linux --class gnu --class os {
-	recordfail
-	load_video
-	set gfxpayload=\$linux_gfx_mode
-	insmod gzio
-	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
-	insmod part_gpt
-	insmod ext2
-	search --no-floppy --fs-uuid --set=root ${BOOT_UUID}
-	linux	${BOOT_PREFIX}/vmlinuz-${KVER} root=UUID=${ROOT_UUID} ro ${KERNEL_CMDLINE} ${STAGE_CMDLINE} nv_rs_desktop=stage$1
-	initrd	${BOOT_PREFIX}/${INITRD}
-}
-EOF
+grub_entry() { # grub_entry N: the menu entry for Stage N (nv_rs_grub_entry)
+    nv_rs_grub_entry "$1" "${GRUB_STYLE}" "${GRUB_DIST}" "${KVER}" "${BOOT_PREFIX}" "${BOOT_UUID}" "${ROOT_UUID}" \
+        "${INITRD}" "${KERNEL_CMDLINE}" "${GRUB_INSMODS:-}"
 }
 {
     cat <<'EOF'
