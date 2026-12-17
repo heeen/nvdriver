@@ -1,3 +1,5 @@
+#[path = "../../src/nvidia/kernel/ffi_status.rs"]
+mod ffi_status;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod linux_dma;
 use linux_dma as dma;

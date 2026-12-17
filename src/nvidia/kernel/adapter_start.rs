@@ -1,4 +1,5 @@
 //! CPU timeout configuration at the adapter factory boundary.
+use crate::ffi_status::ffi_status;
 use crate::{
     acr_bringup, bar1_bringup, device_software, fifo_bringup,
     firmware_pack::{self, LoadedPack},
@@ -3240,7 +3241,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
         if key.is_null()
             || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>())
         {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_first_open");
         }
         let result: Result<(), i32> = (|| {
             let lease = gpu_registry::acquire(key.read())?;
@@ -3339,7 +3340,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 })?
             })?
         })();
-        result.map_or_else(|error| error, |()| 0)
+        result.map_or_else(|error| ffi_status(Err(error), c"nv_rs_gpu_first_open"), |()| 0)
     }
 }
 
@@ -3460,19 +3461,19 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
     unsafe {
         let lease = match GpuLease::acquire_pinned(storage) {
             Ok(lease) => lease,
-            Err(err) => return err,
+            Err(err) => return ffi_status(Err(err), c"nv_rs_gpu_pm_verify_alive"),
         };
         let expected = match lease.boot() {
             Ok(boot) => boot.boot0,
-            Err(err) => return err,
+            Err(err) => return ffi_status(Err(err), c"nv_rs_gpu_pm_verify_alive"),
         };
         let mut guard = match lease.lock_register_io() {
             Ok(guard) => guard,
-            Err(err) => return err,
+            Err(err) => return ffi_status(Err(err), c"nv_rs_gpu_pm_verify_alive"),
         };
         let observed = match guard.read(0x0000_0000) {
             Ok(val) => val,
-            Err(err) => return err,
+            Err(err) => return ffi_status(Err(err), c"nv_rs_gpu_pm_verify_alive"),
         };
         match verify_boot0_alive(expected, observed) {
             Ok(()) => {

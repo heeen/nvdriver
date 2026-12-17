@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 #[path = "../../src/nvidia/kernel/device_software.rs"]
 mod device_software;
+#[path = "../../src/nvidia/kernel/ffi_status.rs"]
+mod ffi_status;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
 #[path = "../../src/nvidia/kernel/gpu.rs"]

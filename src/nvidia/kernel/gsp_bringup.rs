@@ -26,6 +26,7 @@ pub(crate) use ce_scrub::{
     has_scrub_provider_locked, scrub_video_memory_for_kind_locked,
 };
 
+use crate::ffi_status::ffi_status;
 use crate::{
     dma::LinuxDma,
     firmware_pack::{self, RequestError, Requested},
@@ -3190,7 +3191,7 @@ pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
     if nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE {
         0
     } else {
-        -5
+        ffi_status(Err(-5), c"nv_rs_gpu_pm_retry_retained_cleanup")
     }
 }
 
@@ -3235,7 +3236,7 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     if ga10x_err != 0 {
         ga10x_err
     } else if !native_ok {
-        -5
+        ffi_status(Err(-5), c"nv_rs_gpu_pm_suspend_cleanup")
     } else {
         0
     }

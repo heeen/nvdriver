@@ -1,6 +1,7 @@
 //! Kernel FFI for `/dev/nvidia-rs-uvm` (`kernel-open/nvidia/uvm_node.c`),
 //! wrapping `nv_rs_core::uvm::va_space::KernelFile` and a 5-level GV100 sysmem
 //! GPU page-table walker (`SysmemPageTree`).
+use crate::ffi_status::ffi_status;
 use crate::kernel_vec::KernelVec;
 use crate::rmapi_node;
 #[cfg(not(nv_rs_edu_guest))]
@@ -5051,7 +5052,7 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
 pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     unsafe {
         if !valid(file) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_uvm_file_init");
         }
         let src = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
         let dst = file.cast::<mem::MaybeUninit<u8>>();
@@ -5092,7 +5093,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_route_size(
 ) -> i32 {
     unsafe {
         if file.is_null() || size.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_uvm_file_route_size");
         }
         if command == ioctl::UVM_DEINITIALIZE {
             ptr::write(size, 0);
@@ -5103,7 +5104,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_route_size(
                 ptr::write(size, route.size);
                 0
             }
-            None => ENOSYS,
+            None => ffi_status(Err(ENOSYS), c"nv_rs_uvm_file_route_size"),
         }
     }
 }
@@ -5120,14 +5121,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_route_status_offset(
 ) -> i32 {
     unsafe {
         if file.is_null() || offset.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_uvm_file_route_status_offset");
         }
         match ioctl::route_for_file((*file).r615_uvm_free(), command) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0
             }
-            None => ENOSYS,
+            None => ffi_status(Err(ENOSYS), c"nv_rs_uvm_file_route_status_offset"),
         }
     }
 }
@@ -5141,7 +5142,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_route_status_offset(
 pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32 {
     unsafe {
         if size.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_uvm_route_size");
         }
         if command == ioctl::UVM_DEINITIALIZE {
             ptr::write(size, 0);
@@ -5152,7 +5153,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
                 ptr::write(size, route.size);
                 0
             }
-            None => ENOSYS,
+            None => ffi_status(Err(ENOSYS), c"nv_rs_uvm_route_size"),
         }
     }
 }
@@ -5173,7 +5174,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
 ) -> i32 {
     unsafe {
         if !valid(file) || (block.is_null() && length != 0) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_uvm_file_ioctl");
         }
         drain_deferred_tlb_and_frees(rm_lock_held);
         let slice = if length == 0 {
@@ -5198,7 +5199,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
                 other,
             ) {
                 Ok(rc) => rc,
-                Err(_) => EOPNOTSUPP,
+                Err(_) => ffi_status(Err(EOPNOTSUPP), c"nv_rs_uvm_file_ioctl"),
             }
         });
         ptr::write(diagnostic, backend.diagnostic);
@@ -5223,7 +5224,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_external_object(
 ) -> i32 {
     unsafe {
         if !valid(file) || client.is_null() || object.is_null() || offset.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_uvm_file_external_object");
         }
         match (&*file).external_object(va, len) {
             Some((c, o, off)) => {
@@ -5232,7 +5233,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_external_object(
                 ptr::write(offset, off);
                 0
             }
-            None => -2, // ENOENT
+            None => ffi_status(Err(-2), c"nv_rs_uvm_file_external_object"), // ENOENT
         }
     }
 }
@@ -5243,14 +5244,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_external_object(
 pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32 {
     unsafe {
         if offset.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_uvm_route_status_offset");
         }
         match ioctl::route_active(command) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0
             }
-            None => ENOSYS,
+            None => ffi_status(Err(ENOSYS), c"nv_rs_uvm_route_status_offset"),
         }
     }
 }
@@ -5269,7 +5270,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
 ) -> i32 {
     unsafe {
         if !valid(file) || vma.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_uvm_file_mmap");
         }
         *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = vma;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
@@ -5283,7 +5284,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
         };
         let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
             Ok(rc) => rc,
-            Err(_) => EOPNOTSUPP,
+            Err(_) => ffi_status(Err(EOPNOTSUPP), c"nv_rs_uvm_file_mmap"),
         };
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = ptr::null_mut();

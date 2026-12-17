@@ -10,6 +10,7 @@
 #[path = "rmapi_memory.rs"]
 pub(crate) mod memory_os;
 
+use crate::ffi_status::ffi_status;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
 use core::{mem, ptr, slice};
@@ -5396,7 +5397,7 @@ pub extern "C" fn nv_rs_rmapi_state_align() -> usize {
 pub unsafe extern "C" fn nv_rs_rmapi_init(node: *mut Node) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_init");
         }
         // Byte copy of the constant initial value: no large temporary, no memcpy call.
         let source = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
@@ -5827,11 +5828,11 @@ fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiGpu) -> i32 {
     unsafe {
         if !valid(node) || gpu.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_gpu_add");
         }
         let (node, gpu) = (&mut *node, &*gpu);
         if gpu.slot > 31 || gpu.function > 7 || gpu.irq > u32::from(u16::MAX) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_gpu_add");
         }
         let mut minor = 0u32;
         while (0..node.gpus.len())
@@ -5902,7 +5903,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 prefer_pre_gsp_auto_version(gpu.boot0);
                 minor as i32
             }
-            Err(error) => error,
+            Err(error) => ffi_status(Err(error), c"nv_rs_rmapi_gpu_add"),
         }
     }
 }
@@ -5952,7 +5953,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
 ) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_gpu_remove");
         }
         let gpu_id = (domain & 0xffff) << 16 | u32::from(bus) << 8 | u32::from(slot);
         #[cfg(not(nv_rs_edu_guest))]
@@ -5999,10 +6000,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
         reset_gpu_power_limit_slot(gpu_id);
-        match (&mut *node).gpus.remove(gpu_id) {
-            Ok(()) => 0,
-            Err(error) => error,
-        }
+        ffi_status((&mut *node).gpus.remove(gpu_id).map(|()| 0), c"nv_rs_rmapi_gpu_remove")
     }
 }
 
@@ -6040,7 +6038,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_minor(
 ) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_gpu_minor");
         }
         let gpu_id = (domain & 0xffff) << 16 | u32::from(bus) << 8 | u32::from(slot);
         (&*node)
@@ -6063,7 +6061,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_uuid(
 ) -> i32 {
     unsafe {
         if !valid(node) || out_uuid.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_gpu_uuid");
         }
         let Some(facts) = (&*node).gpus.facts(gpu_id) else {
             return 0;
@@ -6141,7 +6139,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare_alloc(
             || address.is_null()
             || length.is_null()
         {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_prepare_alloc");
         }
         let slice = if top_length == 0 {
             &[]
@@ -6181,7 +6179,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             || length.is_null()
             || result.is_null()
         {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_prepare");
         }
         #[cfg(not(nv_rs_edu_guest))]
         let caller_pid = {
@@ -6248,7 +6246,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
             || output.is_null()
             || length.is_null()
         {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_nested_plan");
         }
         let top_slice = if top_length == 0 {
             &[]
@@ -7335,7 +7333,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             || write_count.is_null()
             || build_major.is_null()
         {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_execute");
         }
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
         if escape == nv_rs_core::rmapi::escape::RM_FREE {
@@ -7372,7 +7370,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let _ver_guard = VersionLockGuard::acquire();
                 (&mut *node).check_version_str_for_pid(file_owner, caller_pid, top)
             } else {
-                EINVAL
+                ffi_status(Err(EINVAL), c"nv_rs_rmapi_execute")
             };
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -7978,7 +7976,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_copy_fault(
 ) -> i32 {
     unsafe {
         if top.is_null() || top_length > TOP_MAX {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_copy_fault");
         }
         Node::copy_fault(escape, block(top, top_length), output)
     }
@@ -8014,14 +8012,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
 pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_close");
         }
         if owner == CLOSE_SHUTDOWN_OWNER {
             nv_rs_rmapi_drain_uvm_unpins();
             #[cfg(not(nv_rs_edu_guest))]
             {
                 if !(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced() {
-                    return EBUSY;
+                    return ffi_status(Err(EBUSY), c"nv_rs_rmapi_close");
                 }
                 crate::gsp_route::invalidate_fast_nonstall_table();
                 crate::ga10x::end_all();
@@ -8073,12 +8071,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_gpu_open");
         }
-        match (&mut *node).gpu_open(minor) {
-            Ok(()) => 0,
-            Err(error) => error,
-        }
+        ffi_status((&mut *node).gpu_open(minor).map(|()| 0), c"nv_rs_rmapi_gpu_open")
     }
 }
 
@@ -8140,7 +8135,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
 ) -> i32 {
     unsafe {
         if !valid(node) || values.is_null() || count as usize != ATTACH_REGISTERS.len() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_gpu_attach_registers");
         }
         let mut words = core::mem::MaybeUninit::<[u32; ATTACH_REGISTERS.len()]>::uninit();
         let dst = words.as_mut_ptr().cast::<u32>();
@@ -8192,7 +8187,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 }
                 0
             }
-            Err(error) => error,
+            Err(error) => ffi_status(Err(error), c"nv_rs_rmapi_gpu_attach_registers"),
         }
     }
 }
@@ -8209,7 +8204,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_cpu_info(
 ) -> i32 {
     unsafe {
         if !valid(node) || info.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_set_cpu_info");
         }
         let src = &*info;
         let props = &mut (&mut *node).gpus.props;
@@ -8248,7 +8243,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
 ) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_set_host_bridge");
         }
         let chipset = &mut (&mut *node).gpus.props.chipset;
         chipset.bridge_vendor = vendor;
@@ -8266,7 +8261,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
 pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u32) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_set_force_p2p");
         }
         (&mut *node).gpus.force_p2p = force_p2p;
         0
@@ -8633,7 +8628,7 @@ pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_rmapi_gpu_release");
         }
         // the last file: gpu_release_full frees every device of the GPU
         #[cfg(not(nv_rs_edu_guest))]
@@ -8744,7 +8739,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_set_policy(
 ) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_gpu_nice_set_policy");
         }
         let mut cfg = (&*node).gpu_nice.config();
         if auto_nice >= 0 {
@@ -9029,7 +9024,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_set_pid(
 ) -> i32 {
     unsafe {
         if !valid(node) || pid == 0 {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_gpu_nice_set_pid");
         }
         let comm_slice = if comm.is_null() {
             None
@@ -9042,7 +9037,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_set_pid(
             None
         } else {
             let Some(n) = nv_rs_core::gpu_nice::GpuNice::new(override_nice) else {
-                return EINVAL;
+                return ffi_status(Err(EINVAL), c"nv_rs_gpu_nice_set_pid");
             };
             Some(n)
         };
@@ -9054,7 +9049,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_set_pid(
                 drain_gpu_nice_sync(node);
                 0
             }
-            Err(e) => e,
+            Err(e) => ffi_status(Err(e), c"nv_rs_gpu_nice_set_pid"),
         }
     }
 }
@@ -9078,7 +9073,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_sync_pid(
 ) -> i32 {
     unsafe {
         if !valid(node) || pid == 0 {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_gpu_nice_sync_pid");
         }
         if !alive {
             (&mut *node).gpu_nice.retire_dead_pid(pid);
@@ -9139,7 +9134,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_desktop_comm(
 ) -> i32 {
     unsafe {
         if !valid(node) || name.is_null() || name_len == 0 {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_gpu_nice_desktop_comm");
         }
         let bytes = slice::from_raw_parts(name, name_len.min(32));
         let ok = if add {
@@ -9148,7 +9143,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_desktop_comm(
             (&mut *node).gpu_nice.del_desktop_comm(bytes)
         };
         if !ok {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_gpu_nice_desktop_comm");
         }
         #[cfg(not(nv_rs_edu_guest))]
         drain_gpu_nice_sync(node);
@@ -9191,7 +9186,7 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_drm_master(
 ) -> i32 {
     unsafe {
         if !valid(node) {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_gpu_nice_drm_master");
         }
         let dirty = (&mut *node)
             .gpu_nice

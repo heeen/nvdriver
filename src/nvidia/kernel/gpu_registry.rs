@@ -2,6 +2,7 @@
 //! The driver base keeps storage alive while published. Retirement unpublishes
 //! before that base may be released; lookups acquire a real GPU/module lease
 //! while still holding the IRQ-saving registry lock.
+use crate::ffi_status::ffi_status;
 use crate::gpu::{self, GpuLease, KernelGpu};
 use core::{
     cell::UnsafeCell,
@@ -164,14 +165,14 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
             || out.is_null()
             || !(out as usize).is_multiple_of(core::mem::align_of::<Key>())
         {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_registry_publish");
         }
         let lease = match GpuLease::acquire_pinned(gpu) {
             Ok(l) => l,
-            Err(e) => return e,
+            Err(e) => return ffi_status(Err(e), c"nv_rs_gpu_registry_publish"),
         };
         if !lease.matches_pci(pci) {
-            return -18;
+            return ffi_status(Err(-18), c"nv_rs_gpu_registry_publish");
         }
         let mut lock = Locked::acquire();
         if let Err(e) = lease.identity() {
@@ -183,14 +184,14 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
             .iter()
             .any(|s| s.gpu == gpu || (!s.gpu.is_null() && s.pci == pci))
         {
-            return -17;
+            return ffi_status(Err(-17), c"nv_rs_gpu_registry_publish");
         }
         let Some(index) = state.slots.iter().position(|s| s.gpu.is_null()) else {
-            return -28;
+            return ffi_status(Err(-28), c"nv_rs_gpu_registry_publish");
         };
         let generation = state.next_generation;
         let Some(next) = generation.checked_add(1) else {
-            return -75;
+            return ffi_status(Err(-75), c"nv_rs_gpu_registry_publish");
         };
         state.next_generation = next;
         state.slots[index] = Slot {
@@ -220,16 +221,16 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_retire(gpu: *mut KernelGpu, key: *co
             || key.is_null()
             || !(key as usize).is_multiple_of(core::mem::align_of::<Key>())
         {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_registry_retire");
         }
         let key = ptr::read(key);
         if !key.valid() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_registry_retire");
         }
         let mut lock = Locked::acquire();
         let slot = &mut lock.state().slots[key.index as usize];
         if slot.gpu != gpu || slot.generation != key.generation {
-            return -19;
+            return ffi_status(Err(-19), c"nv_rs_gpu_registry_retire");
         }
         gpu::nv_rs_gpu_mark_removed(gpu);
         *slot = Slot::EMPTY;

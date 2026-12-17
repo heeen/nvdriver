@@ -8,6 +8,7 @@
 //!
 //! The provider holds no state. Allocations are records the C side keeps (bounded in total
 //! pages) and names by a token; every call runs with the node mutex held.
+use crate::ffi_status::ffi_status;
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -2066,7 +2067,7 @@ pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u
     match sysmem_make_uncached(&mut OsPages { pages, count }) {
         SysmemUncached::Uncached => 0,
         SysmemUncached::Cached => 1,
-        SysmemUncached::Leak => -1,
+        SysmemUncached::Leak => ffi_status(Err(-1), c"nv_rs_sysmem_make_uncached"),
     }
 }
 
@@ -2197,7 +2198,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_cached_prefix(
     count: u32,
 ) -> i32 {
     if cpu_pages.is_null() || count == 0 || count > 32 {
-        return -1;
+        return ffi_status(Err(-1), c"nv_rs_uvm_dma_cached_prefix");
     }
     let ledger = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_SLOTS) };
@@ -2209,7 +2210,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_cached_prefix(
         |i| unsafe { ptr::read(cpu_pages.add(i)) as usize },
     ) {
         Ok(n) => n as i32,
-        Err(_) => -1,
+        Err(_) => -1, // silent-ok: a known mismatch, not a failure; the caller takes the mapping path
     }
 }
 
@@ -2229,7 +2230,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_insert(
     existing_dma_out: *mut u64,
 ) -> i32 {
     if cpu_ptr.is_null() || page.is_null() || dev.is_null() {
-        return -22;
+        return ffi_status(Err(-22), c"nv_rs_uvm_dma_insert");
     }
     let rec = UvmCpuDmaRecord {
         cpu_ptr: cpu_ptr as usize,
@@ -2250,15 +2251,15 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_insert(
         }
         Err(None) => {
             if slots.len() >= (u32::MAX as usize) {
-                return -12;
+                return ffi_status(Err(-12), c"nv_rs_uvm_dma_insert");
             }
             let Some(idx) = slots.push(UvmCpuDmaSlot::new_pending(rec)) else {
-                return -12;
+                return ffi_status(Err(-12), c"nv_rs_uvm_dma_insert");
             };
             if ledger.link_appended(slots.as_mut_slice(), idx) {
                 0
             } else {
-                -12
+                ffi_status(Err(-12), c"nv_rs_uvm_dma_insert")
             }
         }
     }

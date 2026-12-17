@@ -1,6 +1,8 @@
 // C ABI/adapter fixture only. This test lease is not the pending production GPU
 // lifetime/removal implementation, and proves no actual GPU readiness/parity.
 #[allow(dead_code)]
+#[path = "../../src/nvidia/kernel/ffi_status.rs"]
+mod ffi_status;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
 #[path = "../../src/nvidia/kernel/system_memory_ffi.rs"]

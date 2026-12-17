@@ -5,6 +5,7 @@
 //! can coexist with stock `nvidia.ko` during side-by-side Dual-GPU Parity runs without
 //! colliding on Linux's global `EXPORT_SYMBOL(nvidia_get_rm_ops)` namespace.
 
+use crate::ffi_status::ffi_status;
 use crate::rmapi_node::RmapiNodeLockGuard;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::{ptr, slice};
@@ -409,7 +410,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
 ) -> i32 {
     unsafe {
         let Some(ev) = DispIrqEventKind::from_u32(kind) else {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_modeset_register_irq_callback");
         };
         let _guard = LockGuard::acquire();
         let slot = match irqs_mut().register(
@@ -421,7 +422,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             user_data,
         ) {
             Ok(slot) => slot as i32,
-            Err(_) => return -22,
+            Err(_) => return ffi_status(Err(-22), c"nv_rs_modeset_register_irq_callback"),
         };
         #[cfg(not(nv_rs_edu_guest))]
         if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
@@ -778,11 +779,11 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
 ) -> i32 {
     unsafe {
         if out.is_null() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_modeset_query_gpu_caps");
         }
         let _guard = LockGuard::acquire();
         let Some(info) = reg_mut().gpu_info(gpu_id) else {
-            return -19;
+            return ffi_status(Err(-19), c"nv_rs_modeset_query_gpu_caps");
         };
         let hw_facts = {
             let _node_guard = RmapiNodeLockGuard::acquire();
@@ -790,7 +791,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
         };
         let Some((boot0, opt_display_fuse, bar0, bar0_size, bar1, bar1_size, uses_gsp)) = hw_facts
         else {
-            return -19;
+            return ffi_status(Err(-19), c"nv_rs_modeset_query_gpu_caps");
         };
         use nv_rs_core::gpu::chip_arch::ArchFamily;
         let arch_id = (boot0 >> 20) & 0x1ff;
@@ -1074,7 +1075,7 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
 ) -> i32 {
     unsafe {
         if out.is_null() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_modeset_vram_alloc");
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -1095,9 +1096,9 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
                 pad: [0; 6],
             };
             if size == 0 || (align != 0 && !align.is_power_of_two()) {
-                return -22;
+                return ffi_status(Err(-22), c"nv_rs_modeset_vram_alloc");
             }
-            -19 // -ENODEV
+            ffi_status(Err(-19), c"nv_rs_modeset_vram_alloc") // -ENODEV
         }
     }
 }
@@ -1131,7 +1132,7 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
 ) -> i32 {
     unsafe {
         if out_bar1_phys.is_null() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_modeset_vram_bar1_info");
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -1149,9 +1150,9 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
             let _ = gpu_id;
             *out_bar1_phys = 0;
             if size == 0 || vram_offset.checked_add(size).is_none() {
-                return -22;
+                return ffi_status(Err(-22), c"nv_rs_modeset_vram_bar1_info");
             }
-            -19 // -ENODEV
+            ffi_status(Err(-19), c"nv_rs_modeset_vram_bar1_info") // -ENODEV
         }
     }
 }
@@ -1170,7 +1171,7 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_map(
 ) -> i32 {
     unsafe {
         if out_bar1_phys.is_null() || out_cookie.is_null() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_modeset_bar1_map");
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -1189,7 +1190,7 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_map(
             let _ = (gpu_id, vram_offset, size);
             *out_bar1_phys = 0;
             *out_cookie = 0;
-            -95
+            ffi_status(Err(-95), c"nv_rs_modeset_bar1_map")
         }
     }
 }
@@ -1224,7 +1225,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
 ) -> i32 {
     unsafe {
         if out.is_null() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_modeset_query_rm_mem");
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -1236,7 +1237,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
         {
             let _ = (h_client, h_memory);
             *out = NvRsModesetVramAlloc::default();
-            -19
+            ffi_status(Err(-19), c"nv_rs_modeset_query_rm_mem")
         }
     }
 }
@@ -1265,7 +1266,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
             || out_size.is_null()
             || out_pin_token.is_null()
         {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_modeset_acquire_rm_sysmem_pages");
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -1289,7 +1290,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
             *out_page_count = 0;
             *out_size = 0;
             *out_pin_token = 0;
-            -19
+            ffi_status(Err(-19), c"nv_rs_modeset_acquire_rm_sysmem_pages")
         }
     }
 }
@@ -1308,19 +1309,24 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
 ) -> i32 {
     unsafe {
         if out_value.is_null() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_modeset_read_semsurf");
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
+            crate::rmapi_node::read_modeset_semsurf_value(
+                h_client,
+                h_semsurf,
+                index,
+                &mut *out_value,
+            )
         }
         #[cfg(nv_rs_edu_guest)]
         {
             let _ = (h_client, h_semsurf, index);
             *out_value = 0;
-            -19
+            ffi_status(Err(-19), c"nv_rs_modeset_read_semsurf")
         }
     }
 }
@@ -1586,7 +1592,10 @@ pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
 /// FFI entry point for `nvidia_rs_modeset.ko`: the 580 command serving a 620 command, or `-EINVAL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_cmd_from_620(cmd: u32) -> i32 {
-    nv_rs_core::nvkms::cmd_from_620(cmd).map_or_else(|e| e, |c| c as i32)
+    nv_rs_core::nvkms::cmd_from_620(cmd).map_or_else(
+        |e| ffi_status(Err(e), c"nv_rs_nvkms_cmd_from_620"),
+        |c| c as i32,
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
@@ -1597,19 +1606,20 @@ pub extern "C" fn nv_rs_nvkms_validate_alloc_device(
     rm_device_id: u32,
     mig_device: u32,
 ) -> i32 {
-    match nv_rs_core::nvkms::validate_alloc_device(address, size, rm_device_id, mig_device) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        nv_rs_core::nvkms::validate_alloc_device(address, size, rm_device_id, mig_device)
+            .map(|()| 0),
+        c"nv_rs_nvkms_validate_alloc_device",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_DECLARE_EVENT_INTEREST`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_event_interest(address: u64, size: u32, mask: u32) -> i32 {
-    match nv_rs_core::nvkms::validate_event_interest(address, size, mask) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        nv_rs_core::nvkms::validate_event_interest(address, size, mask).map(|()| 0),
+        c"nv_rs_nvkms_validate_event_interest",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_SWAP_GROUP`.
@@ -1620,7 +1630,10 @@ pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
     head_masks: *const u32,
 ) -> i32 {
     if head_masks.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
+        return ffi_status(
+            Err(nv_rs_core::nvkms::EINVAL),
+            c"nv_rs_nvkms_validate_alloc_swap_group",
+        );
     }
     let mut masks = [0u32; 8];
     let mut i = 0;
@@ -1628,10 +1641,10 @@ pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
         masks[i] = unsafe { *head_masks.add(i) };
         i += 1;
     }
-    match nv_rs_core::nvkms::validate_alloc_swap_group(address, size, &masks) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        nv_rs_core::nvkms::validate_alloc_swap_group(address, size, &masks).map(|()| 0),
+        c"nv_rs_nvkms_validate_alloc_swap_group",
+    )
 }
 
 /// Global NVKMS exclusive display ownership table; caller (`nvidia_rs_modeset.c`)
@@ -1646,10 +1659,10 @@ pub extern "C" fn nv_rs_nvkms_validate_free_device(
     size: u32,
     device_handle: u32,
 ) -> i32 {
-    match nv_rs_core::nvkms::validate_free_device(address, size, device_handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        nv_rs_core::nvkms::validate_free_device(address, size, device_handle).map(|()| 0),
+        c"nv_rs_nvkms_validate_free_device",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_DISP`.
@@ -1661,16 +1674,13 @@ pub extern "C" fn nv_rs_nvkms_validate_query_disp(
     disp_handle: u32,
     num_disps: u32,
 ) -> i32 {
-    match nv_rs_core::nvkms::validate_query_disp(
+    ffi_status(nv_rs_core::nvkms::validate_query_disp(
         address,
         size,
         device_exists != 0,
         disp_handle,
         num_disps,
-    ) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ).map(|()| 0), c"nv_rs_nvkms_validate_query_disp")
 }
 
 #[unsafe(no_mangle)]
@@ -1682,7 +1692,7 @@ pub extern "C" fn nv_rs_nvkms_validate_set_cursor_image(
     head: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_set_cursor_image(address, size, device_handle, disp_handle, head)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_cursor_image"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1694,7 +1704,7 @@ pub extern "C" fn nv_rs_nvkms_validate_move_cursor(
     head: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_move_cursor(address, size, device_handle, disp_handle, head)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_move_cursor"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1706,7 +1716,7 @@ pub extern "C" fn nv_rs_nvkms_validate_set_lut(
     head: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_set_lut(address, size, device_handle, disp_handle, head)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_lut"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1718,7 +1728,7 @@ pub extern "C" fn nv_rs_nvkms_validate_check_lut_notifier(
     head: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_check_lut_notifier(address, size, device_handle, disp_handle, head)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_check_lut_notifier"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1728,7 +1738,7 @@ pub extern "C" fn nv_rs_nvkms_validate_idle_base_channel(
     device_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_idle_base_channel(address, size, device_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_idle_base_channel"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1746,7 +1756,10 @@ pub extern "C" fn nv_rs_nvkms_validate_declare_dynamic_dpy_interest(
         disp_handle,
         dpy_id,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| ffi_status(Err(e), c"nv_rs_nvkms_validate_declare_dynamic_dpy_interest"),
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1758,7 +1771,7 @@ pub extern "C" fn nv_rs_nvkms_validate_grant_permissions(
     perm_type: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_grant_permissions(address, size, device_handle, fd, perm_type)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_grant_permissions"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1769,7 +1782,7 @@ pub extern "C" fn nv_rs_nvkms_validate_acquire_permissions(
     fd: i32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_acquire_permissions(address, size, device_handle, fd)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_acquire_permissions"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1780,7 +1793,7 @@ pub extern "C" fn nv_rs_nvkms_validate_revoke_permissions(
     perm_type: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_revoke_permissions(address, size, device_handle, perm_type)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_revoke_permissions"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1792,7 +1805,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_crc32(
     dpy_id: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_query_dpy_crc32(address, size, device_handle, disp_handle, dpy_id)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_query_dpy_crc32"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1803,7 +1816,7 @@ pub extern "C" fn nv_rs_nvkms_validate_join_swap_group(
     swap_group_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_join_swap_group(address, size, device_handle, swap_group_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_join_swap_group"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1814,7 +1827,7 @@ pub extern "C" fn nv_rs_nvkms_validate_leave_swap_group(
     swap_group_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_leave_swap_group(address, size, device_handle, swap_group_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_leave_swap_group"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1832,7 +1845,7 @@ pub extern "C" fn nv_rs_nvkms_validate_set_swap_group_clip_list(
         swap_group_handle,
         n_clip_rects,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_swap_group_clip_list"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1850,7 +1863,7 @@ pub extern "C" fn nv_rs_nvkms_validate_enable_vblank_sync_object(
         disp_handle,
         head,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_enable_vblank_sync_object"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1868,7 +1881,7 @@ pub extern "C" fn nv_rs_nvkms_validate_disable_vblank_sync_object(
         disp_handle,
         head,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_disable_vblank_sync_object"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1880,7 +1893,7 @@ pub extern "C" fn nv_rs_nvkms_validate_notify_vblank(
     head: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_notify_vblank(address, size, device_handle, disp_handle, head)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_notify_vblank"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1898,7 +1911,10 @@ pub extern "C" fn nv_rs_nvkms_validate_query_connector_static_data(
         disp_handle,
         connector_handle,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| ffi_status(Err(e), c"nv_rs_nvkms_validate_query_connector_static_data"),
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1916,7 +1932,10 @@ pub extern "C" fn nv_rs_nvkms_validate_query_connector_dynamic_data(
         disp_handle,
         connector_handle,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| ffi_status(Err(e), c"nv_rs_nvkms_validate_query_connector_dynamic_data"),
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1934,7 +1953,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
         disp_handle,
         dpy_id,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_query_dpy_static_data"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1954,7 +1973,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
         disp_handle,
         dpy_id,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_query_dpy_dynamic_data"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1966,8 +1985,18 @@ pub extern "C" fn nv_rs_nvkms_validate_mode_index(
     disp_handle: u32,
     dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_mode_index(address, size, abi_620, device_handle, disp_handle, dpy_id)
-        .map_or_else(|e| e, |()| 0)
+    nv_rs_core::nvkms::validate_mode_index(
+        address,
+        size,
+        abi_620,
+        device_handle,
+        disp_handle,
+        dpy_id,
+    )
+    .map_or_else(
+        |e| ffi_status(Err(e), c"nv_rs_nvkms_validate_mode_index"),
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1979,7 +2008,7 @@ pub extern "C" fn nv_rs_nvkms_validate_mode(
     dpy_id: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_mode(address, size, device_handle, disp_handle, dpy_id)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_mode"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -1990,7 +2019,7 @@ pub extern "C" fn nv_rs_nvkms_validate_set_mode(
     requested_disps_bitmask: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_set_mode(address, size, device_handle, requested_disps_bitmask)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_mode"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2001,7 +2030,7 @@ pub extern "C" fn nv_rs_nvkms_validate_flip(
     disp_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_flip(address, size, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_flip"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2013,7 +2042,7 @@ pub extern "C" fn nv_rs_nvkms_validate_set_dpy_attribute(
     dpy_id: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_set_dpy_attribute(address, size, device_handle, disp_handle, dpy_id)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_dpy_attribute"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2025,7 +2054,7 @@ pub extern "C" fn nv_rs_nvkms_validate_get_dpy_attribute(
     dpy_id: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_get_dpy_attribute(address, size, device_handle, disp_handle, dpy_id)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_get_dpy_attribute"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2043,7 +2072,15 @@ pub extern "C" fn nv_rs_nvkms_validate_get_dpy_attribute_valid_values(
         disp_handle,
         dpy_id,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| {
+            ffi_status(
+                Err(e),
+                c"nv_rs_nvkms_validate_get_dpy_attribute_valid_values",
+            )
+        },
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2054,7 +2091,7 @@ pub extern "C" fn nv_rs_nvkms_validate_set_disp_attribute(
     disp_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_set_disp_attribute(address, size, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_disp_attribute"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2065,7 +2102,7 @@ pub extern "C" fn nv_rs_nvkms_validate_get_disp_attribute(
     disp_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_get_disp_attribute(address, size, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_get_disp_attribute"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2081,7 +2118,15 @@ pub extern "C" fn nv_rs_nvkms_validate_get_disp_attribute_valid_values(
         device_handle,
         disp_handle,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| {
+            ffi_status(
+                Err(e),
+                c"nv_rs_nvkms_validate_get_disp_attribute_valid_values",
+            )
+        },
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2091,7 +2136,10 @@ pub extern "C" fn nv_rs_nvkms_validate_set_framelock_attribute(
     framelock_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_set_framelock_attribute(address, size, framelock_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(
+            |e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_framelock_attribute"),
+            |()| 0,
+        )
 }
 
 #[unsafe(no_mangle)]
@@ -2101,7 +2149,10 @@ pub extern "C" fn nv_rs_nvkms_validate_get_framelock_attribute(
     framelock_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_get_framelock_attribute(address, size, framelock_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(
+            |e| ffi_status(Err(e), c"nv_rs_nvkms_validate_get_framelock_attribute"),
+            |()| 0,
+        )
 }
 
 #[unsafe(no_mangle)]
@@ -2115,7 +2166,15 @@ pub extern "C" fn nv_rs_nvkms_validate_get_framelock_attr_valid_values(
         size,
         framelock_handle,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| {
+            ffi_status(
+                Err(e),
+                c"nv_rs_nvkms_validate_get_framelock_attr_valid_values",
+            )
+        },
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2125,7 +2184,7 @@ pub extern "C" fn nv_rs_nvkms_validate_clear_unicast_event(
     event_fd: i32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_clear_unicast_event(address, size, event_fd)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_clear_unicast_event"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2141,7 +2200,15 @@ pub extern "C" fn nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes(
         device_handle,
         disp_handle,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| {
+            ffi_status(
+                Err(e),
+                c"nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes",
+            )
+        },
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2152,7 +2219,10 @@ pub extern "C" fn nv_rs_nvkms_validate_set_3dvision_aegis_params(
     disp_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_set_3dvision_aegis_params(address, size, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(
+            |e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_3dvision_aegis_params"),
+            |()| 0,
+        )
 }
 
 #[unsafe(no_mangle)]
@@ -2164,7 +2234,7 @@ pub extern "C" fn nv_rs_nvkms_validate_set_layer_position(
     head: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_set_layer_position(address, size, device_handle, disp_handle, head)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_set_layer_position"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2180,7 +2250,15 @@ pub extern "C" fn nv_rs_nvkms_validate_register_deferred_request_fifo(
         device_handle,
         surface_handle,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| {
+            ffi_status(
+                Err(e),
+                c"nv_rs_nvkms_validate_register_deferred_request_fifo",
+            )
+        },
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2196,7 +2274,15 @@ pub extern "C" fn nv_rs_nvkms_validate_unregister_deferred_request_fifo(
         device_handle,
         fifo_handle,
     )
-    .map_or_else(|e| e, |()| 0)
+    .map_or_else(
+        |e| {
+            ffi_status(
+                Err(e),
+                c"nv_rs_nvkms_validate_unregister_deferred_request_fifo",
+            )
+        },
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2207,8 +2293,17 @@ pub extern "C" fn nv_rs_nvkms_validate_grant_swap_group(
     swap_group_handle: u32,
     fd: i32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_grant_swap_group(address, size, device_handle, swap_group_handle, fd)
-        .map_or_else(|e| e, |()| 0)
+    nv_rs_core::nvkms::validate_grant_swap_group(
+        address,
+        size,
+        device_handle,
+        swap_group_handle,
+        fd,
+    )
+    .map_or_else(
+        |e| ffi_status(Err(e), c"nv_rs_nvkms_validate_grant_swap_group"),
+        |()| 0,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2219,7 +2314,7 @@ pub extern "C" fn nv_rs_nvkms_validate_acquire_swap_group(
     fd: i32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_acquire_swap_group(address, size, device_handle, fd)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_acquire_swap_group"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2230,7 +2325,7 @@ pub extern "C" fn nv_rs_nvkms_validate_release_swap_group(
     swap_group_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_release_swap_group(address, size, device_handle, swap_group_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_release_swap_group"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2241,7 +2336,7 @@ pub extern "C" fn nv_rs_nvkms_validate_switch_mux(
     disp_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_switch_mux(address, size, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_switch_mux"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2252,7 +2347,7 @@ pub extern "C" fn nv_rs_nvkms_validate_get_mux_state(
     disp_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_get_mux_state(address, size, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_get_mux_state"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2264,7 +2359,7 @@ pub extern "C" fn nv_rs_nvkms_validate_vblank_sem_control(
     disp_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_vblank_sem_control(address, size, cmd, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_vblank_sem_control"), |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2296,7 +2391,7 @@ pub extern "C" fn nv_rs_nvkms_validate_vrr_semaphore_request(
     device_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_vrr_semaphore_request(address, size, device_handle)
-        .map_or_else(|e| e, |()| 0)
+        .map_or_else(|e| ffi_status(Err(e), c"nv_rs_nvkms_validate_vrr_semaphore_request"), |()| 0)
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_FRAMELOCK`.
@@ -2307,24 +2402,21 @@ pub extern "C" fn nv_rs_nvkms_validate_query_framelock(
     framelock_handle: u32,
     num_framelocks: u32,
 ) -> i32 {
-    match nv_rs_core::nvkms::validate_query_framelock(
+    ffi_status(nv_rs_core::nvkms::validate_query_framelock(
         address,
         size,
         framelock_handle,
         num_framelocks,
-    ) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ).map(|()| 0), c"nv_rs_nvkms_validate_query_framelock")
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_GET_NEXT_EVENT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32 {
-    match nv_rs_core::nvkms::validate_get_next_event(address, size) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        nv_rs_core::nvkms::validate_get_next_event(address, size).map(|()| 0),
+        c"nv_rs_nvkms_validate_get_next_event",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_FREE_SWAP_GROUP`.
@@ -2335,15 +2427,12 @@ pub extern "C" fn nv_rs_nvkms_validate_free_swap_group(
     device_handle: u32,
     swap_group_handle: u32,
 ) -> i32 {
-    match nv_rs_core::nvkms::validate_free_swap_group(
+    ffi_status(nv_rs_core::nvkms::validate_free_swap_group(
         address,
         size,
         device_handle,
         swap_group_handle,
-    ) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ).map(|()| 0), c"nv_rs_nvkms_validate_free_swap_group")
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: grabs exclusive display ownership.
@@ -2354,10 +2443,10 @@ pub unsafe extern "C" fn nv_rs_nvkms_ownership_grab(
     device_handle: u32,
 ) -> i32 {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
-    match tbl.grab(rm_device_id, file_id, device_handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        tbl.grab(rm_device_id, file_id, device_handle).map(|()| 0),
+        c"nv_rs_nvkms_ownership_grab",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: releases exclusive display ownership.
@@ -2368,10 +2457,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_ownership_release(
     device_handle: u32,
 ) -> i32 {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_OWNERSHIP) };
-    match tbl.release(rm_device_id, file_id, device_handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        tbl.release(rm_device_id, file_id, device_handle)
+            .map(|()| 0),
+        c"nv_rs_nvkms_ownership_release",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: checks exclusive display ownership.
@@ -2444,7 +2534,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_surface_register"),
     }
 }
 
@@ -2457,10 +2547,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_unregister(
     skip_sync: u8,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
-    match reg.unregister(file_id, device_handle, surface_handle, skip_sync != 0) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        reg.unregister(file_id, device_handle, surface_handle, skip_sync != 0)
+            .map(|()| 0),
+        c"nv_rs_nvkms_surface_unregister",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: binds a surface grant fd (`NVKMS_IOCTL_GRANT_SURFACE`).
@@ -2472,10 +2563,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_grant(
     grant_file_id: u64,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
-    match reg.grant(owner_file_id, device_handle, surface_handle, grant_file_id) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        reg.grant(owner_file_id, device_handle, surface_handle, grant_file_id)
+            .map(|()| 0),
+        c"nv_rs_nvkms_surface_grant",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: queries the `rm_device_id` of a grant fd.
@@ -2492,7 +2584,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_grant_rm_device(
             }
             0
         }
-        None => nv_rs_core::nvkms::EINVAL,
+        None => ffi_status(Err(nv_rs_core::nvkms::EINVAL), c"nv_rs_nvkms_surface_grant_rm_device"),
     }
 }
 
@@ -2518,7 +2610,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_acquire(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_surface_acquire"),
     }
 }
 
@@ -2530,10 +2622,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_release(
     surface_handle: u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
-    match reg.release(acquirer_file_id, device_handle, surface_handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        reg.release(acquirer_file_id, device_handle, surface_handle)
+            .map(|()| 0),
+        c"nv_rs_nvkms_surface_release",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: releases all surfaces for one device handle.
@@ -2565,10 +2658,11 @@ pub extern "C" fn nv_rs_nvkms_validate_fbcon_disabled_userspace(
     size: u32,
     device_exists: u8,
 ) -> i32 {
-    match nv_rs_core::nvkms::validate_fbcon_disabled_userspace(address, size, device_exists != 0) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        nv_rs_core::nvkms::validate_fbcon_disabled_userspace(address, size, device_exists != 0)
+            .map(|()| 0),
+        c"nv_rs_nvkms_validate_fbcon_disabled_userspace",
+    )
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY`
@@ -2595,7 +2689,7 @@ pub unsafe extern "C" fn nv_rs_drm_validate_gem_alloc_nvkms(
             }
             0
         }
-        Err(err) => err,
+        Err(err) => ffi_status(Err(err), c"nv_rs_drm_validate_gem_alloc_nvkms"),
     }
 }
 
@@ -2615,7 +2709,7 @@ pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_userspace(
             }
             0
         }
-        Err(err) => err,
+        Err(err) => ffi_status(Err(err), c"nv_rs_drm_validate_gem_import_userspace"),
     }
 }
 
@@ -2638,15 +2732,12 @@ pub extern "C" fn nv_rs_drm_validate_semsurf_fence_ctx_create(
     nvkms_params_ptr: u64,
     nvkms_params_size: u64,
 ) -> i32 {
-    match nv_rs_core::drm::validate_semsurf_fence_ctx_create(
+    ffi_status(nv_rs_core::drm::validate_semsurf_fence_ctx_create(
         modeset_enabled != 0,
         pad,
         nvkms_params_ptr,
         nvkms_params_size,
-    ) {
-        Ok(()) => 0,
-        Err(err) => err,
-    }
+    ).map(|()| 0), c"nv_rs_drm_validate_semsurf_fence_ctx_create")
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CREATE`.
@@ -2656,14 +2747,11 @@ pub extern "C" fn nv_rs_drm_validate_semsurf_fence_create(
     pad: u32,
     ctx_type: u32,
 ) -> i32 {
-    match nv_rs_core::drm::validate_semsurf_fence_create(
+    ffi_status(nv_rs_core::drm::validate_semsurf_fence_create(
         modeset_enabled != 0,
         pad,
         gem_type_from_u32(ctx_type),
-    ) {
-        Ok(()) => 0,
-        Err(err) => err,
-    }
+    ).map(|()| 0), c"nv_rs_drm_validate_semsurf_fence_create")
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_WAIT`.
@@ -2675,16 +2763,13 @@ pub extern "C" fn nv_rs_drm_validate_semsurf_fence_wait(
     post_wait_value: u64,
     ctx_type: u32,
 ) -> i32 {
-    match nv_rs_core::drm::validate_semsurf_fence_wait(
+    ffi_status(nv_rs_core::drm::validate_semsurf_fence_wait(
         modeset_enabled != 0,
         fd,
         pre_wait_value,
         post_wait_value,
         gem_type_from_u32(ctx_type),
-    ) {
-        Ok(()) => 0,
-        Err(err) => err,
-    }
+    ).map(|()| 0), c"nv_rs_drm_validate_semsurf_fence_wait")
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_SEMSURF_FENCE_ATTACH`.
@@ -2694,14 +2779,11 @@ pub extern "C" fn nv_rs_drm_validate_semsurf_fence_attach(
     target_present: u8,
     ctx_type: u32,
 ) -> i32 {
-    match nv_rs_core::drm::validate_semsurf_fence_attach(
+    ffi_status(nv_rs_core::drm::validate_semsurf_fence_attach(
         modeset_enabled != 0,
         target_present != 0,
         gem_type_from_u32(ctx_type),
-    ) {
-        Ok(()) => 0,
-        Err(err) => err,
-    }
+    ).map(|()| 0), c"nv_rs_drm_validate_semsurf_fence_attach")
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY`.
@@ -2727,7 +2809,7 @@ pub unsafe extern "C" fn nv_rs_drm_validate_gem_import_nvkms(
             }
             0
         }
-        Err(err) => err,
+        Err(err) => ffi_status(Err(err), c"nv_rs_drm_validate_gem_import_nvkms"),
     }
 }
 
@@ -2740,16 +2822,13 @@ pub extern "C" fn nv_rs_drm_validate_gem_export_nvkms(
     nvkms_params_ptr: u64,
     nvkms_params_size: u64,
 ) -> i32 {
-    match nv_rs_core::drm::validate_gem_export_nvkms(
+    ffi_status(nv_rs_core::drm::validate_gem_export_nvkms(
         modeset_enabled != 0,
         pad,
         gem_type_from_u32(obj_type),
         nvkms_params_ptr,
         nvkms_params_size,
-    ) {
-        Ok(()) => 0,
-        Err(err) => err,
-    }
+    ).map(|()| 0), c"nv_rs_drm_validate_gem_export_nvkms")
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY`.
@@ -2761,16 +2840,13 @@ pub extern "C" fn nv_rs_drm_validate_gem_export_dmabuf(
     nvkms_params_ptr: u64,
     nvkms_params_size: u64,
 ) -> i32 {
-    match nv_rs_core::drm::validate_gem_export_dmabuf(
+    ffi_status(nv_rs_core::drm::validate_gem_export_dmabuf(
         modeset_enabled != 0,
         pad,
         gem_type_from_u32(obj_type),
         nvkms_params_ptr,
         nvkms_params_size,
-    ) {
-        Ok(()) => 0,
-        Err(err) => err,
-    }
+    ).map(|()| 0), c"nv_rs_drm_validate_gem_export_dmabuf")
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_PRIME_FENCE_CONTEXT_CREATE`.
@@ -2784,7 +2860,7 @@ pub extern "C" fn nv_rs_drm_validate_prime_fence_ctx_create(
     event_ptr: u64,
     event_size: u64,
 ) -> i32 {
-    match nv_rs_core::drm::validate_prime_fence_ctx_create_with_index(
+    ffi_status(nv_rs_core::drm::validate_prime_fence_ctx_create_with_index(
         modeset_enabled != 0,
         index,
         size,
@@ -2792,10 +2868,7 @@ pub extern "C" fn nv_rs_drm_validate_prime_fence_ctx_create(
         import_size,
         event_ptr,
         event_size,
-    ) {
-        Ok(()) => 0,
-        Err(err) => err,
-    }
+    ).map(|()| 0), c"nv_rs_drm_validate_prime_fence_ctx_create")
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_PRIME_FENCE_ATTACH`.
@@ -2806,15 +2879,12 @@ pub extern "C" fn nv_rs_drm_validate_gem_prime_fence_attach(
     target_present: u8,
     ctx_type: u32,
 ) -> i32 {
-    match nv_rs_core::drm::validate_gem_prime_fence_attach(
+    ffi_status(nv_rs_core::drm::validate_gem_prime_fence_attach(
         modeset_enabled != 0,
         pad,
         target_present != 0,
         gem_type_from_u32(ctx_type),
-    ) {
-        Ok(()) => 0,
-        Err(err) => err,
-    }
+    ).map(|()| 0), c"nv_rs_drm_validate_gem_prime_fence_attach")
 }
 
 // =========================================================================
@@ -2839,7 +2909,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     out_timing: *mut nv_rs_core::nvkms::modes::NvkmsModeTiming,
 ) -> i32 {
     if out_timing.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
+        return ffi_status(Err(nv_rs_core::nvkms::EINVAL), c"nv_rs_nvkms_mode_from_edid");
     }
     let slice = if edid.is_null() || edid_len == 0 {
         &[][..]
@@ -2859,13 +2929,13 @@ pub unsafe extern "C" fn nv_rs_nvkms_mode_validate(
     max_pclk_khz: u32,
 ) -> i32 {
     if timing.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
+        return ffi_status(Err(nv_rs_core::nvkms::EINVAL), c"nv_rs_nvkms_mode_validate");
     }
     let t = unsafe { &*timing };
-    match nv_rs_core::nvkms::modes::validate_mode_timing(t, max_w, max_h, max_pclk_khz) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        nv_rs_core::nvkms::modes::validate_mode_timing(t, max_w, max_h, max_pclk_khz).map(|()| 0),
+        c"nv_rs_nvkms_mode_validate",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2916,24 +2986,21 @@ pub extern "C" fn nv_rs_nvkms_validate_flip_580(
     p_flip_head: u64,
     num_flip_heads: u32,
 ) -> i32 {
-    match nv_rs_core::nvkms::validate_flip_580(
+    ffi_status(nv_rs_core::nvkms::validate_flip_580(
         address,
         size,
         device_handle,
         p_flip_head,
         num_flip_heads,
-    ) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ).map(|()| 0), c"nv_rs_nvkms_validate_flip_580")
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, mask: u32) -> i32 {
-    match nv_rs_core::nvkms::state::validate_event_interest_mask(address, size, mask) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        nv_rs_core::nvkms::state::validate_event_interest_mask(address, size, mask).map(|()| 0),
+        c"nv_rs_nvkms_event_interest_ok",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2946,21 +3013,18 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_grant(
     payload: *const u8,
 ) -> i32 {
     if payload.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
+        return ffi_status(Err(nv_rs_core::nvkms::EINVAL), c"nv_rs_nvkms_perm_grant");
     }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
     let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.grant(
+    ffi_status(tbl.grant(
         owner_file_id,
         owner_device_handle,
         rm_device_id,
         grant_file_id,
         perm_type,
         pay,
-    ) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ).map(|()| 0), c"nv_rs_nvkms_perm_grant")
 }
 
 #[unsafe(no_mangle)]
@@ -2976,7 +3040,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_grant_rm_dev(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_perm_grant_rm_dev"),
     }
 }
 
@@ -2991,7 +3055,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
     out_pending_token: *mut u64,
 ) -> i32 {
     if out_payload.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
+        return ffi_status(Err(nv_rs_core::nvkms::EINVAL), c"nv_rs_nvkms_perm_acquire");
     }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
     let out_pay =
@@ -3012,7 +3076,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_perm_acquire"),
     }
 }
 
@@ -3046,14 +3110,18 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_revoke_expl(
     payload: *const u8,
 ) -> i32 {
     if payload.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
+        return ffi_status(
+            Err(nv_rs_core::nvkms::EINVAL),
+            c"nv_rs_nvkms_perm_revoke_expl",
+        );
     }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
     let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.revoke_explicit(owner_file_id, rm_device_id, perm_type, pay) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        tbl.revoke_explicit(owner_file_id, rm_device_id, perm_type, pay)
+            .map(|()| 0),
+        c"nv_rs_nvkms_perm_revoke_expl",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3064,10 +3132,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_revoke(
     dpy_mask: u32,
 ) -> i32 {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    match tbl.revoke(owner_file_id, rm_device_id, type_mask, dpy_mask) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        tbl.revoke(owner_file_id, rm_device_id, type_mask, dpy_mask)
+            .map(|()| 0),
+        c"nv_rs_nvkms_perm_revoke",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3099,7 +3168,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_fifo_register(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_fifo_register"),
     }
 }
 
@@ -3110,10 +3179,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_fifo_unregister(
     fifo_handle: u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_FIFOS) };
-    match reg.unregister(file_id, device_handle, fifo_handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        reg.unregister(file_id, device_handle, fifo_handle)
+            .map(|()| 0),
+        c"nv_rs_nvkms_fifo_unregister",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3127,7 +3197,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_alloc(
     out_handle: *mut u32,
 ) -> i32 {
     if head_masks.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
+        return ffi_status(Err(nv_rs_core::nvkms::EINVAL), c"nv_rs_nvkms_sg_alloc");
     }
     let mut masks = [0u32; 8];
     let mut i = 0;
@@ -3150,7 +3220,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_alloc(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_sg_alloc"),
     }
 }
 
@@ -3161,10 +3231,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_free(
     handle: u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    match reg.free(owner_file_id, device_handle, handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(reg.free(owner_file_id, device_handle, handle).map(|()| 0), c"nv_rs_nvkms_sg_free")
 }
 
 #[unsafe(no_mangle)]
@@ -3175,10 +3242,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_grant(
     grant_file_id: u64,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    match reg.grant(owner_file_id, device_handle, handle, grant_file_id) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        reg.grant(owner_file_id, device_handle, handle, grant_file_id)
+            .map(|()| 0),
+        c"nv_rs_nvkms_sg_grant",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3194,7 +3262,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_grant_rm_dev(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_sg_grant_rm_dev"),
     }
 }
 
@@ -3223,7 +3291,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_acquire(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_sg_acquire"),
     }
 }
 
@@ -3258,10 +3326,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_release(
     handle: u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    match reg.release(acquirer_file_id, device_handle, handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        reg.release(acquirer_file_id, device_handle, handle)
+            .map(|()| 0),
+        c"nv_rs_nvkms_sg_release",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3275,7 +3344,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_join(
     match reg.join_is_new(file_id, device_handle, handle, member_id) {
         Ok(true) => 0,
         Ok(false) => 1,
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_sg_join"),
     }
 }
 
@@ -3287,10 +3356,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_leave(
     member_id: u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    match reg.leave(file_id, device_handle, handle, member_id) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        reg.leave(file_id, device_handle, handle, member_id)
+            .map(|()| 0),
+        c"nv_rs_nvkms_sg_leave",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3301,10 +3371,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_sg_set_clip(
     n_clip_rects: u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS) };
-    match reg.set_clip_list(file_id, device_handle, handle, n_clip_rects) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        reg.set_clip_list(file_id, device_handle, handle, n_clip_rects)
+            .map(|()| 0),
+        c"nv_rs_nvkms_sg_set_clip",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3315,10 +3386,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_dpy_attr_set(
     value: i64,
 ) -> i32 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.set_dpy_attr(rm_device_id, dpy_id, attr, value) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        st.set_dpy_attr(rm_device_id, dpy_id, attr, value)
+            .map(|()| 0),
+        c"nv_rs_nvkms_dpy_attr_set",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3336,7 +3408,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_dpy_attr_get(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_dpy_attr_get"),
     }
 }
 
@@ -3352,7 +3424,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_dpy_attr_valid(
             }
             0
         }
-        None => nv_rs_core::nvkms::EINVAL,
+        None => ffi_status(Err(nv_rs_core::nvkms::EINVAL), c"nv_rs_nvkms_dpy_attr_valid"),
     }
 }
 
@@ -3364,10 +3436,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_disp_attr_set(
     value: i64,
 ) -> i32 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.set_disp_attr(rm_device_id, disp_handle, attr, value) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        st.set_disp_attr(rm_device_id, disp_handle, attr, value)
+            .map(|()| 0),
+        c"nv_rs_nvkms_disp_attr_set",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3385,7 +3458,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_disp_attr_get(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_disp_attr_get"),
     }
 }
 
@@ -3401,7 +3474,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_disp_attr_valid(
             }
             0
         }
-        None => nv_rs_core::nvkms::EINVAL,
+        None => ffi_status(Err(nv_rs_core::nvkms::EINVAL), c"nv_rs_nvkms_disp_attr_valid"),
     }
 }
 
@@ -3421,7 +3494,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_vblank_sync_en(
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_vblank_sync_en"),
     }
 }
 
@@ -3433,19 +3506,17 @@ pub unsafe extern "C" fn nv_rs_nvkms_vblank_sync_dis(
     handle: u32,
 ) -> i32 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.disable_vblank_sync(file_id, device_handle, head, handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(
+        st.disable_vblank_sync(file_id, device_handle, head, handle)
+            .map(|()| 0),
+        c"nv_rs_nvkms_vblank_sync_dis",
+    )
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mux_switch(rm_device_id: u32, target_state: u32) -> i32 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.switch_mux(rm_device_id, target_state) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    ffi_status(st.switch_mux(rm_device_id, target_state).map(|()| 0), c"nv_rs_nvkms_mux_switch")
 }
 
 #[unsafe(no_mangle)]
@@ -3458,7 +3529,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_mux_get(rm_device_id: u32, out_state: *mut 
             }
             0
         }
-        Err(e) => e,
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_mux_get"),
     }
 }
 
@@ -3474,7 +3545,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
 ) -> i32 {
     use nv_rs_core::nvkms::state::{Crc32BitField, decode_crc32_notifier};
     if words.is_null() {
-        return -22;
+        return ffi_status(Err(-22), c"nv_rs_nvkms_decode_crc32_notifier");
     }
     let raw = unsafe { core::slice::from_raw_parts(words, 336) };
     // Exact stock 580.178.04 clc37dcrcnotif.h layout:
@@ -3535,8 +3606,8 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
             }
             0
         }
-        Ok((_, None)) => -11,
-        Err(e) => e,
+        Ok((_, None)) => -11, // silent-ok: no CRC yet; the caller polls again
+        Err(e) => ffi_status(Err(e), c"nv_rs_nvkms_decode_crc32_notifier"),
     }
 }
 
@@ -3638,7 +3709,7 @@ pub unsafe extern "C" fn nv_rs_modeset_plan_dp_dsc(
         || out_plan.is_null()
         || (sink_dpcd_60_len as usize) < DPCD_DSC_CAPS_LEN
     {
-        return -22; // -EINVAL
+        return ffi_status(Err(-22), c"nv_rs_modeset_plan_dp_dsc"); // -EINVAL
     }
 
     let out = unsafe { &mut *out_plan };
@@ -3665,15 +3736,15 @@ pub unsafe extern "C" fn nv_rs_modeset_plan_dp_dsc(
 
     let gpu = match DpGpuDscCaps::parse_dp_get_caps(caps_slice) {
         Ok(g) => g,
-        Err(DscError::InvalidParameter) => return -22,
-        Err(_) => return -95,
+        Err(DscError::InvalidParameter) => return ffi_status(Err(-22), c"nv_rs_modeset_plan_dp_dsc"),
+        Err(_) => return ffi_status(Err(-95), c"nv_rs_modeset_plan_dp_dsc"),
     };
     let sink = match DpSinkDscCaps::parse_dpcd(dpcd_slice, m.sink_fec_cap)
         .and_then(|s| s.with_link_caps(m.sink_max_link_bw, m.sink_max_lanes))
     {
         Ok(s) => s,
-        Err(DscError::InvalidParameter) => return -22,
-        Err(_) => return -95,
+        Err(DscError::InvalidParameter) => return ffi_status(Err(-22), c"nv_rs_modeset_plan_dp_dsc"),
+        Err(_) => return ffi_status(Err(-95), c"nv_rs_modeset_plan_dp_dsc"),
     };
 
     let cfg = DscModeConfig {
@@ -3715,7 +3786,7 @@ pub unsafe extern "C" fn nv_rs_modeset_plan_dp_dsc(
             | DscError::UnsupportedColorFormat
             | DscError::UnsupportedBpc
             | DscError::NoCommonSliceCount,
-        ) => -95, // -EOPNOTSUPP
+        ) => ffi_status(Err(-95), c"nv_rs_modeset_plan_dp_dsc"), // -EOPNOTSUPP
         Err(
             DscError::InsufficientBandwidth
             | DscError::WatermarkFailed
@@ -3723,8 +3794,8 @@ pub unsafe extern "C" fn nv_rs_modeset_plan_dp_dsc(
             | DscError::InvalidPeakThroughput
             | DscError::InvalidSliceWidth
             | DscError::InvalidSliceHeight,
-        ) => -34, // -ERANGE
-        Err(DscError::InvalidParameter) => -22, // -EINVAL
+        ) => ffi_status(Err(-34), c"nv_rs_modeset_plan_dp_dsc"), // -ERANGE
+        Err(DscError::InvalidParameter) => ffi_status(Err(-22), c"nv_rs_modeset_plan_dp_dsc"), // -EINVAL
     }
 }
 
@@ -3760,10 +3831,10 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
         || out_vblank_sym.is_null()
         || (bpc != 6 && bpc != 8 && bpc != 10 && bpc != 12)
     {
-        return -22; // -EINVAL
+        return ffi_status(Err(-22), c"nv_rs_modeset_calc_dp_sst_watermark"); // -EINVAL
     }
     let Some(rate_10m) = dp14_rate_10m(link_bw) else {
-        return -22; // -EINVAL
+        return ffi_status(Err(-22), c"nv_rs_modeset_calc_dp_sst_watermark"); // -EINVAL
     };
     let increased_wm = if !dp_caps_raw.is_null() && (dp_caps_len as usize) >= DP_GET_CAPS_SIZE_580 {
         let caps = unsafe { slice::from_raw_parts(dp_caps_raw, dp_caps_len as usize) };
@@ -3793,7 +3864,7 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
             }
             0
         }
-        Err(DscError::InvalidParameter) => -22,
-        Err(_) => -34, // -ERANGE
+        Err(DscError::InvalidParameter) => ffi_status(Err(-22), c"nv_rs_modeset_calc_dp_sst_watermark"),
+        Err(_) => ffi_status(Err(-34), c"nv_rs_modeset_calc_dp_sst_watermark"), // -ERANGE
     }
 }
