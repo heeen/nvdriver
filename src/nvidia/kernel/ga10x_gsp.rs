@@ -180,27 +180,8 @@ const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
 const ZERO_FB_GSP_HEAP_BYTES: u64 = 133 * 1024 * 1024;
 
 // ---- GSP-RM 615.71.09 (module parameter `ga10x_gsp_rm=615`, AD10x, boot and unload only) ----
-fn gmc_gb202_fw_path<'a>(buf: &'a mut [u8; 64], prefix: &str) -> Option<&'a str> {
-    let ver = nv_rs_core::profile::current().version.as_bytes();
-    let dir = b"nvidia/gb202/gsp/";
-    let p = prefix.as_bytes();
-    let ext = b".bin";
-    let total = dir.len() + p.len() + 1 + ver.len() + ext.len();
-    if total > buf.len() {
-        return None;
-    }
-    let mut off = 0;
-    for chunk in [dir, p, b"-", ver, ext] {
-        for &b in chunk {
-            buf[off] = b;
-            off += 1;
-        }
-    }
-    core::str::from_utf8(&buf[..off]).ok()
-}
-
 /// A firmware name of the active driver profile (`nvidia/<release>/...`, stored NUL-terminated) as `request_fw_path`
-/// takes it.
+/// takes it. Empty profile fields (absent GB20x FMC/bootloader names) stay empty.
 fn profile_fw(z: &'static [u8]) -> &'static [u8] {
     match z {
         [name @ .., 0] => name,
@@ -321,13 +302,13 @@ pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u6
     unsafe { nv_rs_ga10x_error(pci, what.as_ptr(), a, b, c, d) };
 }
 
-/// A GMCAPI driver profile boots AD10x and GB20x: any other family is refused with `EOPNOTSUPP` and logged with
+/// GMCAPI admission: [`DriverProfile::boots`]. Any other family is refused with `EOPNOTSUPP` and logged with
 /// `PMC_BOOT_0`. `boot` checks it before the DMA context and bus mastering, `init` again on its own reading.
 fn gmc_family_check(pci: *mut c_void, gmc: bool, family: GspFirmwareChipFamily, boot0: u32) -> Result<(), i32> {
-    if !gmc || matches!(family, GspFirmwareChipFamily::Ad10x | GspFirmwareChipFamily::Gb20x) {
+    if !gmc || nv_rs_core::profile::current().boots(family) {
         return Ok(());
     }
-    error(pci, b"gmc: a GMCAPI driver profile is for AD10x/GB20x only (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
+    error(pci, b"gmc: this driver profile does not boot this GPU (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
     Err(EOPNOTSUPP)
 }
 
@@ -1888,6 +1869,17 @@ impl Ga10xGsp {
         Ok((fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr()))
     }
 
+    /// The firmware the active GMCAPI profile names (`name`, NUL-terminated), or `r580`, the 580 file, when the
+    /// profile names none.
+    fn request_profile_fw(
+        &mut self,
+        name: &'static [u8],
+        r580: &str,
+    ) -> Result<(*const u8, usize, *mut c_void), i32> {
+        let name = profile_fw(name);
+        self.request_fw_bytes(if name.is_empty() { r580.as_bytes() } else { name })
+    }
+
     /// Builds an unpatched Booter image into an empty slot.
     #[inline(never)]
     fn booter_build_image(
@@ -1986,13 +1978,12 @@ impl Ga10xGsp {
             self.observe_aux(0, 0, u.image);
             return Ok(());
         }
-        let mut path_buf = [0u8; 64];
-        let path = if self.gmc && self.fw_family == GspFirmwareChipFamily::Gb20x {
-            gmc_gb202_fw_path(&mut path_buf, "bootloader").ok_or(EINVAL)?
+        let r580 = nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family);
+        let (data, size, handle) = if self.gmc && self.fw_family == GspFirmwareChipFamily::Gb20x {
+            self.request_profile_fw(nv_rs_core::profile::current().firmware.gsp_bootloader_gb20x, r580)?
         } else {
-            nv_rs_core::gpu::gsp_ucode::bootloader_firmware_name(self.fw_family)
+            self.request_fw_path(r580)?
         };
-        let (data, size, handle) = self.request_fw_path(path)?;
         let bytes = unsafe { core::slice::from_raw_parts(data, size) };
         let res = (|| {
             let (img, code_off, data_off, manifest_off) =
@@ -4962,13 +4953,12 @@ impl Ga10xGsp {
             nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size
         };
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
-        let mut path_buf = [0u8; 64];
-        let path = if self.gmc {
-            gmc_gb202_fw_path(&mut path_buf, "fmc").ok_or(EINVAL)?
+        let r580 = nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?;
+        let (data, size, handle) = if self.gmc {
+            self.request_profile_fw(nv_rs_core::profile::current().firmware.gsp_fmc_gb20x, r580)?
         } else {
-            nv_rs_core::gpu::gsp_ucode::fmc_firmware_name(self.fw_family).ok_or(EOPNOTSUPP)?
+            self.request_fw_path(r580)?
         };
-        let (data, size, handle) = self.request_fw_path(path)?;
         let file = unsafe { core::slice::from_raw_parts(data, size) };
         let r = self.fsp_message(file, wpr_meta_dma, pmu, packet.get());
         unsafe { nv_rs_firmware_release(handle) };

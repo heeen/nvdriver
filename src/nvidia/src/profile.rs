@@ -76,12 +76,31 @@ impl DriverProfile {
         }
         acc
     }
+
+    /// GMCAPI admission for `family`: [`Firmware::admits`].
+    pub fn boots(&self, family: crate::gpu::gsp_boot::GspFirmwareChipFamily) -> bool {
+        self.firmware.admits(family)
+    }
 }
 
 /// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
+///
+/// `gsp_fmc_gb20x` / `gsp_bootloader_gb20x` are the GB20x FSP/FMC names (`nvidia/gb202/gsp/...`). Empty when no
+/// file of the release is recorded: the boot then takes the 580 files (`gsp_ucode::fmc_firmware_name` and
+/// `bootloader_firmware_name`).
 pub struct Firmware {
     pub gsp_ga10x: &'static [u8],
     pub ucodes_ga10x: &'static [u8],
+    pub gsp_fmc_gb20x: &'static [u8],
+    pub gsp_bootloader_gb20x: &'static [u8],
+}
+
+impl Firmware {
+    /// Whether a GMCAPI profile with this firmware may boot `family`.
+    pub fn admits(&self, family: crate::gpu::gsp_boot::GspFirmwareChipFamily) -> bool {
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+        matches!(family, F::Ad10x | F::Gb20x)
+    }
 }
 
 /// Structure layouts and constants the GMCAPI path reads or fills (`tools/gmc_facts.py` `PROFILE_FACTS`).
@@ -95,11 +114,11 @@ pub struct Layout {
     pub fw_heap: FwHeap,
     /// `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); 0 when the header is absent (615).
     pub oom_report_bytes: u32,
-    /// `GSP_FMC_BOOT_PARAMS` sizeof/offsetof; `bytes == 0` → release has no usable R620-shaped layout.
+    /// `GSP_FMC_BOOT_PARAMS` sizeof/offsetof; `bytes == 0`: the release has no R620-shaped layout.
     pub fmc: FmcLayout,
 }
 
-/// `GSP_FMC_BOOT_PARAMS` (`gspifpub.h`) — 0-byte means the GMCAPI GB20x writer must not run.
+/// `GSP_FMC_BOOT_PARAMS` (`gspifpub.h`) of the release, recorded; the boot writes `fsp::write_fmc_args_gmc`'s layout.
 pub struct FmcLayout {
     pub bytes: u32,
     pub boot_gsp_rm_params: u32,

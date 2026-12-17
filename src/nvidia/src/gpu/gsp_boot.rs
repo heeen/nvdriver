@@ -427,11 +427,8 @@ pub const fn wpr_params_for_profile(
     vgpu_host: bool,
 ) -> GspFamilyWprParams {
     use super::chip_arch::ArchFamily;
-    let is_ga100 = matches!(profile.family, ArchFamily::Ampere) && profile.boot42_impl == 0x0;
-    let is_gb_tegra = (matches!(profile.family, ArchFamily::Blackwell1)
-        && profile.boot42_impl == 0xb)
-        || (matches!(profile.family, ArchFamily::Blackwell2)
-            && matches!(profile.boot42_impl, 0xb | 0xc));
+    let is_ga100 = profile.is_ga100();
+    let is_gb_tegra = profile.is_gb_tegra();
 
     match profile.family {
         ArchFamily::Turing => GspFamilyWprParams {
@@ -572,7 +569,7 @@ pub const fn gsp_classes_for_profile(
     profile: &super::chip_arch::ChipProfile,
 ) -> Option<GspArchClasses> {
     use super::chip_arch::ArchFamily;
-    let is_ga100 = matches!(profile.family, ArchFamily::Ampere) && profile.boot42_impl == 0x0;
+    let is_ga100 = profile.is_ga100();
     match profile.family {
         ArchFamily::Turing => Some(GspArchClasses {
             gpfifo: 0xc46f,
