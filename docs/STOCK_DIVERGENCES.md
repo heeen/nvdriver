@@ -251,6 +251,21 @@ a new entry starts at SD-26.
   (`tlb_invalidate`).
 - **Status:** open.
 
+### SD-25: GPU-cacheable sysmem frees evict the L2 only on Turing, Ampere and Ada
+- **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
+  before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
+  `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
+  Hopper and later use `kmemsysCacheOp_GH100`.
+- **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
+  its own sequence (`gb20x_evict_sysmem`, #1835). Hopper (GH100) and the native pre-GSP families still do nothing
+  there. Before these, no family did anything (the hook only counted).
+- **Why:** the GH100 sequence and the native families' register access were not derived for this change.
+- **Stock's likely reason:** a dirty L2 line of a freed page is written back after the page is reused.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or pre-Turing GPUs.
+- **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
+  (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
+- **Status:** open (Turing, Ampere, Ada and GB20x closed).
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
