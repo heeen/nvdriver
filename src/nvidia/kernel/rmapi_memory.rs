@@ -183,7 +183,6 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
@@ -620,11 +619,14 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
+    /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: on a GSP GPU before Hopper, the
+    /// sysmembar then the L2 writeback and sysmem invalidate of `kmemsysCacheOp_GM200`. Without it a dirty
+    /// L2 line of the freed pages can be written back after the kernel reuses them (nvd-0ri.13).
     fn flush_gpu_cache(&mut self, _gpu: u32) {
-        // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(g) = crate::ga10x::get(_gpu) {
+            g.evict_sysmem_from_l2();
+        }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.

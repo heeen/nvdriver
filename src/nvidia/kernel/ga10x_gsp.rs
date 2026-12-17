@@ -226,7 +226,7 @@ const GMC_RX_STALL_RETRIES: u8 = 8;
 const GMC_HEAD_READ_RETRIES: u32 = 3;
 const NS_PER_S: u64 = 1_000_000_000;
 /// `GPU_TIMEOUT_DEFAULT` for the falcon waits.
-const GPU_TIMEOUT_US: u64 = 4_000_000;
+pub(crate) const GPU_TIMEOUT_US: u64 = 4_000_000;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
