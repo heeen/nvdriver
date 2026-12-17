@@ -174,6 +174,26 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+### SD-24: the Turing membar WAR is set on every client TLB invalidate, not only on downgrades
+- **Stock:** `kgmmuInvalidateTlb_GM107` (`kern_gmmu_gm107.c:230-235`, 620.85.02) calls
+  `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop). On Turing
+  (`kern_gmmu_tu102.c:181-182`) that sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in `MMU_INVALIDATE`. On Ampere and
+  later the callback does nothing.
+- **nvdriver:** `Ga10xMem::tlb_invalidate` sets both bits on every Turing client invalidate (`0x8000_00c1`, or
+  `0x8000_00c3` for all PDBs). Its callers do not say whether the change was a downgrade. Before this entry, both
+  bits were missing on every invalidate.
+- **Why:** without the barrier, an engine write already translated through a dropped entry can land after the pages
+  go back to the kernel. That is the leading suspect for the 2026-12-17 memory corruption, which showed
+  up once the PAT pool no longer held freed WC/UC pages back. Setting the bits on upgrades too costs a little
+  latency and is never wrong.
+- **Stock's likely reason:** skips the system membar on upgrades because nothing in flight can be using a mapping
+  that does not exist yet.
+- **Suspect it when:** map-heavy workloads (UVM, many small allocations) have noticeably higher latency on Turing
+  than stock. The fix is to pass a downgrade flag from the unmap callers.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`VfTlbInvalidate::MEMBAR_WAR`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`tlb_invalidate`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
