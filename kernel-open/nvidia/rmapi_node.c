@@ -85,6 +85,7 @@
 #include "procfs_params.h"
 #include "registry_adapter.h"
 #include "rmapi_node.h"
+#include "nv_rs_trace_emit.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
@@ -12081,7 +12082,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ESC cmd=0x%x size=0x%x rc=%d\n", current->comm, current->pid,
                             request.command, request.size, result);
-    if (nv_rs_runtime_engines() && result == 0) {
+    /* The traces keep every RM failure; the rt log lines need runtime_engines. */
+    if (result == 0) {
+        bool rt = nv_rs_runtime_engines();
+
         if (request.command == 0x2b && request.size >= 0x20) {
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
@@ -12089,19 +12093,24 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * handle 0xc000000b on the same client without freeing the first;
              * NV_ERR_INSERT_DUPLICATE_NAME (0x19) is expected and must not exhaust
              * the shared pr_info_ratelimited bucket ahead of real alloc failures. */
-            if (st != 0 && !(hclass == 0x83deu && st == 0x19u))
+            if (st != 0)
+                nv_rs_trace_rm_op(*(u32 *)top, request.command, hclass, st, 0);
+            if (rt && st != 0 && !(hclass == 0x83deu && st == 0x19u))
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ALLOC class=0x%x status=0x%x\n", current->comm, current->pid, hclass, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
             u32 st = *(u32 *)(top + 28);
+            /* The trace keeps every failure, the log below only the unexpected ones. */
+            if (st != 0)
+                nv_rs_trace_rm_op(*(u32 *)top, request.command, cmd, st, 0);
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size.
              * cmd=0x215 (NV0000_CTRL_CMD_GPU_ATTACH_IDS, 132 B) with size=128 -> 0x1f is a known
              * benign libnvcuvid.so.620 teardown bug passing ATTACH_IDS instead of DETACH_IDS (0x216).
              * 0x2080012f (NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS) and 0x20808546
              * (NV2080_CTRL_CMD_THERMAL_EVENT_TEMP) returning 0x56 (NV_ERR_NOT_SUPPORTED) are
              * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
-            if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
+            if (rt && st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165 &&
                 !(cmd == 0x00000215u && st == 0x1fu && size == 128u) &&
                 !((cmd == 0x2080012fu || cmd == 0x20808546u) && st == 0x56u) &&
@@ -12111,13 +12120,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                                     cmd, st, size);
         } else if (request.command == 0x4e && request.size >= 0x38) {
             u32 st = *(u32 *)(top + 40);
-            if (st != 0)
+            if (rt && st != 0)
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_MAP_MEMORY handle=0x%x off=0x%llx len=0x%llx fl=0x%x status=0x%x\n",
                                     current->comm, current->pid, *(u32 *)(top + 8),
                                     *(u64 *)(top + 16), *(u64 *)(top + 24), *(u32 *)(top + 44), st);
         } else if (request.command == 0x57 && request.size >= 0x40) {
             u32 st = *(u32 *)(top + 56);
-            if (st != 0) {
+            if (rt && st != 0) {
                 u64 off = *(u64 *)(top + 16);
                 u64 len = *(u64 *)(top + 24);
                 u32 fl = *(u32 *)(top + 32);
