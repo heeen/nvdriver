@@ -4336,7 +4336,8 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 			if (mem->is_vidmem)
 				return -ENOMEM;
 			/* A sysmem surface display cannot reach (stock: the commit fails with
-			 * EINVAL, not the FB creation): the plane check refuses it. */
+			 * EINVAL, not the FB creation): the plane check refuses it. Stock never
+			 * tries the ContextDma for sysmem (stock divergence SD-23). */
 			mem->no_scanout = kms_fail(1, "mem 0x%x: sysmem ContextDma alloc/bind failed; not scannable",
 						   mem->rm_mem_handle);
 			return 0;

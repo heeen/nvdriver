@@ -169,6 +169,24 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_set_head_color`).
 - **Status:** open.
 
+### SD-23: a sysmem DRM framebuffer gets a ContextDma attempt instead of no NVKMS surface
+- **Stock:** `nv_drm_framebuffer_init` (`nvidia-drm-fb.c:167,236`, 620.73.04) creates no NVKMS surface
+  (`pSurface = NULL`) when a plane's memory is not vidmem and the device has video memory. ADDFB2 still
+  succeeds; the plane check (`nvidia-drm-crtc.c:1241`, cursor `:317`) returns -EINVAL on commit.
+- **nvdriver:** ADDFB2 calls `prepare_scanout`, which tries an NV01_CONTEXT_DMA over the sysmem and binds it.
+  For fd-imported, non-contiguous sysmem the alloc fails (0x33), the memory is marked `no_scanout`, and the plane
+  check returns -EINVAL. The user-visible result matches stock. Our own forced-sysmem fbdev and dumb-fallback
+  buffers rely on the same path to scan out when they are DMA-contiguous; stock would refuse them.
+- **Why:** the fbdev console fallback (fbdev=1 without vidmem) needs sysmem scanout.
+- **Stock's likely reason (guess):** a pre-C9 ContextDma is base plus limit, so display cannot reach
+  non-contiguous sysmem; stock does not try.
+- **Suspect it when:** dmesg shows `no sysmem pages (-95)`, `sysmem ContextDma alloc/bind failed; not scannable`
+  or `fb N memory cannot be scanned out` for a client that rendered without a modifier (e.g. `kmscube -A` without
+  `-m`; NVIDIA GBM places linear surfaces in PCI memory, stock as well). That client also fails on stock.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_prepare_scanout`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-13: GSP logs go to a host mirror, not to the kernel log
