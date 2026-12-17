@@ -727,13 +727,14 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB), with the Turing membar WAR (stock divergence SD-24).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
+        let war = self.bar1_inval.membar_war();
         let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs
+            VfTlbInvalidate::AllPdbs(war)
         } else {
-            VfTlbInvalidate::VideoPdb(pdb)
+            VfTlbInvalidate::VideoPdb(pdb, war)
         };
         command.issue(
             || self.invalidate_wait(),
