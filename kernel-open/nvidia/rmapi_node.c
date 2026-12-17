@@ -3184,6 +3184,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
                                  bool read_only, u64 bar1_cookie, s32 descriptor, u64 *address);
 void nv_rs_rmapi_os_revoke_bar1_cookie(u32 gpu_id, u64 bar1_cookie);
 void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id);
+void nv_rs_rmapi_note_kernel_status(u32 escape, u32 id, u32 status);
 bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
 void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost);
@@ -11301,6 +11302,40 @@ static bool nv_rs_rmapi_dyn_bar1_admitted(int gpu, unsigned int generation)
             nv_rs_rmapi_gpu_nodes[gpu].pdev != NULL);
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     return live;
+}
+
+/*
+ * A kernel-client RM op (nvkms, nvidia_rs_modeset) failed. Its caller may fall back silently, so the
+ * first failure of each (escape, class or command, status) is printed, and a call that always fails
+ * stands out without probes filling a rate limit. Past the table, the ratelimited line takes over.
+ */
+void nv_rs_rmapi_note_kernel_status(u32 escape, u32 id, u32 status)
+{
+    static struct { u32 escape, id, status; } seen[128];
+    static unsigned int seen_count;
+    static DEFINE_SPINLOCK(seen_lock);
+    unsigned long flags;
+    unsigned int i;
+    bool first = false;
+
+    spin_lock_irqsave(&seen_lock, flags);
+    for (i = 0; i < seen_count; i++)
+        if (seen[i].escape == escape && seen[i].id == id && seen[i].status == status)
+            break;
+    if (i == seen_count && seen_count < ARRAY_SIZE(seen)) {
+        seen[seen_count].escape = escape;
+        seen[seen_count].id = id;
+        seen[seen_count].status = status;
+        seen_count++;
+        first = true;
+    }
+    spin_unlock_irqrestore(&seen_lock, flags);
+    if (first)
+        pr_warn("nvidia_rs: kernel RM escape 0x%x (class/cmd 0x%x) by %s[%d]: status 0x%x (first time)\n",
+                escape, id, current->comm, task_pid_nr(current), status);
+    else if (i == ARRAY_SIZE(seen))
+        pr_warn_ratelimited("nvidia_rs: kernel RM escape 0x%x (class/cmd 0x%x) by %s[%d]: status 0x%x\n",
+                            escape, id, current->comm, task_pid_nr(current), status);
 }
 
 void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id)
