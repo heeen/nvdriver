@@ -98,6 +98,10 @@ static int live_allocs;
 static void *kzalloc(size_t sz, int gfp) { (void)gfp; live_allocs++; return calloc(1, sz); }
 static void kfree(void *p) { if (p) { live_allocs--; free(p); } }
 static void kvfree(void *p) { free(p); }
+typedef int32_t s32;
+enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_SET_VALUE };
+static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
+{ (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_rm_kernel_cb_ex {

@@ -44,6 +44,18 @@ def cc_cmd() -> list[str]:
     return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
 
 
+# The nv_rs_trace_emit.h interface the extracted functions call: no trace, NV_RS_WAIT_TIMEOUT yields its test.
+TRACE_STUBS = r"""
+enum {
+    NV_RS_SEMSURF_FENCE_CREATE, NV_RS_SEMSURF_FENCE_SIGNAL, NV_RS_SEMSURF_FENCE_TIMEOUT,
+    NV_RS_SEMSURF_WAIT_ARM, NV_RS_SEMSURF_WAIT_FIRE, NV_RS_SEMSURF_ATTACH,
+};
+static inline void nv_rs_trace_semsurf(uint32_t kind, u64 obj, u64 index, u64 a, u64 b, int32_t status)
+{ (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
+#define NV_RS_WAIT_TIMEOUT(module, expired, budget_ms, ...) ({ (void)(budget_ms); (expired); })
+"""
+
+
 class TestDrmSemsurfRefcount(unittest.TestCase):
     def test_drm_semsurf_wait_cb_fifo_and_atomic_safety(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
@@ -132,7 +144,7 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
          &pos->member != (head); \
          pos = n, n = list_entry(n->member.next, typeof(*n), member))
 
-struct dma_fence { int refs; };
+struct dma_fence { int refs; u64 context; u64 seqno; };
 struct dma_fence_cb { int dummy; };
 struct work_struct { int dummy; };
 struct workqueue_struct { int dummy; };
@@ -142,6 +154,7 @@ struct drm_gem_object { int refs; };
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     struct nv_rs_kms_semsurf *semsurf;
+    u64 fence_ctx_id;
     spinlock_t fence_signal_lock;
     struct list_head fence_signal_list;
     struct mutex fence_signal_mutex;
@@ -243,7 +256,7 @@ static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
 static struct {
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
 } nv_kms = { .semsurf_signal = mock_semsurf_signal };
-"""
+""" + TRACE_STUBS
         cases = r"""
 static struct nv_rs_semsurf_wait_cb *alloc_wcb(struct nv_rs_gem_object *gem,
                                                struct nv_rs_kms_semsurf *ss,
@@ -419,6 +432,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_fence_release_work("),
                 extract_function(source, "static void nv_rs_fence_release("),
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
+                extract_function(source, "static void nv_rs_semsurf_force_complete("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
                 extract_function(source, "static bool nv_rs_prime_fence_read_sem("),
@@ -555,6 +569,8 @@ struct dma_fence {
     int refs;
     int error;
     bool signaled;
+    u64 context;
+    u64 seqno;
 };
 
 struct work_struct;
@@ -613,6 +629,9 @@ struct nv_rs_semsurf_fence {
     struct delayed_work timeout_work;
     struct work_struct release_work;
     u64 ctx_gen;
+    u64 wait_value;
+    u64 sem_index;
+    u32 timeout_ms;
     u32 prime_thresh;
     unsigned long prime_deadline;
     bool done;
@@ -867,6 +886,7 @@ static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
     g_signal_calls++;
     return g_signal_rc;
 }
+static u64 mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx) { (void)ss; (void)idx; return 0; }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
                                    void (*)(void *), void *,
@@ -874,12 +894,14 @@ static struct {
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    u64 (*semsurf_read)(struct nv_rs_kms_semsurf *, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
     .semsurf_signal = mock_semsurf_signal,
+    .semsurf_read = mock_semsurf_read,
 };
-"""
+""" + TRACE_STUBS
         cases = r"""
 static void init_semsurf_ctx(struct nv_rs_gem_object *gem, struct nv_rs_kms_semsurf *ss) {
     struct drm_file fp = { 0 };
@@ -1212,6 +1234,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_fence_release_work("),
                 extract_function(source, "static void nv_rs_fence_release("),
                 extract_function(source, "static void nv_rs_semsurf_waiter_fired("),
+                extract_function(source, "static void nv_rs_semsurf_force_complete("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
@@ -1379,6 +1402,8 @@ struct dma_fence {
     _Atomic int refs;
     int error;
     _Atomic bool signaled;
+    u64 context;
+    u64 seqno;
 };
 
 struct work_struct;
@@ -1426,6 +1451,9 @@ struct nv_rs_semsurf_fence {
     struct delayed_work timeout_work;
     struct work_struct release_work;
     u64 ctx_gen;
+    u64 wait_value;
+    u64 sem_index;
+    u32 timeout_ms;
     u32 prime_thresh;
     unsigned long prime_deadline;
     bool done;
@@ -1720,6 +1748,7 @@ static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
     atomic_fetch_add(&g_signal_calls, 1);
     return 0;
 }
+static u64 mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx) { (void)ss; (void)idx; return 0; }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
                                    void (*)(void *), void *,
@@ -1727,12 +1756,14 @@ static struct {
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    u64 (*semsurf_read)(struct nv_rs_kms_semsurf *, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
     .semsurf_signal = mock_semsurf_signal,
+    .semsurf_read = mock_semsurf_read,
 };
-"""
+""" + TRACE_STUBS
         cases = r"""
 static void init_ctx(struct nv_rs_gem_object *gem, struct nv_rs_kms_semsurf *ss) {
     struct drm_file fp = { 0 };
