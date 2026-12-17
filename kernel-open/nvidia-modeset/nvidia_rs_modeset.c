@@ -1186,7 +1186,7 @@ static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
-	if (!kms_rm_free_status(h_root, h_parent, h_old))
+	if (!kms_rm_free_confirmed(h_root, h_parent, h_old))
 		kms_fail(0, "RM free of 0x%x under 0x%x failed", h_old, h_parent);
 }
 
