@@ -132,8 +132,9 @@ fn poll_reg_until<R: RegisterIo, P: FnMut(u32) -> bool, D: FnMut(u32)>(
         ready,
         delay_us,
     )
-    .map_err(|st| {
-        if st == TIMEOUT {
+    .map_err(|e| {
+        // The PollError location is dropped here: I2cError is a code the INA3221 probe reports as a number.
+        if e.status == TIMEOUT {
             I2cError::Timeout
         } else {
             I2cError::BusError

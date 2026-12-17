@@ -1,6 +1,7 @@
 //! Shared `no_std` BAR0/MMIO PRI-fault classification and bounded polling helpers.
 
 use crate::rmapi::status::TIMEOUT;
+use core::panic::Location;
 use nv_rs_abi::NvStatus;
 
 /// Returns `true` for PCIe bus-loss (`0xffff_ffff`) or NVIDIA PRI error
@@ -13,7 +14,17 @@ pub const fn is_pri_fault_word(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
+/// A failed [`poll_until_checked`]: the status and the source line that polled, so a timeout
+/// report names its call site rather than this helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollError {
+    pub status: NvStatus,
+    pub at: &'static Location<'static>,
+}
+
 /// Polls a register through `read` until `ready(word)` returns `true`.
+///
+/// Every error is a [`PollError`] whose `at` is the caller's location (`#[track_caller]`).
 ///
 /// - Returns `Err(NvStatus::INVALID_ARGUMENT)` immediately when `max_iters == 0`
 ///   without calling `read`, `ready`, or `delay`.
@@ -26,23 +37,26 @@ pub const fn is_pri_fault_word(v: u32) -> bool {
 /// - Calls `delay(delay_us)` only between failed attempts (`iter + 1 < max_iters`),
 ///   never after the final attempt.
 /// - Returns `Err(crate::rmapi::status::TIMEOUT)` (`0x65`) on exhaustion.
+#[track_caller]
 pub fn poll_until_checked<R, P, D>(
     max_iters: u32,
     delay_us: u32,
     mut read: R,
     mut ready: P,
     mut delay: D,
-) -> Result<u32, NvStatus>
+) -> Result<u32, PollError>
 where
     R: FnMut() -> Result<u32, NvStatus>,
     P: FnMut(u32) -> bool,
     D: FnMut(u32),
 {
+    let at = Location::caller();
+    let fail = |status| PollError { status, at };
     if max_iters == 0 {
-        return Err(NvStatus::INVALID_ARGUMENT);
+        return Err(fail(NvStatus::INVALID_ARGUMENT));
     }
     for iter in 0..max_iters {
-        let val = read()?;
+        let val = read().map_err(fail)?;
         if ready(val) {
             return Ok(val);
         }
@@ -50,7 +64,7 @@ where
             delay(delay_us);
         }
     }
-    Err(TIMEOUT)
+    Err(fail(TIMEOUT))
 }
 
 #[cfg(test)]
@@ -112,7 +126,7 @@ mod tests {
                 delays += 1;
             },
         );
-        assert_eq!(res, Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(res.map_err(|e| e.status), Err(NvStatus::INVALID_ARGUMENT));
         assert_eq!((reads, checks, delays), (0, 0, 0));
     }
 
@@ -175,7 +189,7 @@ mod tests {
             },
             |us| delays.push(us),
         );
-        assert_eq!(res, Err(GPU_IS_LOST));
+        assert_eq!(res.map_err(|e| e.status), Err(GPU_IS_LOST));
         assert_eq!(bar0.reads.len(), 1);
         assert_eq!(ready_calls, 0);
         assert!(delays.is_empty());
@@ -187,7 +201,7 @@ mod tests {
             .push_read(REG, Ok(1));
         let mut delays = Vec::new();
         let res = poll_until_checked(5, 100, || bar0.rd32(REG), |v| v == 1, |us| delays.push(us));
-        assert_eq!(res, Err(GPU_IS_LOST));
+        assert_eq!(res.map_err(|e| e.status), Err(GPU_IS_LOST));
         assert_eq!(bar0.reads.len(), 2);
         assert_eq!(delays, vec![100]);
     }
@@ -207,7 +221,7 @@ mod tests {
             |v| v != 0,
             |us| delays.push(us),
         );
-        assert_eq!(res, Err(TIMEOUT));
+        assert_eq!(res.map_err(|e| e.status), Err(TIMEOUT));
         assert_eq!(reads, 1);
         assert!(delays.is_empty());
 
@@ -216,9 +230,17 @@ mod tests {
         bar0.set(0x100, 0);
         let mut delays = Vec::new();
         let res = poll_until_checked(4, 20, || bar0.rd32(0x100), |v| v == 1, |us| delays.push(us));
-        assert_eq!(res, Err(TIMEOUT));
+        assert_eq!(res.map_err(|e| e.status), Err(TIMEOUT));
         assert_eq!(bar0.reads.len(), 4);
         assert_eq!(delays, vec![20, 20, 20]);
+    }
+
+    #[test]
+    fn poll_until_checked_timeout_names_the_calling_line() {
+        let line = line!() + 1;
+        let err = poll_until_checked(2, 1, || Ok(0), |v| v != 0, |_| {}).unwrap_err();
+        assert_eq!(err.status, TIMEOUT);
+        assert_eq!((err.at.file(), err.at.line()), (file!(), line));
     }
 
     #[test]
@@ -242,7 +264,7 @@ mod tests {
             |v| v == 1,
             |us| delays.push(us),
         );
-        assert_eq!(res, Err(GPU_IS_LOST));
+        assert_eq!(res.map_err(|e| e.status), Err(GPU_IS_LOST));
         assert_eq!(bar0.reads.len(), 2);
         assert_eq!(delays, vec![10]);
     }
