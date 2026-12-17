@@ -11,9 +11,12 @@
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
 #   (`make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`, MODULE_VERSION = the release); the stock modules are
 #   where modinfo finds them. Stage 1 only: Stage 2's nvkms-api.h is 580's.
-# - 620.x: Stage 2 only (nvidia_rs_modeset.ko speaks 620's NVKMS ABI per client, picked at ALLOC_DEVICE). nvidia_rs
-#   runs GSP-RM 580 and reports the client's version (driver_version=auto with strict_version_check=0, the module
-#   defaults). No Stage 1: the bridge cannot serve stock 620 nvidia-modeset.ko (nvidia_get_rm_ops has another CRC).
+# - 620.x: Stage 2 only (nvidia_rs_modeset.ko speaks 620's NVKMS ABI per client, picked at ALLOC_DEVICE), no stock
+#   module. nvidia_rs boots GSP-RM of the release itself (ga10x_gsp=1 ga10x_gsp_rm=<release> driver_version=<release>,
+#   as the 620.73.04 trial on the RTX 2080 ran it through nv620-spike/flr-cycle.sh NV_RS_EXTRA), from
+#   nvidia/<release>/gsp_*.bin, which the 620 driver package installs. The module must carry that release's driver
+#   profile (src/nvidia/src/profile/). No Stage 1: the bridge cannot serve stock 620 nvidia-modeset.ko
+#   (nvidia_get_rm_ops has another CRC).
 
 # The exact release, not the major: `ga10x_gsp_rm=615` would pick the newest compiled-in 615 profile, and the
 # firmware nvidia_rs loads is nvidia/<release>/ (as in tools/ada_single_gpu_trial.sh).
@@ -109,12 +112,13 @@ nv_rs_form_has_stage() { # nv_rs_form_has_stage FORM N
 
 # The nvidia_rs parameters that select the release, on top of compat_chardev_major, pci_target and
 # runtime_engines. 615: as the 615 trial (tools/ada_single_gpu_trial.sh INSMOD_ARGS, GSP_RM=615), which keeps
-# gsp_abi=580.
+# gsp_abi=580. 620: the release's GSP-RM through its driver profile, with ga10x_gsp=1 (the module default) spelled out
+# as the 620.73.04 trial passed it.
 nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
     case "$1" in
         580) printf '%s\n' "gsp_abi=580 driver_version=$2" ;;
         615) printf '%s\n' "gsp_abi=580 ga10x_gsp_rm=$2 driver_version=$2" ;;
-        620) printf '%s\n' "driver_version=auto" ;;
+        620) printf '%s\n' "ga10x_gsp=1 ga10x_gsp_rm=$2 driver_version=$2" ;;
         *) echo "error: unknown desktop release form '$1'" >&2; return 1 ;;
     esac
 }
@@ -470,6 +474,28 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
     return 1
 }
 
+# 620: Stage 2 boots the release's own GSP-RM (nv_rs_release_args), so its image for PCI_BDF's chip must be loadable
+# (nv_rs_gsp_image_present) before anything is withdrawn or torn down. Prints why not and fails, unless
+# NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next.
+nv_rs_620_gsp_ok() { # nv_rs_620_gsp_ok KVER RELEASE PCI_BDF WHAT
+    local rc=0
+    nv_rs_gsp_image_present "$1" "$2" "$3" || rc=$?
+    [ "${rc}" -ne 0 ] || return 0
+    if [ "${rc}" -eq 2 ]; then
+        echo "error: GSP-RM $2 firmware for $3 is only compressed, and whether kernel $1 decompresses it is unknown;" \
+            "refusing ${4} (state it with NV_RS_FW_COMPRESSION)" >&2
+    else
+        echo "error: GSP-RM $2 firmware for $3 not found (nvidia/$2/gsp_tu10x.bin or gsp_ga10x.bin, installed by the" \
+            "$2 driver package); refusing ${4}" >&2
+    fi
+    if [ "${NV_RS_ALLOW_MISSING_FW:-0}" = 1 ]; then
+        echo "       NV_RS_ALLOW_MISSING_FW=1: going on without it" >&2
+        return 0
+    fi
+    echo "       (set NV_RS_ALLOW_MISSING_FW=1 to override)" >&2
+    return 1
+}
+
 # 0 when the nvidia_rs entries the menu offers are withdrawn before an install of FORM/RELEASE for kernel KVER
 # replaces anything: the installed hook would refuse what the install puts in its place (nv_rs_hook_differs), there is
 # no hook (an interrupted uninstall removes it first: the entries left have no known owner and may select a kernel the
@@ -503,11 +529,17 @@ nv_rs_init_system() { # prints systemd or runit
     fi
 }
 
-# The display manager service: gdm3 under systemd; under runit the first enabled one in /var/service.
+# The display manager service: under systemd the unit display-manager.service links to (gdm3 when none); under runit
+# the first enabled one in /var/service.
 nv_rs_dm_service() { # nv_rs_dm_service INIT
     local dm
     case "$1" in
-        systemd) echo gdm3 ;;
+        systemd)
+            # the unit display-manager.service links to (sddm on Kubuntu), else Ubuntu's gdm3
+            dm="$(basename -- "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" .service)"
+            case "${dm}" in "" | display-manager) dm=gdm3 ;; esac
+            echo "${dm}"
+            ;;
         runit)
             for dm in sddm gdm lightdm lxdm greetd ly; do
                 if [ -e "/var/service/${dm}" ]; then
@@ -933,6 +965,47 @@ nv_rs_unsigned_allowed() {
             return 1
         fi
     done
+}
+
+# Prints the GRUB menu entry that boots desktop Stage N: KERNEL_CMDLINE (GRUB_CMDLINE_LINUX_DEFAULT and _LINUX) plus the
+# stock-module blacklist and nv_rs_desktop=stageN, which the boot hook reads. Reads only its arguments, so the entries
+# install_desktop_boot.sh writes into /etc/grub.d/42_nvidia_rs can be printed and checked without installing anything.
+# STYLE debian is the Ubuntu 10_linux form (recordfail, part_gpt/ext2, the "Ubuntu" title grub-reboot names); generic
+# the plain grub-mkconfig form under DIST (GRUB_DISTRIBUTOR), with INSMODS the partition map and file system modules of
+# /boot (one "<tab>insmod x" line each).
+nv_rs_grub_entry() { # nv_rs_grub_entry N STYLE DIST KVER BOOT_PREFIX BOOT_UUID ROOT_UUID INITRD KERNEL_CMDLINE [INSMODS]
+    local n="$1" style="$2" dist="$3" kver="$4" prefix="$5" boot_uuid="$6" root_uuid="$7" initrd="$8" cmdline="$9"
+    local insmods="${10:-}" linux
+    linux="${prefix}/vmlinuz-${kver} root=UUID=${root_uuid} ro ${cmdline}"
+    linux+=" modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage${n}"
+    if [ "${style}" = generic ]; then
+        cat <<EOF
+menuentry '${dist} — nvidia_rs Desktop (Stage ${n})' --class gnu-linux --class gnu --class os {
+	load_video
+	set gfxpayload=keep
+	insmod gzio
+${insmods}
+	search --no-floppy --fs-uuid --set=root ${boot_uuid}
+	linux	${linux}
+	initrd	${prefix}/${initrd}
+}
+EOF
+        return
+    fi
+    cat <<EOF
+menuentry 'Ubuntu — nvidia_rs Desktop (Stage ${n})' --class ubuntu --class gnu-linux --class gnu --class os {
+	recordfail
+	load_video
+	set gfxpayload=\$linux_gfx_mode
+	insmod gzio
+	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
+	insmod part_gpt
+	insmod ext2
+	search --no-floppy --fs-uuid --set=root ${boot_uuid}
+	linux	${linux}
+	initrd	${prefix}/${initrd}
+}
+EOF
 }
 
 # Selects how the GRUB menu is regenerated, before anything is changed: update-grub where the distribution has it
