@@ -113,10 +113,8 @@ FACTS = {
     "args.rmStateMonitorBufferArgs": "offsetof(GSP_ARGUMENTS_CACHED, rmStateMonitorBufferArgs)",
     "args.bindataArgs": "offsetof(GSP_ARGUMENTS_CACHED, bindataArgs)",
     "args.vbiosOverrideArgs": "offsetof(GSP_ARGUMENTS_CACHED, vbiosOverrideArgs)",
-    # ctxswDumpArgs follows vbiosOverrideArgs in the releases that have it (620 and later). The member is not in 615,
-    # where `offsetof` would not compile; this is where it starts, and a release without it has
-    # `args.ctxswDumpArgs + 16 > args.sizeof` (`tools/bootdump_diff.py` tests exactly that).
-    "args.ctxswDumpArgs": "offsetof(GSP_ARGUMENTS_CACHED, vbiosOverrideArgs) + sizeof(((GSP_ARGUMENTS_CACHED *)0)->vbiosOverrideArgs)",
+    # ctxswDumpArgs is 620+ only (OPTIONAL_FACTS): 615's facts.json has no such key.
+    "args.ctxswDumpArgs": "offsetof(GSP_ARGUMENTS_CACHED, ctxswDumpArgs)",
     "GSP_ARGUMENTS_MAGIC_VALUE": "GSP_ARGUMENTS_MAGIC_VALUE",
     "GSP_ARGUMENTS_FLAG_IN_PM_TRANSITION": "GSP_ARGUMENTS_FLAG_IN_PM_TRANSITION",
     "GSP_ARGUMENTS_FLAG_STACK_IN_DMEM": "GSP_ARGUMENTS_FLAG_STACK_IN_DMEM",
@@ -289,7 +287,8 @@ FACTS.update({f"wpr.{member}": f"offsetof(GspFwWprMeta, {member})" for member in
 
 # facts of a member some releases lack: fact -> (header under src/nvidia, member). The probe leaves such a fact out
 # when the header does not name the member, so the fact is absent from that release's facts.json.
-OPTIONAL_FACTS = {"fmc.gspTdispParams": ("arch/nvalloc/common/inc/gsp/gspifpub.h", "gspTdispParams")}
+OPTIONAL_FACTS = {"fmc.gspTdispParams": ("arch/nvalloc/common/inc/gsp/gspifpub.h", "gspTdispParams"),
+                  "args.ctxswDumpArgs": ("inc/kernel/gpu/gsp/gsp_init_args.h", "ctxswDumpArgs")}
 
 PRELUDE_SOURCE = "src/kernel/gpu/gsp/message_queue_cpu.c"
 EXTRA_HEADERS = (
@@ -512,7 +511,8 @@ def profile_values(root: Path, facts: dict, prefix: str = "") -> tuple:
     if "layout.fmc.bytes" in values and "fmc.gspTdispParams" not in facts:
         values["layout.fmc.bytes"] = 0
         for k in ("boot_gsp_rm_params", "gsp_rm_params", "gsp_rm_mem_params", "gsp_tdisp_params"):
-            values[f"layout.fmc.{k}"] = 0
+            if f"layout.fmc.{k}".startswith(prefix):
+                values[f"layout.fmc.{k}"] = 0
         missing.pop("layout.fmc.gsp_tdisp_params", None)
     for field, (rel, pattern, expr) in PROFILE_SOURCE_EXPR.items():
         if not field.startswith(prefix):
