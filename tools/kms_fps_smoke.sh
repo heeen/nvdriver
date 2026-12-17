@@ -7,17 +7,28 @@
 # Needs the display to itself (no compositor holding DRM master: stop sddm first) and a GL
 # userspace that matches the loaded driver. Every open of the GPU runs under a timeout.
 #
-# Usage: sh tools/kms_fps_smoke.sh [device] [frames] [min_fps]
+# kmscube renders through a GBM surface with the modifier given here. Without one, NVIDIA GBM places
+# the linear surfaces in PCI memory, which display cannot scan out: the commit fails with EINVAL on
+# stock 620 as well (docs/STOCK_DIVERGENCES.md SD-23). The default is the NVIDIA block-linear
+# modifier KWin uses on Turing; pass "none" to test the linear path.
+#
+# Usage: sh tools/kms_fps_smoke.sh [device] [frames] [min_fps] [modifier|none]
 # Exit: 0 pass, 1 too slow or kmscube failed, 2 timed out (treat as a stop signal, AGENTS.md §2).
 set -u
 DEV=${1:-/dev/dri/card0}
 FRAMES=${2:-300}
 MIN_FPS=${3:-30}
+MODIFIER=${4:-0x0300000000606014}
 # Even at MIN_FPS the run fits with 10 s to spare for EGL start-up.
 LIMIT=$((FRAMES / MIN_FPS + 10))
 
 command -v kmscube >/dev/null || { echo "FAIL: kmscube not installed"; exit 1; }
-out=$(timeout "$LIMIT" kmscube -A -D "$DEV" -c "$FRAMES" 2>&1)
+if [ "$MODIFIER" = none ]; then
+    set -- -A -D "$DEV" -c "$FRAMES"
+else
+    set -- -A -D "$DEV" -c "$FRAMES" -m "$MODIFIER"
+fi
+out=$(timeout "$LIMIT" kmscube "$@" 2>&1)
 rc=$?
 if [ "$rc" -eq 124 ]; then
     echo "FAIL: kmscube did not render $FRAMES frames within ${LIMIT}s (below $((FRAMES / LIMIT)) fps)"
