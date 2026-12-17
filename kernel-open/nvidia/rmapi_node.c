@@ -12094,7 +12094,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (build_major && result)
         goto out;
     if (nv_rs_runtime_engines() && result != 0)
-        pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
+        pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ESC cmd=0x%x size=0x%x rc=%d\n", current->comm, current->pid,
                             request.command, request.size, result);
     if (nv_rs_runtime_engines() && result == 0) {
         if (request.command == 0x2b && request.size >= 0x20) {
@@ -12105,7 +12105,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * NV_ERR_INSERT_DUPLICATE_NAME (0x19) is expected and must not exhaust
              * the shared pr_info_ratelimited bucket ahead of real alloc failures. */
             if (st != 0 && !(hclass == 0x83deu && st == 0x19u))
-                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ALLOC class=0x%x status=0x%x\n", current->comm, current->pid, hclass, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
@@ -12122,13 +12122,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 !((cmd == 0x2080012fu || cmd == 0x20808546u) && st == 0x56u) &&
                 !((cmd == 0x90960101u || cmd == 0x90960102u ||
                    cmd == 0x90960104u || cmd == 0x90960105u) && st == 0x80u))
-                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n",
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_CONTROL cmd=0x%x status=0x%x size=%u\n", current->comm, current->pid,
                                     cmd, st, size);
         } else if (request.command == 0x4e && request.size >= 0x38) {
             u32 st = *(u32 *)(top + 40);
             if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x\n",
-                                    *(u32 *)(top + 8), st);
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_MAP_MEMORY handle=0x%x off=0x%llx len=0x%llx fl=0x%x status=0x%x\n",
+                                    current->comm, current->pid, *(u32 *)(top + 8),
+                                    *(u64 *)(top + 16), *(u64 *)(top + 24), *(u32 *)(top + 44), st);
         } else if (request.command == 0x57 && request.size >= 0x40) {
             u32 st = *(u32 *)(top + 56);
             if (st != 0) {
@@ -12136,7 +12137,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 u64 len = *(u64 *)(top + 24);
                 u32 fl = *(u32 *)(top + 32);
                 u64 va = *(u64 *)(top + 48);
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY_DMA handle=0x%x fl=0x%x off=0x%llx len=0x%llx va=0x%llx status=0x%x\n",
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_MAP_MEMORY_DMA handle=0x%x fl=0x%x off=0x%llx len=0x%llx va=0x%llx status=0x%x\n", current->comm, current->pid,
                                     *(u32 *)(top + 12), fl, off, len, va, st);
             }
         }
