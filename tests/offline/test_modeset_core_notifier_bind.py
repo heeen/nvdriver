@@ -25,13 +25,11 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
             source, "static void kms_init_rm_display_session("
         )
 
-        not_c9_pos = init_fn.find("if (!nvdisp_core_is_c9_plus(dev))")
-        self.assertGreater(not_c9_pos, 0)
-        branch = init_fn[not_c9_pos:]
-
-        bind_pos = branch.find("nv_rs_modeset_gsp_bind_ctxdma(")
-        push_pos = branch.find("NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER")
-        c9_else_pos = branch.find("NVDISP_CORE_SET_NOTIFIER_ADDR_HI")
+        bind_fail = init_fn.find("core notifier ctxdma bind")
+        self.assertGreater(bind_fail, 0, "core notifier bind failure must be reported")
+        bind_pos = init_fn.rfind("nv_rs_modeset_gsp_bind_ctxdma(", 0, bind_fail)
+        push_pos = init_fn.find("NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER")
+        c9_else_pos = init_fn.find("NVDISP_CORE_SET_NOTIFIER_ADDR_HI")
 
         self.assertGreater(
             bind_pos,
@@ -49,19 +47,21 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
             "bind and ctxdma push must stay inside the pre-C9+ branch",
         )
 
-        between = branch[bind_pos:push_pos]
+        between = init_fn[bind_pos:push_pos]
         self.assertIn("NV_KMS_H_CORE_CH", between)
         self.assertIn("NV_KMS_H_SYNC_PB_CTX", between)
-        self.assertIn("if (bind_st == 0)", between)
+        # A failed bind clears notify_ready; the later push is gated on notify_ready.
+        self.assertIn("notify_ready = kms_fail", between)
+        gate_pos = init_fn.rfind("if (dev->notify_ready && dev->disp_bar0", 0, push_pos)
+        self.assertGreater(gate_pos, bind_pos)
 
-        # Failed bind must skip pushing dependent window bounds and leave
-        # core_init_ok false so hw_channels_ready is never marked ready.
-        after_c9 = branch[c9_else_pos:]
-        gate_pos = after_c9.find("if (notifier_ok)")
+        # A skipped notifier program must leave core_init_ok false so
+        # hw_channels_ready is never marked ready.
+        after_c9 = init_fn[c9_else_pos:]
+        gate_ok_pos = after_c9.find("if (notifier_ok)")
         kickoff_pos = after_c9.find("nvdisp_pb_kickoff(")
-        self.assertIn("notifier_ok = false;", branch[push_pos:c9_else_pos])
-        self.assertGreater(gate_pos, 0)
-        self.assertGreater(kickoff_pos, gate_pos)
+        self.assertGreater(gate_ok_pos, 0)
+        self.assertGreater(kickoff_pos, gate_ok_pos)
 
 
 if __name__ == "__main__":

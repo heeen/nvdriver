@@ -64,6 +64,7 @@ HARNESS_PREFIX = r"""
 #include <stdint.h>
 #include <string.h>
 
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
@@ -85,14 +86,29 @@ enum drm_plane_type {
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
 
-struct drm_framebuffer { u32 width, height; };
-struct nv_rs_drm_fb { struct drm_framebuffer base; bool has_unscannable_import; };
+struct drm_mode_object { u32 id; };
+struct drm_framebuffer {
+    struct drm_mode_object base;
+    u32 width, height;
+};
+struct nv_rs_kms_memory { u8 no_scanout; };
+struct nv_rs_gem_object { struct nv_rs_kms_memory *kms_mem; };
+struct nv_rs_drm_fb {
+    struct drm_framebuffer base;
+    struct nv_rs_gem_object *nv_gem;
+    bool has_modifier;
+    bool has_unscannable_import;
+};
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
+#define pr_warn_ratelimited(...) ((void)0)
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
-struct drm_plane { enum drm_plane_type type; };
+struct drm_plane {
+    struct drm_mode_object base;
+    enum drm_plane_type type;
+};
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
@@ -170,7 +186,7 @@ int main(void) {
     /* 5. nv_rs_plane_atomic_check: integer cropped primary plane passes. */
     struct drm_crtc crtc = { 0 };
     struct drm_crtc_state cs = { 0 };
-    struct nv_rs_drm_fb fb = { .base = { 3840, 1080 }, .has_unscannable_import = false };
+    struct nv_rs_drm_fb fb = { .base = { .width = 3840, .height = 1080 }, .has_unscannable_import = false };
     struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,
