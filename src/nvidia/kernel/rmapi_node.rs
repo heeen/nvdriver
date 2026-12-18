@@ -740,7 +740,8 @@ pub(crate) fn bar1_dynamic_unmap(gpu_id: u32, cookie: u64) {
         return;
     }
     if let Some(g) = ga10x_bar1_arena(gpu_id) {
-        g.mem.bar1_dyn_unmap(cookie);
+        // a failed unmap is noted inside and retires its range; the caller's object goes away regardless
+        let _ = g.mem.bar1_dyn_unmap(cookie);
         return;
     }
     unsafe {

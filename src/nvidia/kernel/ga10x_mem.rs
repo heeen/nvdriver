@@ -1088,7 +1088,8 @@ impl Ga10xMem {
         let flags = self.pte(0, false, 0, false, read_only);
         if let Err(rc) = self.bar1_dyn_write(ops.as_slice(), Some(flags)) {
             crate::ga10x_gsp::error(self.regs.0, b"BAR1 arena: map not written (cookie, rc)\0", cookie, rc as u64, 0, 0);
-            self.bar1_dyn_unmap(cookie);
+            // a failed unmap is noted inside and its range retired; the map's own failure is what the caller sees
+            let _ = self.bar1_dyn_unmap(cookie);
             return Err(status::INVALID_STATE);
         }
         Ok(cookie)
@@ -1115,14 +1116,16 @@ impl Ga10xMem {
     }
 
     /// Drops `cookie`'s references; spans nothing else uses go back to sparse and, once the TLB forgot them, to the
-    /// free list. An unmap the TLB did not confirm retires its range for good: stock divergence SD-2.
+    /// free list. An unmap the TLB did not confirm retires its range for good: stock divergence SD-2. Failures are
+    /// noted here; `Err` tells a caller that has to know (the self-check) the range did not go back.
     #[inline(never)]
-    pub fn bar1_dyn_unmap(&mut self, cookie: u64) {
+    pub fn bar1_dyn_unmap(&mut self, cookie: u64) -> Result<(), i32> {
         let begun = self.bar1_dyn.begin_unmap(cookie, &mut self.bar1_dyn_unmap_ops);
         let ops = &self.bar1_dyn_unmap_ops;
         if let Err(st) = begun {
             // Not expected: the ops were reserved when the map was installed. The cookie stays mapped.
             crate::ga10x_gsp::error(self.regs.0, b"BAR1 arena: unmap refused, pages kept (cookie, status)\0", cookie, st.0 as u64, 0, 0);
+            return Err(EIO);
         }
         if matches!(begun, Ok(true)) && !ops.is_empty() {
             if self.bar1_dyn_write(ops.as_slice(), None).is_ok() {
@@ -1138,8 +1141,10 @@ impl Ga10xMem {
                     0,
                     0,
                 );
+                return Err(EIO);
             }
         }
+        Ok(())
     }
 
     /// `op`'s first entry in the arena's page tables (32 per 2 MiB, contiguous).
@@ -1208,8 +1213,8 @@ impl Ga10xMem {
                         b"BAR1 arena check: window->arena, arena->window (want 6a102b1a, 51de0ba1)\0",
                     ));
                 }
-                self.bar1_dyn_unmap(cookie);
-                r
+                // an unmap that did not go back fails the check: round two would test other addresses
+                r.and(self.bar1_dyn_unmap(cookie))
             }
             Err(_) => Err(EIO),
         };
