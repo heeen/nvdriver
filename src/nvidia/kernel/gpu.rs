@@ -1,4 +1,5 @@
 //! PCI probe's Rust-owned preparation state. This is not engine readiness.
+use crate::ffi_status::ffi_status;
 use crate::dma::LinuxDma;
 use core::{
     cell::{Cell, UnsafeCell},
@@ -1372,13 +1373,13 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
 ) -> i32 {
     unsafe {
         if !valid(storage) || bus > 255 || slot > 31 || function > 7 || flags & !1 != 0 {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_set_probe_identity");
         }
         if (*storage).lifetime.load(Ordering::Acquire) & !MANAGED != 1 {
-            return -16;
+            return ffi_status(Err(-16), c"nv_rs_gpu_set_probe_identity");
         }
         if (*storage).pci_identity.is_some() {
-            return -17;
+            return ffi_status(Err(-17), c"nv_rs_gpu_set_probe_identity");
         }
         let id = PciIdentity {
             domain,
@@ -1468,14 +1469,14 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare(
 ) -> i32 {
     unsafe {
         if !valid(info) || !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_prepare");
         }
         match KernelGpu::prepare(pci, ptr::read(info)) {
             Ok(gpu) => {
                 gpu.write_into(storage);
                 0
             }
-            Err(error) => error,
+            Err(error) => ffi_status(Err(error), c"nv_rs_gpu_prepare"),
         }
     }
 }
@@ -1497,15 +1498,15 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
 ) -> i32 {
     unsafe {
         if !valid(info) || !valid(storage) || owner.is_null() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_prepare_owned");
         }
         let (Some(destroy), Some(retry)) = (destroy, retry) else {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_prepare_owned");
         };
         let operation = match (lock, unlock) {
             (Some(lock), Some(unlock)) => Some(Operation { lock, unlock }),
             (None, None) => None,
-            _ => return -22,
+            _ => return ffi_status(Err(-22), c"nv_rs_gpu_prepare_owned"),
         };
         match KernelGpu::prepare(pci, ptr::read(info)) {
             Ok(mut gpu) => {
@@ -1519,7 +1520,7 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
                 gpu.write_into(storage);
                 0
             }
-            Err(error) => error,
+            Err(error) => ffi_status(Err(error), c"nv_rs_gpu_prepare_owned"),
         }
     }
 }
@@ -1532,10 +1533,10 @@ pub unsafe extern "C" fn nv_rs_gpu_prepare_owned(
 pub unsafe extern "C" fn nv_rs_gpu_close(storage: *mut KernelGpu) -> i32 {
     unsafe {
         if !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_close");
         }
         if (*storage).cleanup.is_some() {
-            return -16;
+            return ffi_status(Err(-16), c"nv_rs_gpu_close");
         }
         if let Err(e) = claim_base_close(&*ptr::addr_of!((*storage).lifetime)) {
             return e;
@@ -1563,16 +1564,16 @@ pub unsafe extern "C" fn nv_rs_gpu_set_cleanup(
 ) -> i32 {
     unsafe {
         if !valid(storage) || owner.is_null() {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_set_cleanup");
         }
         let (Some(destroy), Some(retry)) = (destroy, retry) else {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_set_cleanup");
         };
         if (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire) != 1 {
-            return -16;
+            return ffi_status(Err(-16), c"nv_rs_gpu_set_cleanup");
         }
         if (*storage).cleanup.is_some() {
-            return -16;
+            return ffi_status(Err(-16), c"nv_rs_gpu_set_cleanup");
         }
         ptr::write(
             ptr::addr_of_mut!((*storage).cleanup),
@@ -2273,7 +2274,7 @@ unsafe fn sync_durable_gv100_recovery(gpu: *mut KernelGpu) -> bool {
 pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGpu) -> i32 {
     unsafe {
         if !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_retry_gv100_p0_restore");
         }
         if let Some(saved_p0) = (*storage).retained_gv100_p0.get() {
             let mut io = DirectPciRegIo((*storage).pci.as_ptr());
@@ -2315,9 +2316,9 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
             );
         }
         if rem_p0.is_some() || rem_pcie.is_some() {
-            -5
+            ffi_status(Err(-5), c"nv_rs_gpu_retry_gv100_p0_restore")
         } else if rem_volt.is_some() {
-            -11
+            ffi_status(Err(-11), c"nv_rs_gpu_retry_gv100_p0_restore")
         } else {
             0
         }
@@ -2336,7 +2337,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
 pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelGpu) -> i32 {
     unsafe {
         if !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_retry_gp100_hbm_restore");
         }
         let baseline = (&*ptr::addr_of!((*storage).gp100_hbm_baseline)).load(Ordering::Acquire);
         if baseline == 0 {
@@ -2364,7 +2365,7 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
                     baseline,
                 );
             }
-            -5
+            ffi_status(Err(-5), c"nv_rs_gpu_retry_gp100_hbm_restore")
         }
     }
 }
@@ -2383,14 +2384,14 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_begin(
 ) -> i32 {
     unsafe {
         if !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_pm_suspend_begin");
         }
         let Some(pm_action) = PmAction::from_u32(action) else {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_pm_suspend_begin");
         };
         let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
         if state & (REMOVED | CLOSED) != 0 {
-            return -19;
+            return ffi_status(Err(-19), c"nv_rs_gpu_pm_suspend_begin");
         }
         let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
         if !out_gpu_id.is_null() {
@@ -2399,7 +2400,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_suspend_begin(
         match (&*ptr::addr_of!((*storage).pm)).begin_suspend(pm_action, runtime_was_active) {
             Ok(SuspendDecision::Nested) => 0,
             Ok(SuspendDecision::Perform) => 1,
-            Err(errno) => errno,
+            Err(errno) => ffi_status(Err(errno), c"nv_rs_gpu_pm_suspend_begin"),
         }
     }
 }
@@ -2429,11 +2430,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_begin(
 ) -> i32 {
     unsafe {
         if !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_pm_resume_begin");
         }
         let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
         if state & (REMOVED | CLOSED) != 0 {
-            return -19;
+            return ffi_status(Err(-19), c"nv_rs_gpu_pm_resume_begin");
         }
         if !out_gpu_id.is_null() {
             let gpu_id = (*storage).pci_identity.map_or(0, PciIdentity::gpu_id);
@@ -2506,11 +2507,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
 ) -> i32 {
     unsafe {
         if !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_pm_runtime_suspend");
         }
         let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
         if state & (REMOVED | CLOSED) != 0 {
-            return -19;
+            return ffi_status(Err(-19), c"nv_rs_gpu_pm_runtime_suspend");
         }
         let refs = state & REFERENCES;
         let pm = &*ptr::addr_of!((*storage).pm);
@@ -2518,7 +2519,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
         match pm.runtime_suspend(refs, runtime_was_active) {
             Ok(RuntimeSuspendDecision::Noop) => 0,
             Ok(RuntimeSuspendDecision::Perform) => 1,
-            Err(errno) => errno,
+            Err(errno) => ffi_status(Err(errno), c"nv_rs_gpu_pm_runtime_suspend"),
         }
     }
 }
@@ -2539,11 +2540,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume_begin(
 ) -> i32 {
     unsafe {
         if !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_pm_runtime_resume_begin");
         }
         let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
         if state & (REMOVED | CLOSED) != 0 {
-            return -19;
+            return ffi_status(Err(-19), c"nv_rs_gpu_pm_runtime_resume_begin");
         }
         let pm = &*ptr::addr_of!((*storage).pm);
         let from_system = pm.flags() & PM_FLAG_RESUME_FAILED != 0;
@@ -2597,11 +2598,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_resume(
 ) -> i32 {
     unsafe {
         if !valid(storage) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_gpu_pm_runtime_resume");
         }
         let state = (&*ptr::addr_of!((*storage).lifetime)).load(Ordering::Acquire);
         if state & (REMOVED | CLOSED) != 0 {
-            return -19;
+            return ffi_status(Err(-19), c"nv_rs_gpu_pm_runtime_resume");
         }
         match (&*ptr::addr_of!((*storage).pm)).runtime_resume() {
             RuntimeResumeDecision::Noop => {

@@ -110,6 +110,25 @@ static void dma_free_coherent(struct device *d, size_t n, void *p, dma_addr_t a)
     (void)d; (void)n; assert((uintptr_t)p == a); release(p);
 }
 #define dma_wmb() (check_prefix(), ++published)
+/* the retired-image list (release after a reset); not exercised here */
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(n) struct list_head n = { &(n), &(n) }
+#define DEFINE_MUTEX(n) int n
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+static void list_add_tail(struct list_head *e, struct list_head *h) {
+    e->prev = h->prev; e->next = h; h->prev->next = e; h->prev = e;
+}
+static void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; }
+#define list_entry(p, T, m) ((T *)((char *)(p) - offsetof(T, m)))
+#define list_for_each_entry_safe(pos, n, head, m) \
+    for (pos = list_entry((head)->next, __typeof__(*pos), m), \
+         n = list_entry(pos->m.next, __typeof__(*pos), m); \
+         &pos->m != (head); pos = n, n = list_entry(n->m.next, __typeof__(*n), m))
+#define get_device(d) (d)
+#define put_device(d) ((void)(d))
+#define __module_get(m) ((void)0)
+#define module_put(m) ((void)0)
 """
 MAIN = r"""
 #undef memcpy

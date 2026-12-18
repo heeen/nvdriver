@@ -120,6 +120,8 @@ pub mod gsp_pointer_controls;
 pub mod gsp_resource_profile;
 pub mod gsp_rpc;
 pub mod gsp_rpc_codec;
+pub mod rpc_abi_gen;
+pub mod rpc_layout;
 pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;

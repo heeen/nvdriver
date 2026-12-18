@@ -1,6 +1,8 @@
 #[path = "../../src/nvidia/kernel/clock.rs"]
 #[allow(dead_code)]
 mod clock;
+#[path = "../../src/nvidia/kernel/ffi_status.rs"]
+mod ffi_status;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 #[allow(dead_code)]
 mod dma;

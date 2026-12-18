@@ -15,9 +15,11 @@ brace blocks are tracked.  Rules:
   R2  (void) cast of an RM status helper (`*_status`, `kms_rm_*`, `nv_rs_rmapi_*`,
       `*_rm_control`, `*_rm_free*`).
   R3  a function whose whole body is `(void)x(...);` (a status-discarding wrapper).
-  R4  (warning; fatal with --strict) a Rust `nv_rs_*` FFI export returning i32 with a
-      literal negative errno not routed through `ffi_status(` (a block or match passed
-      to it is routed; an early `return` inside one is not).
+  R4  (warning; fatal with --strict) a Rust `nv_rs_*` FFI export returning i32 that hands
+      back an error status not routed through `ffi_status(`: a literal negative errno, a
+      named errno constant (`EINVAL`, `-EIO`, `nvkms::EINVAL`), or a Result's error passed
+      through unchanged (`Err(e) => e`, `map_or_else(|e| e, ..)`, `unwrap_or_else(|e| e)`).
+      A block or match passed to ffi_status is routed; an early `return` inside one is not.
 A comment (not a string) `silent-ok: <reason>` on the finding's line or the line
 before suppresses one finding.  Usage: check_silent_errors.py [--strict] [--baseline F] [--write-baseline F] [paths...]
 """
@@ -32,7 +34,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 C_GLOBS = ("kernel-open/nvidia/*.c", "kernel-open/nvidia-modeset/*.c", "kernel-open/nvidia-drm/*.c")
-RS_GLOBS = ("src/nvidia/kernel/*.rs",)
+RS_GLOBS = ("src/nvidia/kernel/**/*.rs",)
 EXCLUDE = {"kernel-open/nvidia/nv_rs_trace.c"}  # the reporting implementation itself
 FATAL = {"R1", "R2", "R3"}
 
@@ -508,6 +510,11 @@ EXPORT_RE = re.compile(
     r"#\[(?:unsafe\()?no_mangle\)?\]\s*(?:#\[[^\]]*\]\s*)*pub\s+(?:unsafe\s+)?extern\s+\"[^\"]*\"\s+fn\s+"
     r"(nv_rs_\w+)\s*(?:<[^>]*>\s*)?\(")
 NEG_LITERAL_RE = re.compile(r"(?:\breturn\s+|=>\s*|\{\s*|^\s*)-\s*\d+\b(?!\s*[-+*/%.])", re.M)
+NAMED_ERRNO_RE = re.compile(
+    r"(?:\breturn\s+|=>\s*|\{\s*|^\s*)-?\s*(?:\w+::)*E[A-Z][A-Z0-9]+\b(?!\s*[-+*/%.(\[{]|\s*::)", re.M)
+ERR_PASS_RE = re.compile(
+    r"\bErr\s*\(\s*(\w+)\s*\)\s*=>\s*(?:\{\s*)?(?:return\s+)?\1\b(?!\s*[-+*/%.(\[]|\s*::)"
+    r"|\b(?:map_or_else|unwrap_or_else)\s*\(\s*\|\s*(\w+)\s*\|\s*\2\s*[,)]")
 
 
 def scan_rust(path, src):
@@ -520,12 +527,14 @@ def scan_rust(path, src):
         if not tail:
             continue
         body_open = tail.end() - 1
-        for n in NEG_LITERAL_RE.finditer(code, body_open + 1, braces[body_open]):
-            ln = code.count("\n", 0, n.end()) + 1
-            # A block or match result passed to ffi_status is routed; an early return in it is not.
-            across = (None, -1) if n.group(0).startswith("return") else (brace_back, body_open)
-            if not inside_call(code, paren_back, n.end(), "ffi_status", *across):
-                findings.append((ln, "R4", f"{m.group(1)} returns a literal errno not through ffi_status()"))
+        for rx, what in ((NEG_LITERAL_RE, "a literal errno"), (NAMED_ERRNO_RE, "a named errno"),
+                         (ERR_PASS_RE, "a Result's error")):
+            for n in rx.finditer(code, body_open + 1, braces[body_open]):
+                ln = code.count("\n", 0, n.end()) + 1
+                # A block or match result passed to ffi_status is routed; an early return in it is not.
+                across = (None, -1) if n.group(0).lstrip().startswith("return") else (brace_back, body_open)
+                if not inside_call(code, paren_back, n.end(), "ffi_status", *across):
+                    findings.append((ln, "R4", f"{m.group(1)} returns {what} not through ffi_status()"))
     return findings
 
 

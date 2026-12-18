@@ -6794,11 +6794,13 @@ EXPORT_SYMBOL(nv_rs_rmapi_register_kms_pages);
 int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
-                                     u64 *out_pin_token);
+                                     u64 *out_pin_token,
+                                     bool allow_uncached, u8 *out_uncached);
 int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
-                                     u64 *out_pin_token)
+                                     u64 *out_pin_token,
+                                     bool allow_uncached, u8 *out_uncached)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct page **pages;
@@ -6823,10 +6825,15 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
         ret = -ENOENT;
         goto out_unlock;
     }
-    if (alloc->external_dma || alloc->coherent_cpu || alloc->kernel_uc || !alloc->writable) {
+    /* An uncached kernel mapping is only consistent when the linear map itself was made
+     * uncached; pinned user pages keep a cached linear map whatever their user mappings are. */
+    if (alloc->external_dma || alloc->coherent_cpu || !alloc->writable ||
+        (alloc->kernel_uc && (!allow_uncached || alloc->user_pinned))) {
         ret = -EOPNOTSUPP;
         goto out_unlock;
     }
+    if (out_uncached)
+        *out_uncached = alloc->kernel_uc;
     if (alloc->count < (u64)nr_pages) {
         ret = -EINVAL;
         goto out_unlock;
@@ -10572,6 +10579,7 @@ static bool nv_rs_rmapi_dyn_bar1_admitted(int gpu, unsigned int generation)
  */
 void nv_rs_rmapi_note_kernel_status(u32 escape, u32 id, u32 status)
 {
+    nv_rs_trace_rm_op(0, escape, id, status, 0);
     static struct { u32 escape, id, status; } seen[128];
     static unsigned int seen_count;
     static DEFINE_SPINLOCK(seen_lock);

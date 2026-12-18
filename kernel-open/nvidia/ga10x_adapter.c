@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/namei.h>
 #include <linux/pci.h>
+#include <linux/sched/signal.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
@@ -271,8 +272,9 @@ void nv_rs_ga10x_text(struct nv_rs_pci *pci, const char *what, u32 a, u32 b, u32
 
     if (!text)
         len = 0;
+    /* ratelimited: a display exception repeats per update (120/s with a moving cursor) */
     if (dev)
-        dev_err(dev, "ga10x: %s %u %u %u: %.*s\n", what ? what : "", a, b, c,
+        dev_err_ratelimited(dev, "ga10x: %s %u %u %u: %.*s\n", what ? what : "", a, b, c,
                 (int)min_t(u32, len, 256), text ? (const char *)text : "");
 }
 
@@ -353,6 +355,13 @@ int nv_rs_ga10x_bar_resources(struct nv_rs_pci *pci, struct nv_rs_bar_resources 
     if (out->mapped_bar0[0] != out->bars[0].start || out->mapped_bar0[1] != out->bars[0].bytes)
         return -EIO;
     return nv_rs_pci_is_removed(pci) ? -ENODEV : 0;
+}
+
+/* lets a waiting GSP RPC give up when its caller was SIGKILLed */
+bool nv_rs_os_fatal_signal_pending(void);
+bool nv_rs_os_fatal_signal_pending(void)
+{
+    return fatal_signal_pending(current);
 }
 
 struct nv_rs_ga10x_pci_info {

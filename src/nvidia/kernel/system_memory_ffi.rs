@@ -1,5 +1,6 @@
 //! Copied-kernel-buffer FFI; no userspace address is dereferenced here.
 //! C owns storage and serializes calls with registry/removal and RM operations.
+use crate::ffi_status::ffi_status;
 use crate::{
     gpu::{GpuLease, KernelGpu},
     system_memory::{GpuLifetime, KernelSystemMemory},
@@ -107,19 +108,19 @@ pub unsafe extern "C" fn nv_rs_sysmem_prepare(
 ) -> i32 {
     unsafe {
         if !valid(config) || !valid(storage) || !valid(initialized) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_sysmem_prepare");
         }
         ptr::write(initialized, 0);
         let c = ptr::read(config);
         if c.flags & !15 != 0 || c.reserved != 0 || !(32..=64).contains(&c.dma_bits) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_sysmem_prepare");
         }
         let lease = match GpuLease::acquire_pinned(gpu) {
             Ok(lease) => lease,
-            Err(error) => return error,
+            Err(error) => return ffi_status(Err(error), c"nv_rs_sysmem_prepare"),
         };
         if !lease.matches_pci(pci) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_sysmem_prepare");
         }
         let policy = Policy {
             ready: false,

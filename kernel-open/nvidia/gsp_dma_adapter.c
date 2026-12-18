@@ -2,7 +2,10 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <linux/list.h>
 #include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -32,7 +35,12 @@ struct nv_rs_gsp_radix3 {
 	size_t num_lvl1;
 	void *lvl0_cpu;
 	dma_addr_t lvl0_dma;
+	/* Abandoned: on nv_rs_gsp_radix3_retired with a reference to `dev` and a module pin. */
+	struct list_head retired;
 };
+
+static LIST_HEAD(nv_rs_gsp_radix3_retired);
+static DEFINE_MUTEX(nv_rs_gsp_radix3_retired_lock);
 
 void nv_rs_gsp_radix3_free(void *handle)
 {
@@ -83,7 +91,34 @@ void nv_rs_gsp_radix3_abandon_pci(void *handle)
 	if (r->pci) {
 		nv_rs_pci_put(r->pci);
 		r->pci = NULL;
+		/* kept findable for a release after the device was reset; like a retired DMA
+		 * context it pins the module, since nothing else would ever free it */
+		get_device(r->dev);
+		__module_get(THIS_MODULE);
+		mutex_lock(&nv_rs_gsp_radix3_retired_lock);
+		list_add_tail(&r->retired, &nv_rs_gsp_radix3_retired);
+		mutex_unlock(&nv_rs_gsp_radix3_retired_lock);
 	}
+}
+
+/* After a reset of `dev`: free the images abandoned on it. Returns how many. */
+unsigned int nv_rs_gsp_radix3_release_retired(struct device *dev)
+{
+	struct nv_rs_gsp_radix3 *r, *next;
+	unsigned int n = 0;
+
+	mutex_lock(&nv_rs_gsp_radix3_retired_lock);
+	list_for_each_entry_safe(r, next, &nv_rs_gsp_radix3_retired, retired) {
+		if (r->dev != dev)
+			continue;
+		list_del(&r->retired);
+		nv_rs_gsp_radix3_free(r);
+		put_device(dev);
+		module_put(THIS_MODULE);
+		n++;
+	}
+	mutex_unlock(&nv_rs_gsp_radix3_retired_lock);
+	return n;
 }
 
 int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,

@@ -102,6 +102,7 @@ typedef int32_t s32;
 enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_SET_VALUE };
 static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
 { (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
+#define kms_fail(rc, fmt, ...) (rc)
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_rm_kernel_cb_ex {
@@ -150,6 +151,10 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     memcpy(last_ctrl_words, params, size <= sizeof(last_ctrl_words) ? size : sizeof(last_ctrl_words));
     if (cmd == NV_SEMSURF_CMD_SET_VALUE && next_ctrl_rc == 0U && last_ctrl_words[0] < 8ULL)
         rm_slots[last_ctrl_words[0]] = last_ctrl_words[1];
+    /* Auto-update REGISTER_WAITER (pCallback NULL): newValue is words[2]. */
+    if (cmd == NV_SEMSURF_CMD_REGISTER_WAITER && next_ctrl_rc == 0U &&
+        last_ctrl_words[3] == 0ULL && last_ctrl_words[0] < 8ULL)
+        rm_slots[last_ctrl_words[0]] = last_ctrl_words[2];
     return next_ctrl_rc;
 }
 
@@ -225,13 +230,14 @@ int main(void)
     kcb->func(kcb->arg, NULL, 0, 0, 0);
     assert(cb_fired == 2 && cb_ctx_seen == (void *)0x9999);
 
-    /* 5. SET_VALUE (0x00da0004) forwards to RM, kms_semsurf_read reads RM backing,
-     *    and BUSY_RETRY maps to -EAGAIN. */
+    /* 5. Auto-update REGISTER_WAITER (0x00da0003, callback NULL) forwards to RM,
+     *    kms_semsurf_read reads RM backing, and BUSY_RETRY maps to -EAGAIN. */
     next_ctrl_rc = 0U;
     next_read_rc = 0;
-    assert(kms_semsurf_signal(ss, 2, 100) == 0);
-    assert(last_ctrl_cmd == NV_SEMSURF_CMD_SET_VALUE && last_ctrl_size == 16U);
-    assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL);
+    assert(kms_semsurf_signal(ss, 2, 100, 100) == 0);
+    assert(last_ctrl_cmd == NV_SEMSURF_CMD_REGISTER_WAITER && last_ctrl_size == 32U);
+    assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL &&
+           last_ctrl_words[2] == 100ULL && last_ctrl_words[3] == 0ULL);
     u64 v = 1;
     assert(kms_semsurf_read(ss, 2, &v) == 0 && v == 100ULL);
     assert(kms_semsurf_read(ss, 0, &v) == 0 && v == 0ULL);
@@ -243,14 +249,14 @@ int main(void)
     assert(kms_semsurf_read(ss, 2, &v) == -EAGAIN);
     next_read_rc = 0;
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
-    assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
+    assert(kms_semsurf_signal(ss, 2, 101, 101) == -EAGAIN);
 
     /* 5b. Non-RM local surface continues to use ss->values directly. */
     struct nv_rs_kms_semsurf *local = kzalloc(sizeof(*local), GFP_KERNEL);
     local->values = calloc(2, sizeof(u64));
     local->count = 2;
     INIT_LIST_HEAD(&local->waiters);
-    assert(kms_semsurf_signal(local, 1, 55) == 0);
+    assert(kms_semsurf_signal(local, 1, 0, 55) == 0);
     assert(kms_semsurf_read(local, 1, &v) == 0 && v == 55ULL);
     assert(kms_semsurf_read(local, 2, &v) == -EINVAL);
     kms_semsurf_destroy(&dev, local);

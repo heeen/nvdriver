@@ -44,6 +44,7 @@ unsafe extern "C" {
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
+    fn nv_rs_os_fatal_signal_pending() -> bool;
     fn nv_rs_clock_monotonic_ns() -> u64;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
@@ -149,6 +150,7 @@ pub(crate) const ENODEV: i32 = -19;
 pub(crate) const EINVAL: i32 = -22;
 pub(crate) const ENOSPC: i32 = -28;
 pub(crate) const EOPNOTSUPP: i32 = -95;
+pub(crate) const EINTR: i32 = -4;
 pub(crate) const ETIMEDOUT: i32 = -110;
 pub(crate) const EREMOTEIO: i32 = -121;
 
@@ -169,6 +171,11 @@ const QUEUE_BYTES: u64 = 0x4_0000;
 const RADIX3_L2_PAGES: u64 = 512;
 const VBIOS_BYTES: usize = 0x10_0000;
 const RPC_TIMEOUT_MS: u64 = 10_000;
+/// `RPC_TIMEOUT_GPU_RESET_THRESHOLD` (objrpc.h): this many back-to-back RPC timeouts and stock
+/// `_kgspRpcRecvPoll` sets `bFatalError`, after which `_kgspRpcSanityCheck` fails every RPC at once.
+const RPC_TIMEOUTS_FATAL: u32 = 3;
+/// Longest single sleep of a waiting RPC, so a pending SIGKILL ends the wait (our addition, not stock).
+const RPC_SIGNAL_POLL_US: u64 = 10_000;
 const INIT_DONE_TIMEOUT_MS: u64 = 15_000;
 
 // ---- GMCAPI GSP-RM, 615.71.09 and later (module parameter `ga10x_gsp_rm=<release>`, AD10x and TU10x/TU11x, boot and unload only) ----
@@ -202,10 +209,13 @@ const LOGS_TU: [&[u8]; 2] = [b"LOGINIT", b"LOGRM"];
 const LOGS_580: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
 /// Host copy of each LibOS log ring, as many GSP rings long: one 64 KiB LOGRM ring holds about one modeset
 /// burst, so the records are copied out at stock's `kgspDumpGspLogs` points (the RPC wait loop, event drains).
-/// shortcut: fixed 128 rings (8 MiB per ring), make it a module parameter if that proves too small or large.
-/// Stock divergence SD-13 (stock decodes into the RM log).
+/// shortcut: a fixed 128 rings of each log (8 MiB of a 64 KiB ring, 0.5 MiB of a 4 KiB one), make it a module
+/// parameter if that proves too small or large. Stock divergence SD-13 (stock decodes into the RM log).
 const LOG_MIRROR_RINGS: u64 = 128;
-const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 8) as usize;
+/// The host copy of a log ring of `ring_bytes` (its put qword, then `LOG_MIRROR_RINGS` rings of qwords).
+const fn log_mirror_bytes(ring_bytes: u64) -> usize {
+    (LOG_MIRROR_RINGS * (ring_bytes - 8) + 8) as usize
+}
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
@@ -820,6 +830,8 @@ pub(crate) struct Ga10xGsp {
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
     seq_mismatch: u32,
+    /// RPC timeouts since the last answered RPC (stock `pRpc->timeoutCount`).
+    timeouts_in_a_row: u32,
     pub boot_id: nv_rs_core::gpu::chip_arch::BootId,
     pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
     /// True when `NV_FUSE_STATUS_OPT_DISPLAY` (`0x21c04` Turing / `0x820c04` Ampere+) reports
@@ -1051,9 +1063,10 @@ impl Ga10xGsp {
             // SAFETY: the mapping is `bytes` long and 8-byte aligned (page-aligned DMA allocation); GSP writes it
             // concurrently, so `put` is read volatile and the slots only after a `dma_rmb` (`sync_cpu_shared`).
             let read_put = || unsafe { u64::from_le(core::ptr::read_volatile(cpu.cast::<u64>())) };
-            // SAFETY: as above; the mirror is a live `LOG_MIRROR_BYTES` allocation only this GPU's lock reaches.
+            let mirror_bytes = log_mirror_bytes(self.log_ring_bytes(i));
+            // SAFETY: as above; the mirror is a live `mirror_bytes` allocation only this GPU's lock reaches.
             let (ring, mirror) = unsafe {
-                (core::slice::from_raw_parts(cpu.cast_const(), bytes), core::slice::from_raw_parts_mut(m, LOG_MIRROR_BYTES))
+                (core::slice::from_raw_parts(cpu.cast_const(), bytes), core::slice::from_raw_parts_mut(m, mirror_bytes))
             };
             let put = read_put();
             let mut seen = self.log_seen[i];
@@ -1106,7 +1119,8 @@ impl Ga10xGsp {
             };
             let log = &self.logs[i];
             let ring: &[u8] = if !self.log_mirror[i].is_null() {
-                unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), LOG_MIRROR_BYTES) }
+                let bytes = log_mirror_bytes(self.log_ring_bytes(i));
+                unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), bytes) }
             } else if log.live
                 // SAFETY: the ring is live (mapped) for the rest of this call, which holds `&mut self`.
                 && let Ok((cpu, bytes)) = (unsafe { self.dma.shared_cpu_ptr(&log.backing, &log.mapping) })
@@ -1135,6 +1149,15 @@ impl Ga10xGsp {
             }
         }
         done
+    }
+
+    /// The size of log ring `i`: its region of the GMCAPI profile's LibOS version, else the 580 rings' 64 KiB.
+    fn log_ring_bytes(&self, i: usize) -> u64 {
+        if self.gmc {
+            self.logs_gmc().get(i).map_or(fw::LIBOS_LOG_BYTES, |l| l.1)
+        } else {
+            fw::LIBOS_LOG_BYTES
+        }
     }
 
     // ---- Turing falcons (580.178.04 kernel_falcon_tu102.c, kernel_gsp_falcon_tu102.c, kernel_gsp_booter_tu102.c) ----
@@ -2035,6 +2058,11 @@ impl Ga10xGsp {
             };
             for (i, (name, size)) in self.logs_gmc().iter().enumerate() {
                 self.logs[i].alloc_into(&mut self.dma, *size)?;
+                // same host mirror as the 580 path: debugfs gsp_logs outlives a failed GMCAPI boot
+                if self.log_mirror[i].is_null() {
+                    self.log_mirror[i] = alloc_zeroed(log_mirror_bytes(*size));
+                }
+                self.log_seen[i] = 0;
                 let log_dma = self.logs[i].addr();
                 fw::write_libos_arg(args, i, fw::libos_id8(name), log_dma, *size)
                     .map_err(fw_errno)?;
@@ -2053,7 +2081,7 @@ impl Ga10xGsp {
             self.logs[i].alloc_into(&mut self.dma, fw::LIBOS_LOG_BYTES)?;
             // a mirror that cannot be had leaves debugfs serving the live ring
             if self.log_mirror[i].is_null() {
-                self.log_mirror[i] = alloc_zeroed(LOG_MIRROR_BYTES);
+                self.log_mirror[i] = alloc_zeroed(log_mirror_bytes(fw::LIBOS_LOG_BYTES));
             }
             self.log_seen[i] = 0;
             let log_dma = self.logs[i].addr();
@@ -2548,8 +2576,26 @@ impl Ga10xGsp {
                 );
                 self.dump(b"rpc timeout regs\0");
                 self.mark_stale(function, seq);
+                self.timeouts_in_a_row += 1;
+                // stock: bFatalError on the third back-to-back timeout, or at once once GSP-RM's core is gone
+                let core_active = self.riscv_active();
+                if self.timeouts_in_a_row >= RPC_TIMEOUTS_FATAL || !core_active {
+                    self.error(
+                        b"GSP-RM unresponsive: transport stopped, every RPC now fails at once; GPU needs a reset (timeouts in a row, RISC-V active)\0",
+                        u64::from(self.timeouts_in_a_row),
+                        u64::from(core_active),
+                        0,
+                        0,
+                    );
+                    self.running = false;
+                }
                 return Err(ETIMEDOUT);
             }
+            if unsafe { nv_rs_os_fatal_signal_pending() } {
+                self.mark_stale(function, seq);
+                return Err(EINTR);
+            }
+            let left = left.min(RPC_SIGNAL_POLL_US);
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
             match self.posted_room_for_read(function, seq, left) {
                 Ok(true) => {}
@@ -2592,6 +2638,7 @@ impl Ga10xGsp {
                     &mut rx[..c],
                     &elem[fw::RPC_HEADER_BYTES..fw::RPC_HEADER_BYTES + c],
                 );
+                self.timeouts_in_a_row = 0;
                 return Ok((m.result, n));
             }
             if self.take_stale(m.function, m.sequence) {
@@ -5647,8 +5694,10 @@ impl Ga10xGsp {
     /// (`NV_PFALCON_FALCON_DEBUGINFO`, signature 0xdead in bits 15:0 when a crash report exists) and the four
     /// falcon scratch groups it points into (`kcrashcatEngineGetScratchOffsets_TU102`), the put pointer and first
     /// words of every LibOS log buffer, and the first 32 entry words of LOGINIT, LOGROOT and LOGKRNL.
+    /// Host mirrors are filled first so debugfs `gsp_logs` still has the rings after a retained teardown.
     #[inline(never)]
     fn dump_gmc(&mut self) {
+        self.drain_logs();
         self.error(
             b"gmc: GSP mailbox0, mailbox1, DEBUGINFO (CrashCat WFL0), RISC-V CPUCTL\0",
             u64::from(self.frd(GSP, 0x040)),

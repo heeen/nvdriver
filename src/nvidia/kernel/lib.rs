@@ -27,6 +27,7 @@ mod fault_ring;
 #[allow(dead_code)]
 mod fault_thread;
 #[allow(dead_code)]
+mod ffi_status;
 mod fifo;
 mod fifo_bringup;
 #[allow(dead_code)]
@@ -149,6 +150,7 @@ mod uvm_node;
 mod vram;
 #[allow(dead_code)]
 mod wpr_shadow;
+use crate::ffi_status::ffi_status;
 use core::{mem, ptr, slice};
 use protocol::{Device, File};
 #[cfg(not(feature = "host"))]
@@ -194,7 +196,7 @@ fn valid<T>(p: *mut T) -> bool {
 pub unsafe extern "C" fn nv_rs_device_init(p: *mut Device) -> i32 {
     unsafe {
         if !valid(p) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_device_init");
         }
         // Device is an EventTable made of zero-valid numeric/bool fields. Do not add
         // non-zero-valid variants here without changing this in-place initialization.
@@ -208,7 +210,7 @@ pub unsafe extern "C" fn nv_rs_device_init(p: *mut Device) -> i32 {
 pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
     unsafe {
         if !valid(d) || !valid(f) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_file_open");
         }
         match (&mut *d).open_handle() {
             Ok(handle) => {
@@ -222,7 +224,7 @@ pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
                 ptr::write(ptr::addr_of_mut!((*f).handle), Some(handle));
                 0
             }
-            Err(e) => e,
+            Err(e) => ffi_status(Err(e), c"nv_rs_file_open"),
         }
     }
 }
@@ -230,7 +232,7 @@ pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
 pub unsafe extern "C" fn nv_rs_file_close(d: *mut Device, f: *mut File) -> i32 {
     unsafe {
         if !valid(d) || !valid(f) {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_file_close");
         }
         (&mut *d).close(&mut *f)
     }
@@ -245,7 +247,7 @@ pub unsafe extern "C" fn nv_rs_ioctl(
 ) -> i32 {
     unsafe {
         if !valid(d) || !valid(f) || data.is_null() || length > protocol::OUTER_MAX {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_ioctl");
         }
         (&mut *d).ioctl(&mut *f, command, slice::from_raw_parts_mut(data, length))
     }
@@ -254,22 +256,22 @@ pub unsafe extern "C" fn nv_rs_ioctl(
 pub extern "C" fn nv_rs_event_selftest() -> i32 {
     use nv_rs_core::events::{EventError, EventTable};
     let mut t = EventTable::<2, 1>::new();
-    let Ok(f) = t.open_file() else { return -22 };
+    let Ok(f) = t.open_file() else { return ffi_status(Err(-22), c"nv_rs_event_selftest") };
     let Ok(e) = t.allocate(f, 7, 9) else {
-        return -22;
+        return ffi_status(Err(-22), c"nv_rs_event_selftest");
     };
-    let Ok(p) = t.begin_post(e) else { return -22 };
+    let Ok(p) = t.begin_post(e) else { return ffi_status(Err(-22), c"nv_rs_event_selftest") };
     if t.close_file(f) != Err(EventError::Busy) {
-        return -22;
+        return ffi_status(Err(-22), c"nv_rs_event_selftest");
     }
     if t.finish_post(p).is_err() {
-        return -22;
+        return ffi_status(Err(-22), c"nv_rs_event_selftest");
     }
     if t.event_state(e) != Err(EventError::Stale) {
-        return -22;
+        return ffi_status(Err(-22), c"nv_rs_event_selftest");
     }
     if t.close_file(f).is_err() {
-        return -22;
+        return ffi_status(Err(-22), c"nv_rs_event_selftest");
     }
     0
 }
@@ -283,7 +285,7 @@ pub unsafe extern "C" fn nv_rs_nested_plan(
 ) -> i32 {
     unsafe {
         if data.is_null() || !valid(pointer) || !valid(size) || length > protocol::OUTER_MAX {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_nested_plan");
         }
         match protocol::nested_plan(command, slice::from_raw_parts(data, length)) {
             Ok((address, bytes)) => {
@@ -291,7 +293,7 @@ pub unsafe extern "C" fn nv_rs_nested_plan(
                 ptr::write(size, bytes);
                 0
             }
-            Err(e) => e,
+            Err(e) => ffi_status(Err(e), c"nv_rs_nested_plan"),
         }
     }
 }
@@ -312,13 +314,13 @@ pub unsafe extern "C" fn nv_rs_rm_ioctl(
             || length > protocol::OUTER_MAX
             || nested_length > isize::MAX as usize
         {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_rm_ioctl");
         }
         let params = if nested_length == 0 {
             None
         } else {
             if nested.is_null() {
-                return -22;
+                return ffi_status(Err(-22), c"nv_rs_rm_ioctl");
             }
             Some(slice::from_raw_parts_mut(nested, nested_length))
         };
@@ -340,7 +342,7 @@ pub unsafe extern "C" fn nv_rs_rm_preflight(
 ) -> i32 {
     unsafe {
         if !valid(d) || !valid(f) || data.is_null() || length > protocol::OUTER_MAX {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_rm_preflight");
         }
         (&mut *d).rm_preflight(&mut *f, command, slice::from_raw_parts_mut(data, length))
     }
@@ -354,7 +356,7 @@ pub unsafe extern "C" fn nv_rs_nested_copy_error(
 ) -> i32 {
     unsafe {
         if data.is_null() || length > protocol::OUTER_MAX {
-            return -22;
+            return ffi_status(Err(-22), c"nv_rs_nested_copy_error");
         }
         protocol::nested_copy_error(command, slice::from_raw_parts_mut(data, length), output)
     }
@@ -383,13 +385,13 @@ pub extern "C" fn nv_rs_software_manager_init() -> i32 {
             software_manager::initialize(hypervisor_type)
         })
         .and_then(|()| runtime_threads::initialize())
-        .map_or_else(|error| error, |()| 0)
+        .map_or_else(|error| ffi_status(Err(error), c"nv_rs_software_manager_init"), |()| 0)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_software_manager_shutdown() -> i32 {
     runtime_threads::shutdown()
         .and_then(|()| software_manager::shutdown())
-        .map_or_else(|error| error, |()| 0)
+        .map_or_else(|error| ffi_status(Err(error), c"nv_rs_software_manager_shutdown"), |()| 0)
 }
 /// # Safety
 /// Caller owns a live managed GPU base and invokes the actual software adapter
@@ -400,11 +402,11 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
     unsafe {
         let lease = match gpu::GpuLease::acquire_pinned(storage) {
             Ok(lease) => lease,
-            Err(error) => return error,
+            Err(error) => return ffi_status(Err(error), c"nv_rs_gpu_software_prepare"),
         };
         let mut guard = match lease.lock_register_io() {
             Ok(guard) => guard,
-            Err(error) => return error,
+            Err(error) => return ffi_status(Err(error), c"nv_rs_gpu_software_prepare"),
         };
         guard
             .with_power(|guard| {
@@ -416,7 +418,7 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
                 )
             })
             .and_then(|result| result)
-            .map_or_else(|error| error, |()| 0)
+            .map_or_else(|error| ffi_status(Err(error), c"nv_rs_gpu_software_prepare"), |()| 0)
     }
 }
 
@@ -434,6 +436,21 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = (gpu_id, out);
+        ffi_status(Err(-19), c"nv_rs_ga10x_hwmon_poll")
+    }
+}
+
+/// Reads the GSP-RM LibOS log stream of an active GA10x+ GPU for debugfs (`gsp_log_adapter.c`).
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize) -> isize {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::gsp_log_read(gpu_id, off, dst, len)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, off, dst, len);
         -19
     }
 }
@@ -469,7 +486,7 @@ pub extern "C" fn nv_rs_ga10x_set_power_source(
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = (gpu_id, on_battery, out_aux_state, out_has_aux);
-        -19
+        ffi_status(Err(-19), c"nv_rs_ga10x_set_power_source")
     }
 }
 
@@ -489,6 +506,6 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
-        -19
+        ffi_status(Err(-19), c"nv_rs_ga10x_set_aux_power_state")
     }
 }

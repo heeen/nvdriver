@@ -28,3 +28,10 @@ void nv_rs_trace_fail(const char *module, const char *func, s64 value, u32 budge
 	trace_fail(module, func, value, budget_ms);
 }
 EXPORT_SYMBOL(nv_rs_trace_fail);
+
+/* ffi_status() (src/nvidia/kernel/ffi_status.rs): a Rust export returning a failure status. */
+void nv_rs_ffi_fail(const char *what, s32 status)
+{
+	pr_warn_ratelimited("nvidia_rs: %s: status %d (0x%x)\n", what, status, status);
+	trace_fail("nvidia_rs", what, status, 0);
+}

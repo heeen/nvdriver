@@ -116,6 +116,7 @@ for t in device_software software_manager timeout_runtime pf_software dma_bridge
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_unit sh tools/test_kernel_unit.sh
 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
+step test_kms_lut python3 tests/modeset/test_kms_lut.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
 step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
@@ -129,7 +130,7 @@ step qualification_cargo python3 tests/offline/test_qualification_cargo.py
 step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
-step silent_errors sh -c 'python3 tests/silent-errors/test_check_silent_errors.py && python3 tools/check_silent_errors.py'
+step silent_errors sh -c 'python3 tests/silent-errors/test_check_silent_errors.py && python3 tools/check_silent_errors.py --strict'
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen

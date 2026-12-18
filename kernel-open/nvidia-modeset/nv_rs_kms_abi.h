@@ -272,6 +272,9 @@ struct nv_rs_kms_ops {
 				    struct module *release_owner);
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
+	/* Gives vidmem a BAR1 address (`bar1_phys`, maybe an arena `bar1_cookie`) before a
+	 * CPU mapping; 0 when it has one. */
+	int (*map_bar1)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
@@ -294,7 +297,10 @@ struct nv_rs_kms_ops {
 				struct nv_rs_kms_semsurf *ss);
 	/* 0 and *value, or a negative errno when the value could not be read. */
 	int (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index, u64 *value);
-	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
+	/* Stock nvKmsKapiRegisterSemaphoreSurfaceCallback without a callback: set index to
+	 * new_value once it has reached wait_value (at once if it already has). */
+	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 wait_value,
+			      u64 new_value);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,
 				       u64 index, u64 wait_value,
 				       nv_rs_kms_semsurf_cb_t cb, void *ctx,

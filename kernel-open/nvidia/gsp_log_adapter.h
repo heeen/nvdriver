@@ -11,4 +11,8 @@ struct pci_dev;
 void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id);
 void nv_rs_gsp_log_unregister(struct pci_dev *pdev);
 
+/* The nvidia_rs debugfs root (per-GPU dirs, release_retained), created at module init. */
+void nv_rs_debugfs_init(void);
+void nv_rs_debugfs_exit(void);
+
 #endif

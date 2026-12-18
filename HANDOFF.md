@@ -4,6 +4,192 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-000000. Live trial: TU104 on GSP-RM 620.73.04 (nvd-0ri, 2026-12-16)
+
+- Build: worktree /home/florian/src-misc/nvdriver-turing620, branch `turing-620` @ 024f69457 (master + rebased
+  PR #995 620.73.04 profile + turing-615 + content-based Turing Booter gate; Booters = bundled 580.196.07 set).
+- Boot-only, user-approved: FLR cycle (nv620-spike/flr-cycle.sh) with
+  `NV_RS_KO_DIR=<turing620>/kernel-open NO_DISPLAY=1 NO_GREETER=1
+  NV_RS_EXTRA="ga10x_gsp=1 ga10x_gsp_rm=620.73.04 driver_version=620.73.04"`; firmware
+  /lib/firmware/nvidia/620.73.04/{gsp,ucodes}_tu10x.bin. Then nvidia-smi, CUDA smoke, then back to spike-620
+  (plain flr-cycle.sh). Known risk from the 615 run: ENOMEM on a 2 MiB GFP_DMA32 alloc (compact memory first).
+- Result (cycle 74, 20:58): GSP-RM 620.73.04 does NOT boot on TU104. FWSEC-FRTS ok (WPR2 1ffe000..1ffee00),
+  Booter Load ok (mbox0 0), GSP-RM LibOS starts and logs its memory map (heap 1f8500000..1fed8dfff), then
+  "status queue not linked within 4 s"; GSP mailbox0 0xca, DEBUGINFO (CrashCat WFL0) 0x11dead, CPUCTL 0.
+  boot failed -110; Booter Unload failed (mbox0 0x88, mbox1 0xff), WPR2 left up. (615.71.09 on the same card
+  linked the queue 160 ms after Booter Load.) Logs: nv620-spike/flr-cycle-74.log, turing620-dmesg-74.txt.
+- Stuck after it: teardown -5 kept the DMA ownership pin (refcnt 1, GPU unbound), and turing-620 (master-based)
+  has no debugfs release_retained, so cycle 75 (control run with ga10x_gsp_rm=615.71.09) failed at
+  `rmmod nvidia_rs`. Needs a reboot (default boot = stock 620 DKMS; then swap-in.sh + flr-cycle.sh for
+  spike-620). Lesson: a trial build must carry release_retained (spike-620 c9baa79b) before it touches the card.
+- reload-rs.sh gained opt-in NV_RS_EXTRA (extra nvidia_rs params) and NO_DISPLAY=1 (nvidia_rs only + UVM node).
+
+## 0-000001. Greeter fence stall fixed (nvd-6t1); nvidia_rs tracepoints (2026-12-16)
+
+- New tracepoints (kernel-open/nvidia/nv_rs_trace.h, emitters + NV_RS_FAIL/CHECK/WAIT_TIMEOUT in
+  kernel-open/common/nv_rs_trace_emit.h): semsurf, kms_flip, rm_op, fail. `trace-cmd record -e nvidia_rs`.
+- Root cause, from the trace (FLR cycle 72): SEMSURF_FENCE_WAIT wrote post_wait_value with a plain SET_VALUE as soon
+  as its in-fence signalled and ignored pre_wait_value. The GPU's pending release of pre (N+1) then overwrote N+2,
+  the GPU acquire of N+2 never completed, and the next render-done fence ran into its 5 s timeout.
+- Stock (OGKM 620 nvidia-drm-fence.c __nv_drm_semsurf_wait_fence_work_cb -> nvKmsKapiRegisterSemaphoreSurfaceCallback
+  with no callback) registers an RM waiter {index, waitValue = pre, newValue = post}. nv_kms.semsurf_signal now does
+  the same, and FENCE_WAIT rejects pre >= post like stock.
+- Cycle 73: 0 fence timeouts in 57 s of greeter; the idle greeter repaints every 0.5 s (caret blink).
+
+## 0-000000. spike-620 rebased onto origin/master 481909521 (2026-12-16)
+
+- 40 commits replayed (4594c55d, 7073cf22 dropped as superseded upstream); divergences between our and upstream's
+  implementations are logged in `target/rebase/DIVERGENCES.md`. Backup branch `spike-620-pre-rebase` = 23dbf63d.
+- Gate: all non-root steps PASS after `db33a78a` (upstream's duplicate nv_rs_pci_gpu_id in tests/kernel-unit).
+- Hardware: FLR cycle 64 on the RTX 2080 with the rebased modules: greeter renders with the hardware cursor, no
+  CMDre/Xid, taint 12289. New: fbdev=1 fails at 4K (upstream forces fbdev into system pages, which get no
+  ContextDma at 33 MiB under iommu=pt): DIVERGENCES #13, bead filed.
+
+## 0-00000000. Display LUT / colour management for every nvdisplay class (2026-12-16)
+
+- The default LUT, the per-head LUT buffers and the DRM `DEGAMMA_LUT` / `CTM` / `GAMMA_LUT` properties are no
+  longer limited to C57E..C67E. `kms_lut_family` picks the stock HAL per window class:
+  - C37E (Volta, `nvkms-evo3.c` `EvoFlipC3` / `EvoSetOutputLutC3` / `SetCscMatrixC3`): no default LUT
+    (`needDefaultLutSurface` FALSE), LUTs as UNORM14 (`ColorToLUTEntry`, new `nv_rs_lut_unorm16_to_evo14`, host
+    tested), no VSS header, input LUT `SIZE_1025 / UNITY / INDEX`, output LUT `SIZE_1025 / UNITY / INTERPOLATE`,
+    ctxdma 0 disables; CSC in `SET_CSC_RED2RED..` (19 bits) enabled by `SET_PARAMS.CSC`; head usage bounds now
+    grant `OUTPUT_LUT_USAGE_1025` (0x24).
+  - C57E..C67E: unchanged on the wire.
+  - C97E+ (Blackwell, `nvkms-evo4.c` `EvoSetILUTSurfaceAddressC9` / `SetOLUTSurfaceAddress`): the same LUTs by
+    vidmem address (`SURFACE_ADDRESS_HI/LO_ILUT` 0x688/0x68c, head `..._OLUT` 0x2158/0x215c, TARGET
+    PHYSICAL_NVM), so Blackwell windows compose and the cursor can enable (bead nvd-j8t.35).
+- Each LUT slot is now its own surface (13 per device) so a C97 address is just `vram_offset`.
+- nvidia_rs_drm exposes the colour properties on every CRTC, as stock does. SD-17 narrowed to dither, format
+  bounds, the notifier wait and NVKMS `SET_LUT`.
+- `[T]` TU104 (cycle 63): cursor enable/disable, legacy gamma, CTM swap, degamma all visible by webcam, 0 CMDre,
+  taint 12289. C37E and C97E+ are offline only (no Volta display / Blackwell card here).
+
+## 0-0000000. DRM colour management: GAMMA_LUT / DEGAMMA_LUT / CTM on Turing (2026-12-16)
+
+- nvidia_rs_drm now exposes `DEGAMMA_LUT`, `CTM`, `GAMMA_LUT` (1024 entries) and the legacy gamma size on
+  C57E..C67E CRTCs (stock `drm_crtc_enable_color_mgmt`). nvidia_rs_modeset follows stock
+  `color_mgmt_config_set_luts` / `nvEvoSetLut` / `GetNewLutBuffer`: three LUT buffers per head in the default
+  LUT surface, gamma copied as UNORM16 into the OLUT half, degamma as FP16 (`nv_rs_lut_unorm16_to_fp16`,
+  bit-exact with softfloat, `tests/modeset/test_kms_lut.py`) into the ILUT half, CTM as window CSC11
+  (`SetCsc11MatrixC5`). OLUT changes go out in a core update interlocked with the window flip.
+- Verified on DP-5 with `nv620-spike/color-test` (legacy `drmModeCrtcSetGamma` 1.0/0.7/0.4 night light, CTM
+  red/blue swap, degamma square) over `fb-pattern.py` bars, webcam `nv620-spike/webcam/color-*.jpg`: each
+  visible, reset restores, zero CMDre, cursor still works. Divergences: SD-17.
+
+## 0-000000. Hardware cursor on Turing: window composition needs the default LUT (2026-12-16)
+
+Bead nvd-j8t.3 signature B (`CMDre 0 200 1 5 43` on every cursor enable, so no pointer in KWin) is fixed.
+Found by hot-loading stock 620 (`nv620-spike/swap-out.sh`, back with `swap-in.sh` + `reload-rs.sh`) and
+diffing armed display state from BAR0 (`nv620-spike/disp-state-dump.py`).
+
+- Our window sat in `COMPOSITION_CONTROL = BYPASS` (its reset value); a cursor cannot blend over a bypassed
+  window (code 0x43).
+- Leaving bypass on nvdisplay 3 (C57E..C67E) needs what stock always programs: a default LUT surface in
+  vidmem with an FP16 identity ILUT (window) and a fixed-point identity OLUT at +0x2100 (head), OCSC0 identity
+  with +0x20 offsets, `OLUT_FP_NORM_SCALE`, then depth composition. Missing ILUT: window code 0x2d; missing
+  OLUT: window code 0x0f.
+- Interlocking the core with a window whose owner changes in the same update is refused (core 0x25, window
+  0x2e); stock never does it. Ownership is now armed in its own core update first (SD-16).
+- Also stock parity now: core notifier ctxdma bound at channel alloc (signature A, `CMDre 0 208 41 7 0`, gone),
+  ctxdma PTE_KIND/hash flags, `PRESENT_CONTROL`, interlock flags on every UPDATE.
+- What the hardware checks (one build, `lut_test` variants, `nv620-spike/luttest-run.sh`): that a valid LUT is
+  enabled, not what it holds. Inverted ramp, all zeros and SEGMENTED mode all compose and take the cursor with
+  zero CMDre (colours wrong: inverted cursor, black, black). OLUT DIRECT8 / 261 entries is refused at modeset
+  (`CMDre 0 2280 10504 4 1`). The identity contents are needed only for correct colours.
+- Verified on DP-5 4K120 with `nv620-spike/cursor-repro` + webcam: magenta 64x64 cursor visible, zero CMDre
+  from module load through cursor on/off. Remaining divergences: SD-16, SD-17 (C97E+ stays in bypass).
+
+## 0-00000. NVENC / NVDEC on nvidia_rs (RTX 2080, 620.73.04 userspace, 2026-12-16)
+
+- ffmpeg h264_nvenc 1080p30 (150 frames, 7.7x realtime, PSNR Y 44.9 dB) and hevc_nvenc 4K60 (1.2x)
+  encode; h264_cuvid / hevc_cuvid decodes are bit-exact against the CPU decode. Taint unchanged, no
+  kernel RM failures, no IO_PAGE_FAULT (iommu=pt). Evidence: `nv620-spike/video/`.
+- Precondition: `/dev/nvidia-uvm` must point at nvidia_rs's `/dev/nvidia-rs-uvm`. After a stock boot the
+  node is the stock 507:0 one, open() gives ENXIO and cuInit fails with CUDA_ERROR_UNKNOWN.
+  `nv620-spike/reload-rs.sh` now replaces it with a symlink (as for /dev/nvidia-modeset).
+
+## 0-0000. Stock 580.178.04 artifacts on the workstation (2026-12-16)
+
+`target/stock-580-kmods/` (git-ignored) now holds what `tools/build_parity_ledger.py` and the
+`parity_ledger_strict` gate step need. Rebuild it with:
+
+```sh
+mkdir -p target/stock-580-src && cd target/stock-580-src
+apt-get download nvidia-kernel-source-580=580.178.04-0ubuntu1 && dpkg-deb -x nvidia-kernel-source-580_*.deb root
+cd root/usr/src/nvidia-580.178.04 && make -j16 SYSSRC=/lib/modules/7.3.0-15-generic/build modules
+# 580's nvidia-drm does not build against 7.4 (drm_fb_helper.h gone); 7.3 headers work
+```
+
+then copy `*.ko` and `nvidia/nv-kernel.o_binary` (sha256 5269a23f..., matches abi/hardware/provenance.json) into
+`target/stock-580-kmods/`, plus `libcuda.so.580.178.04` and `libnvidia-ml.so.580.178.04` from
+`~/src-misc/nv580-userspace/root/usr/lib/x86_64-linux-gnu/`. The ledger needs a 620.x open-gpu tree:
+`OPEN_GPU_ROOT=/home/florian/src-misc/ogkm-620.85.02` (580.178.04 OGKM changes the r620 RPC/control rows).
+
+## 0-000. Workstation RTX 2080: 620 explicit-sync ioctls and DP caps logging (2026-12-16, beads nvd-j8t.12, .32)
+
+- nvidia_rs_drm implements the 620 nvidia-drm ioctls 0x1d SEMSURF_EXPORT_TO_SYNCOBJ_POINT and 0x1e
+  SYNCOBJ_GET_SYNCFD from stock 620.73.04 `nvidia-drm-fence.c`. The stock Plasma session capture
+  (`nv620-spike/session-02`) shows glxgears and vkcube use them; NVKMS needs only cmds 0,1,16,17,59,60.
+- nvidia_rs_modeset logs each 620 NVKMS command it refuses, once ("620 NVKMS cmd N ... not ported").
+- DP: the sink (DP-5) reports base max link rate 0x14 (HBR2), extended 0x1e (HBR3); 4K@119.91 runs after
+  FLR cycle 28. One earlier boot refused it with sink bw 0x14 (bead .32); the refusal line now prints the
+  raw caps bytes.
+- Test: `nv620-spike/syncobj620-test` (render node; prints SYNCOBJ620_PASS/FAIL).
+
+## 0-00. Workstation IOMMU: `amd_iommu=off` -> `iommu=pt` (2026-12-16, user decision)
+
+- `amd_iommu=off` predates every recorded session (in `grub.ucf-dist` dated 2025-10-28, likely from 2022 NVIDIA
+  framebuffer debugging); no reason was ever written down. Switched to passthrough so IOMMU groups / VFIO VMs exist
+  while host DMA stays untranslated; full translation is a later step.
+- After the reboot: `dmesg | grep -iE 'AMD-Vi|IOMMU|IO_PAGE_FAULT'`, the GPU's group
+  (`/sys/bus/pci/devices/0000:01:00.0/iommu_group/devices`), then the usual nvidia_rs swap + greeter and watch for
+  IO_PAGE_FAULT. Rollback: `amd_iommu=off` back in `/etc/default/grub` (or `e` in the GRUB menu once).
+- Result after the reboot (11:21): `iommu: Default domain type: Passthrough`; the RTX 2080 is IOMMU group 12 with
+  only its own functions (01:00.0-.3). Stock 620 booted clean; then swap-in + reload-rs to nvidia_rs (27645f2c+)
+  and the sddm greeter: visible, taint 12289, no IO_PAGE_FAULT / AMD-Vi events, no kernel RM failure notes.
+
+## 0-0. Workstation RTX 2080 (TU104, GSP): dynamic BAR1 arena for VRAM above the window (2026-12-16, bead nvd-j8t.28)
+
+- **Bug:** with a 256 MiB BAR1 and 8 GiB VRAM, `Ga10xMem::bar1_identity` mapped only VRAM `[0, 256 MiB)` 1:1, so
+  `RM_MAP_MEMORY` of any object above it failed in `nv_rs_gpu_slot_validate_bar1` with `NV_ERR_INVALID_ARGUMENT`
+  (the 620 greeter's `CPMMListener` thread retried 100+ times). Stock CPU-RM maps all of BAR1 on demand
+  (`kbusInitBar1_GM107`, `kbusMapFbAperture_GM107`, 64 KiB pages when BAR1 <= 256 MiB).
+- **Change (`spike-620`, uncommitted at the time of the first live run):** BAR1 below `client_base` rounded up + 2 MiB
+  stays 1:1 (nvdriver's page-table pool, the probe page); the rest is an arena of 64 KiB pages
+  (`DynamicBar1Allocator::init_window`, one 256 B big-page table per 2 MiB, dual PD0 entries), reached through the
+  existing `bar1_dynamic_map/unmap` and `nv_rs_rmapi_os_map_video_dyn`. `bar1_mapped` shrinks to the window, so
+  dma-buf export, P2P via BAR1 and `modeset_vram_alloc`'s BAR1-mappable fallback are limited to it.
+- **Live check:** `nv620-spike/tools/bar1_arena_test.py` (raw RM client: VRAM above 256 MiB, map, pattern, remap)
+  with `NO_GREETER=1 flr-cycle.sh`, then the greeter. A bad PD0 write would also break the page-table pool mapping
+  (bring-up errors right after `BAR1 arena:` in dmesg): FLR back to the previous build.
+- **Live results (2026-12-16, FLR cycles 15-24, taint stayed 12289):**
+  - The arena itself is correct: boot self-check (4 pages, then 4 more at the reused arena addresses, i.e. 64 KiB
+    big pages and BAR1 TLB invalidation), `bar1_arena_test.py` (VRAM above 256 MiB) and `bar1_cross_test.py` (one
+    object across the window end, arena map vs static map, 256/256 pages both ways) all pass.
+  - **But it blanks the display** (A/B against the pre-arena build in worktree `../nvdriver-ab`, same session: greeter
+    and `modetest -s 74@41:1920x1080` visible there, black with the arena; webcam `nv620-spike/webcam/`).
+  - Root cause: every KMS buffer (fbcon 0x1fa4000, dumb 0x7e9000, kwin scanout) fails its RM `0x40` alloc in
+    `kms_alloc_memory` with **0x29 INVALID_FLAGS** (silent until now; pre-existing, also before the arena; the same
+    request from a userspace client succeeds, so it is the kernel/modeset path), falls to
+    `nv_rs_modeset_vram_alloc(BAR1-mappable)`, which only allocates inside the static window ([108, 256) MiB before,
+    [108, 110) MiB now), and lands in system pages that Turing cannot scan out without a ContextDma.
+  - Ruled out with evidence: big-page size, TLB staleness, PTE kind/caching (static and dynamic user maps are both
+    WC), revokes (only per-cookie unmaps happen), scrub timing, userspace (kwin and greeter issue identical ioctls
+    with identical results in both builds).
+  - Decision (user, 2026-12-16): stock-like lazy BAR1 — KMS buffers allocated anywhere in VRAM without BAR1, mapped
+    through the arena only while the CPU maps them (drm mmap/vmap), as stock NVKMS does; fix the 0x29 from stock first.
+  - **Fixed:** the 0x29 came from nvdriver's own request (flags MAP_NOT_REQUIRED, attr PAGE_SIZE_BIG; confirmed on
+    the pre-arena build too). `kms_alloc_memory` now sends stock `nvKmsKapiAllocateVideoMemory`'s SCANOUT request
+    (owner 0xdcba, type PRIMARY, flags ALIGNMENT_FORCE|FORCE_MEM_GROWS_UP, attr CONTIGUOUS (+BL/depth/compr), attr2
+    GPU_CACHEABLE_NO|ISO_YES, align 4 KiB). Allocations and imports no longer take BAR1; `kms_map_bar1` (ops
+    `map_bar1`) maps on the first drm mmap/vmap/prime-fence/vblank-sem kernel map (RM mapping, static window, then
+    arena) and keeps it until free. drm vmap of arena-backed memory is allowed now (fbdev; the earlier
+    `-EOPNOTSUPP` fired a `Damage blitter failed: ret=-95` WARN, taint 12289->12801 this boot).
+  - Live (FLR cycle 26): fbcon text, `modetest -s 74@41:1920x1080` bars and the sddm greeter all visible on the
+    arena build (`nv620-spike/webcam/lazy-*.jpg`), no new WARN.
+  - Open: arena pages of a CPU-mapped buffer are kept until free (stock unmaps with the last CPU mapping); BAR1
+    revoke across suspend/park for arena maps (bead).
+
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
 - **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**

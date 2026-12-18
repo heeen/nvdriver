@@ -8,6 +8,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
 - `docs/STOCK_DIVERGENCES.md` — every deliberate divergence from stock behaviour, with the symptom that points to it (read when a bug looks unexplained; add an entry with each new one, §1.4).
 - `docs/RUNTIME_KTHREAD_STATES.md` — what a parked `nvidia_rs_rtN` looks like in `ps` per tree, and how not to mistake it for a wedge (read before writing any watchdog that inspects process states).
+- `docs/TRACING.md` — failure reporting (NV_RS_* macros, `ffi_status`, silent-ok), the nvidia_rs tracepoints, GSP logs (nv_rs_logd, debugfs `gsp_logs`, `release_retained`), the timeline merger, ioctl capture decoding, and the workstation crash capture (read before adding an error path or chasing a hang).
 
 ---
 

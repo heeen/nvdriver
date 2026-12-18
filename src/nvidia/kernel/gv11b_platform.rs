@@ -6,6 +6,7 @@
 //!
 //! Every register sequence lives in `nv_rs_core::gpu::{gv11b_fb, gv11b_acr,
 //! gv11b_gr}`; this module only adapts C register callbacks and maps errors.
+use crate::ffi_status::ffi_status;
 use core::{ffi::c_void, mem::size_of, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -281,13 +282,13 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_acr(
     out_data_size: *mut u32,
 ) -> i32 {
     if !valid_opt_out(out_data_offset) || !valid_opt_out(out_data_size) {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_acr");
     }
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_acr");
     };
     let Ok(hdr) = gv11b_fw::parse_acr_header(data) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_acr");
     };
     if !out_data_offset.is_null() {
         unsafe { out_data_offset.write(hdr.data_offset) };
@@ -308,13 +309,13 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_falcon_desc(
     out_entry: *mut u32,
 ) -> i32 {
     if !valid_opt_out(out_imem_offset) || !valid_opt_out(out_entry) {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_falcon_desc");
     }
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_falcon_desc");
     };
     let Ok(desc) = gv11b_fw::parse_falcon_desc(data) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_falcon_desc");
     };
     if !out_imem_offset.is_null() {
         unsafe { out_imem_offset.write(desc.imem_offset) };
@@ -335,19 +336,19 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_pmu_desc(
     out_image_size: *mut u32,
 ) -> i32 {
     if !valid_opt_out(out_image_size) {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_pmu_desc");
     }
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_pmu_desc");
     };
     let Ok(desc) = gv11b_fw::parse_pmu_desc(data) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_pmu_desc");
     };
     let Some(min_img) = desc.required_image_bytes() else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_pmu_desc");
     };
     if image_len < min_img || (image_len & 3) != 0 {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_pmu_desc");
     }
     if !out_image_size.is_null() {
         unsafe { out_image_size.write(desc.image_size) };
@@ -364,13 +365,13 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_netlist(
     out_regions: *mut u32,
 ) -> i32 {
     if !valid_opt_out(out_regions) {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_netlist");
     }
     let Some(data) = (unsafe { byte_slice(bytes, len) }) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_netlist");
     };
     let Ok(net) = gv11b_fw::parse_netlist(data) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_validate_netlist");
     };
     if !out_regions.is_null() {
         unsafe { out_regions.write(net.region_count()) };
@@ -383,10 +384,10 @@ pub unsafe extern "C" fn nv_rs_gv11b_validate_netlist(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *mut u32) -> i32 {
     if out_reg.is_null() || !out_reg.is_aligned() {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_encode_bar2_bind");
     }
     let Ok(reg) = bar2::encode_gv11b_sysmem_bind(inst_dma) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_encode_bar2_bind");
     };
     unsafe { out_reg.write(reg) };
     0
@@ -408,17 +409,17 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     out_published: *mut u8,
 ) -> i32 {
     if out_published.is_null() {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_fb_bringup");
     }
     unsafe { out_published.write(0) };
     if cfg.is_null() || !cfg.is_aligned() || out.is_null() || !out.is_aligned() {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_fb_bringup");
     }
     let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_fb_bringup");
     };
     let Some(delay) = io.delay else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_fb_bringup");
     };
     let cfg = unsafe { &*cfg };
     if let Err(e) =
@@ -436,7 +437,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
         || start_results & PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS
             != PRI_RINGMASTER_START_RESULTS_CONNECTIVITY_PASS
     {
-        return EIO;
+        return ffi_status(Err(EIO), c"nv_rs_gv11b_fb_bringup");
     }
     let sec = match gv11b_acr::read_security_state(&mut io) {
         Ok(sec) => sec,
@@ -540,7 +541,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
     out_size: *mut u32,
 ) -> i32 {
     if fw.is_null() || !fw.is_aligned() || out_size.is_null() || !out_size.is_aligned() {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_compose_ls_blob");
     }
     let fw = unsafe { &*fw };
     let inputs = unsafe {
@@ -553,10 +554,10 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
         )
     };
     let (Some(fecs), Some(fecs_sig), Some(gpccs), Some(gpccs_sig), Some(netlist)) = inputs else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_compose_ls_blob");
     };
     let Ok(net) = gv11b_fw::parse_netlist(netlist) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_compose_ls_blob");
     };
     let falcons = [
         ls_falcon(
@@ -577,16 +578,16 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
         ),
     ];
     let [Some(gpccs), Some(fecs)] = falcons else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_compose_ls_blob");
     };
     let dst = if out_cap == 0 {
         if out_blob.is_null() {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_gv11b_compose_ls_blob");
         }
         &mut []
     } else {
         let Some(dst) = (unsafe { byte_slice_mut(out_blob, out_cap) }) else {
-            return EINVAL;
+            return ffi_status(Err(EINVAL), c"nv_rs_gv11b_compose_ls_blob");
         };
         dst
     };
@@ -599,8 +600,8 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
             unsafe { out_size.write(size) };
             0
         }
-        Err(gv11b_acr::Error::BufferTooSmall) => ENOSPC,
-        Err(_) => EINVAL,
+        Err(gv11b_acr::Error::BufferTooSmall) => ffi_status(Err(ENOSPC), c"nv_rs_gv11b_compose_ls_blob"),
+        Err(_) => ffi_status(Err(EINVAL), c"nv_rs_gv11b_compose_ls_blob"),
     }
 }
 
@@ -662,20 +663,20 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     out_published: *mut u8,
 ) -> i32 {
     if out_published.is_null() {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_acr_run_pmu");
     }
     unsafe { out_published.write(0) };
     if out.is_null() || !out.is_aligned() || blob_size == 0 {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_acr_run_pmu");
     }
     let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_acr_run_pmu");
     };
     let Some(delay) = io.delay else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_acr_run_pmu");
     };
     let Some(file) = (unsafe { byte_slice_mut(acr, acr_len) }) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_acr_run_pmu");
     };
     let img = match gv11b_acr::parse_hs_acr_image(file) {
         Ok(img) => img,
@@ -686,7 +687,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
         Err(e) => return acr_errno(e, &io),
     };
     if !sec.needs_acr() {
-        return EOPNOTSUPP;
+        return ffi_status(Err(EOPNOTSUPP), c"nv_rs_gv11b_acr_run_pmu");
     }
     if let Err(e) = gv11b_acr::patch_acr_desc_v1(file, &img, blob_dma, blob_size) {
         return acr_errno(e, &io);
@@ -726,7 +727,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     if ret.is_ok() {
         0
     } else {
-        EIO
+        ffi_status(Err(EIO), c"nv_rs_gv11b_acr_run_pmu")
     }
 }
 
@@ -747,13 +748,13 @@ pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
     out: *mut Gv11bGrState,
 ) -> i32 {
     if out.is_null() || !out.is_aligned() {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_gr_bringup");
     }
     let Some(mut io) = (unsafe { CbIo::from_ffi(io) }) else {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_gr_bringup");
     };
     if io.delay.is_none() {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_gr_bringup");
     }
     let mut state = Gv11bGrState::default();
     match gv11b_gr::gv11b_ecc_enabled(&mut io) {
@@ -761,7 +762,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
         Ok(true) => {
             state.ecc_enabled = 1;
             unsafe { out.write(state) };
-            return EOPNOTSUPP;
+            return ffi_status(Err(EOPNOTSUPP), c"nv_rs_gv11b_gr_bringup");
         }
         Err(st) => return gr_errno(st, &io),
     }
@@ -809,7 +810,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_dvfs_hwmon_sample(
         || !valid_opt_out(out_tcrit_mc)
         || !valid_opt_out(out_valid_mask)
     {
-        return EINVAL;
+        return ffi_status(Err(EINVAL), c"nv_rs_gv11b_dvfs_hwmon_sample");
     }
     let gpc = (gpc_khz > 0).then_some(gpc_khz);
     let sample = gv11b_dvfs::build_gv11b_hwmon_sample(gpc, None, None, power_cap_mw);
