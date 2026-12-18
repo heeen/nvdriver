@@ -254,6 +254,9 @@ int main(void)
     /* A failed RM read reports its errno, not a zero value. */
     next_read_rc = -EAGAIN;
     assert(kms_semsurf_read(ss, 2, &v) == -EAGAIN);
+    /* Busy RM locks: the diagnostic read does not wait. */
+    next_read_rc = -EBUSY;
+    assert(kms_semsurf_read(ss, 2, &v) == -EBUSY);
     next_read_rc = 0;
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
