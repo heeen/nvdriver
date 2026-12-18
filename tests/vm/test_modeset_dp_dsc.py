@@ -1996,6 +1996,9 @@ typedef uint64_t u64;
 
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
+static int nv_rs_kms_lock;
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
 #define NVDISP_CORE_HEAD_BASE 0x2000U
 struct nv_rs_kms_mode_timings { u32 dummy; };
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled; };
@@ -2363,6 +2366,12 @@ fn main() {{
         )
         harness = f"""
 {DISABLE_ORDER_HEADER}
+{kms_fail_macro(source)}
+{extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked(")}
+{extract_function(source, "static bool kms_dp_is_disconnected(")}
+{extract_function(source, "static bool kms_dp_has_pending_power_off(")}
+{extract_function(source, "static void kms_dp_set_pending_power_off(")}
+{extract_function(source, "static void kms_dp_clear_pending_power_off(")}
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
@@ -2650,6 +2659,18 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next;
+        struct list_head *last = list->prev;
+        struct list_head *at = head->next;
+        first->prev = head;
+        head->next = first;
+        last->next = at;
+        at->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = container_of((head)->next, __typeof__(*pos), member); \\
@@ -2677,6 +2698,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+    struct list_head retained_mem_list;
 }};
 struct nv_rs_kms_head_state {{
     int vblank_enabled, hw_vblank_seq;
@@ -2713,9 +2735,13 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    int retained_mem_lock;
+    struct list_head retained_mem_list;
+    int commit_lock;
     int fb_slot_ida;
     int scanout_bind_lock;
 }};
+static void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
 }}
@@ -2824,6 +2850,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     return true;
 }}
 
+{extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked(")}
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
@@ -2840,6 +2867,7 @@ static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     INIT_LIST_HEAD(&d->link);
     INIT_LIST_HEAD(&d->closing_link);
     INIT_LIST_HEAD(&d->mem_list);
+    INIT_LIST_HEAD(&d->retained_mem_list);
     d->session_retention = calloc(1, sizeof(*d->session_retention));
     assert(d->session_retention != NULL);
     d->refcount = 1U;
@@ -3048,6 +3076,7 @@ typedef uint64_t u64;
 
 {nv0073_macros}
 #define NV_RS_KMS_CONN_DP                   1U
+#define NV_RS_KMS_CONN_EDP                  3U
 
 struct nv0073_get_supported_params {{ u32 sub_device_instance, display_mask, display_mask_ddc; }};
 struct nv0073_get_connect_state_params {{ u32 sub_device_instance, flags, display_mask, retry_time_ms; }};
@@ -3073,6 +3102,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 dp_dpy_mask;
     u32 dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
     pthread_mutex_t conn_probe_lock;
@@ -3355,6 +3385,19 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
+static inline bool list_empty(const struct list_head *l) {{ return l->next == l; }}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next;
+        struct list_head *last = list->prev;
+        struct list_head *at = head->next;
+        first->prev = head;
+        head->next = first;
+        last->next = at;
+        at->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
 #define container_of_var(ptr, var, member) ((typeof(var))((char *)(ptr) - ((char *)&(var)->member - (char *)(var))))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = (typeof(pos))((char *)((head)->next) - ((char *)&((typeof(pos))0)->member - (char *)0)); \\
@@ -3411,6 +3454,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+    struct list_head retained_mem_list;
 }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
@@ -3435,7 +3479,7 @@ struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
-    bool rm_open, hw_channels_ready;
+    bool rm_open, is_placeholder, hw_channels_ready;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
@@ -3446,9 +3490,13 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    spinlock_t retained_mem_lock;
+    struct list_head retained_mem_list;
+    mutex_t commit_lock;
     int fb_slot_ida;
     mutex_t scanout_bind_lock;
 }};
+static void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
 static mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3563,6 +3611,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_masks_fn}
 {retain_fn}
 {close_dependencies(source)}
+{extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked(")}
 {has_retiring_locked_fn}
 {has_retiring_fn}
 {has_unquiesced_fn}
@@ -3847,9 +3896,9 @@ typedef int32_t s32;
 
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_KMS_CONN_DP   1U
 #define NV_RS_KMS_CONN_HDMI 2U
-#define NV_RS_KMS_CONN_DP   3U
-#define NV_RS_KMS_CONN_EDP  4U
+#define NV_RS_KMS_CONN_EDP  3U
 #define NVDISP_SOR_PROTO_HDMI_FRL 5U
 #define NVDISP_SOR_PROTO_DP_A 8U
 #define NVDISP_SOR_PROTO_DP_B 9U
@@ -3893,6 +3942,7 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_SURF_LO_ISO0 0x0114U
 #define NVDISP_WIN_SET_CTX_DMA_ISO0 0x0118U
 #define NVDISP_WIN_SET_OFFSET_ISO0 0x011cU
+#define NVDISP_WIN_SET_POINT_IN0 0x0290U
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
 #define NVDISP_WIN_SET_CONTROL 0x0128U
@@ -3904,6 +3954,9 @@ typedef int32_t s32;
 #endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
+static int nv_rs_kms_lock;
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
@@ -3944,9 +3997,10 @@ struct nv_rs_kms_head_commit {{
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
-    u32 cursor_w, cursor_h;
-    u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
-}};
+        u32 cursor_w, cursor_h;
+        u32 src_x, src_y, src_w, src_h;
+        u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
+    }};
 
 static bool mock_make_room_ok = true;
 static bool mock_idle_ok = true;
@@ -3961,10 +4015,10 @@ static u32 pwr_off_log_n = 0;
 
 static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
                                     u32 connector_type, u32 sor_index,
-                                    const struct nv_rs_kms_mode_timings *mode,
-                                    u32 fb_format) {{
-    u64 pclk_hz;
-    (void)dpy_id; (void)connector_type; (void)sor_index; (void)fb_format;
+                                        const struct nv_rs_kms_mode_timings *mode,
+                                        bool is_10bpc) {{
+        u64 pclk_hz;
+        (void)dpy_id; (void)connector_type; (void)sor_index; (void)is_10bpc;
     if (!dev || !mode || mode->pixel_clock_khz == 0U ||
         mode->hdisplay == 0U || mode->vdisplay == 0U)
         return -EINVAL;
@@ -3975,8 +4029,10 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
     return mock_validate_mode_rc;
 }}
 
-static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
-static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
+    static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
+    {extract_function(source, "static int kms_validate_output_bpc_locked(")}
+    {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
+    static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
 static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)pb; (void)put; (void)n; return mock_make_room_ok;
@@ -4037,16 +4093,23 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
     return true;
 }}
 
-{mark_fn}
-{pending_fn}
-{cancel_pwr_fn}
-{needs_quiesce_fn}
-{detach_head_core(source)}
-{drain_fn}
-{rollback_fn}
-{quiesce_enable_fn}
-{extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
-{commit_fn}
+    {kms_fail_macro(source)}
+    {extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked(")}
+    {extract_function(source, "static bool kms_dp_is_disconnected(")}
+    {extract_function(source, "static void kms_dp_clear_disconnected(")}
+    {extract_function(source, "static bool kms_dp_has_pending_power_off(")}
+    {extract_function(source, "static void kms_dp_set_pending_power_off(")}
+    {extract_function(source, "static void kms_dp_clear_pending_power_off(")}
+    {mark_fn}
+    {pending_fn}
+    {cancel_pwr_fn}
+    {needs_quiesce_fn}
+    {detach_head_core(source)}
+    {drain_fn}
+    {rollback_fn}
+    {quiesce_enable_fn}
+    {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
+    {commit_fn}
 
 int main(void) {{
     struct nv_rs_kms_device dev;
@@ -4075,14 +4138,14 @@ int main(void) {{
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.connector_type = NV_RS_KMS_CONN_DP;
     c.mode.pixel_clock_khz = 2147484U; c.mode.hdisplay = 3840U; c.mode.htotal = 4000U;
     c.mode.vdisplay = 2160U; c.mode.vtotal = 2222U;
-    assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EINVAL);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
     assert(detach_kickoff_calls == 0U && link_train_calls == 0U);
     assert(pwr_on_calls == 0U && pwr_off_calls == 0U);
 
     c.mode.pixel_clock_khz = 2147483U;
     mock_link_train_dsc = true;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dsc_enabled && link_train_calls == 1U);
 
     /* 2. C21bn: Core pushbuffer reservation failure (-EBUSY) MUST NOT power on monitor! */
@@ -4091,7 +4154,7 @@ int main(void) {{
     mock_make_room_ok = false;
     c.head = 1U; c.dpy_id = 0x0800U; c.mode.pixel_clock_khz = 148500U;
     mock_link_train_dsc = false;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     assert(pwr_on_calls == pwr_on_before);
     mock_make_room_ok = true;
 
@@ -4106,13 +4169,13 @@ int main(void) {{
     mock_link_train_ok = false;
     mock_teardown_ok = false;
     c.head = 1U; c.enable = 1U; c.dpy_id = 0x2000U;
-    assert(kms_hw_commit_head(&dev, &c) == -EIO);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
     assert(dev.heads[0].hw_dpy_id == 0x2000U && dev.heads[0].hw_disable_cleanup_pending);
     assert(dev.heads[0].hw_pending_cleanup_dpy_mask == (0x2000U | 0x4000U));
 
     mock_link_train_ok = true;
     mock_teardown_ok = true;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.heads[0].hw_dpy_id == 0U && !dev.heads[0].hw_disable_cleanup_pending);
     assert(dev.heads[0].hw_pending_cleanup_dpy_mask == 0x4000U); /* ONLY handed-off 0x2000 retired! */
 
@@ -4128,7 +4191,7 @@ int main(void) {{
     mock_link_train_ok = true;
     mock_link_train_dsc = true;
     c.head = 1U; c.enable = 1U; c.dpy_id = 0x2000U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x0800U);
     assert(dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
     assert(dev.heads[1].hw_active && dev.heads[1].hw_dsc_enabled && dev.heads[1].hw_dpy_id == 0x2000U);
@@ -4137,7 +4200,7 @@ int main(void) {{
     dev.heads[0].hw_pending_cleanup_dpy_mask = 0x2000U;
     u32 td_before = teardown_calls;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(teardown_calls == td_before && (dev.dsc_teardown_sink_mask & 0x2000U) != 0U);
     assert(dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
 
@@ -4152,7 +4215,7 @@ int main(void) {{
     pwr_off_log_n = 0U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     assert(dev.dsc_pending_power_off_mask == 0x2000U && pwr_off_log_n == 0U);
 
     /* 5a. Reassign Head 0 to B (0x0800) while A's DSC cleanup STILL fails:
@@ -4160,7 +4223,7 @@ int main(void) {{
     mock_link_train_ok = true;
     mock_link_train_dsc = false;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x0800U; c.mode.pixel_clock_khz = 148500U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x0800U);
     assert((dev.heads[0].hw_pending_cleanup_dpy_mask & 0x2000U) != 0U);
     assert((dev.dsc_pending_power_off_mask & 0x2000U) != 0U && pwr_off_log_n == 0U);
@@ -4168,7 +4231,7 @@ int main(void) {{
     /* 5b. Disabling B once A's cleanup succeeds powers off BOTH B and A! */
     mock_teardown_ok = true;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
     assert(pwr_off_log_n == 2U && pwr_off_dpy_log[0] == 0x0800U && pwr_off_dpy_log[1] == 0x2000U);
 
@@ -4180,10 +4243,10 @@ int main(void) {{
     dev.dsc_teardown_sink_mask = 0x2000U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     mock_teardown_ok = true;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x0800U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.dsc_pending_power_off_mask == 0U);
     assert(pwr_off_log_n == 1U && pwr_off_dpy_log[0] == 0x2000U);
 
@@ -4195,10 +4258,10 @@ int main(void) {{
     dev.dsc_pending_power_off_mask = 0x2000U;
     mock_link_train_ok = false;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U;
-    assert(kms_hw_commit_head(&dev, &c) == -EIO);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
     assert((dev.dsc_pending_power_off_mask & 0x2000U) != 0U); /* Failed enable preserves obligation */
     mock_link_train_ok = true;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.dsc_pending_power_off_mask == 0U && pwr_off_log_n == 0U);
 
     /* 6. Minor C4IM9: Failed kms_set_monitor_power_gsp(false) on disable preserves
@@ -4213,14 +4276,14 @@ int main(void) {{
     mock_power_off_rc = -EIO;
     u32 ko_before = detach_kickoff_calls;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     assert(detach_kickoff_calls == ko_before + 1U);
     assert(!dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0U);
     assert(dev.dsc_pending_power_off_mask == 0x2000U &&
            dev.heads[0].hw_pending_cleanup_dpy_mask == 0x2000U);
 
     /* Retry disable while power-off still fails: skips Core detach and stays retryable! */
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     assert(detach_kickoff_calls == ko_before + 1U);
     assert(dev.dsc_pending_power_off_mask == 0x2000U &&
            dev.heads[0].hw_pending_cleanup_dpy_mask == 0x2000U);
@@ -4229,7 +4292,7 @@ int main(void) {{
     mock_link_train_ok = true;
     mock_link_train_dsc = false;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x0800U; c.mode.pixel_clock_khz = 148500U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x0800U);
     assert(dev.dsc_pending_power_off_mask == 0x2000U &&
            dev.heads[0].hw_pending_cleanup_dpy_mask == 0x2000U);
@@ -4237,7 +4300,7 @@ int main(void) {{
     /* Once power-off recovers, disabling B powers off BOTH B and retained A! */
     mock_power_off_rc = 0;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
     assert(pwr_off_log_n == 2U && pwr_off_dpy_log[0] == 0x0800U && pwr_off_dpy_log[1] == 0x2000U);
 
@@ -4251,7 +4314,7 @@ int main(void) {{
     u32 lt_before = link_train_calls;
     mock_validate_mode_rc = -EINVAL;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.mode.pixel_clock_khz = 1188000U;
-    assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EINVAL);
     assert(detach_kickoff_calls == ko_before && link_train_calls == lt_before);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
     mock_validate_mode_rc = 0;
@@ -4268,7 +4331,7 @@ int main(void) {{
     pwr_off_log_n = 0U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     assert(dev.heads[0].hw_disable_cleanup_pending && dev.dsc_pending_power_off_mask == 0x2000U);
     kms_dp_cancel_pending_power_off_locked(&dev, 0x2000U);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.dsc_teardown_sink_mask == 0x2000U);
@@ -4276,7 +4339,7 @@ int main(void) {{
     mock_link_train_ok = true;
     mock_link_train_dsc = false;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x0800U; c.mode.pixel_clock_khz = 148500U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_pending_power_off_mask == 0U && pwr_off_log_n == 0U);
 
     /* Same for cleanup-only disable retry after DPMS ON canceled power-off, including
@@ -4290,14 +4353,14 @@ int main(void) {{
     pwr_off_log_n = 0U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     kms_dp_cancel_pending_power_off_locked(&dev, 0x2000U);
     assert(dev.dsc_pending_power_off_mask == 0U);
     /* Failed cleanup-only retry MUST NOT re-arm dsc_pending_power_off_mask! */
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.dsc_teardown_sink_mask == 0x2000U);
     mock_teardown_ok = true;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_pending_power_off_mask == 0U && pwr_off_log_n == 0U);
 
     /* 9. Minor C6_ug: Confirmed disconnect BEFORE first disable suppresses arming OFF even
@@ -4315,7 +4378,7 @@ int main(void) {{
     pwr_off_log_n = 0U;
     mock_teardown_ok = false;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     assert(dev.dsc_pending_power_off_mask == 0U && dev.dsc_teardown_fec_mask == 0x2000U);
     /* A reconnects -> dsc_disconnected_mask clears; enabling B finishes FEC cleanup with 0 OFFs! */
     dev.dsc_disconnected_mask = 0U;
@@ -4323,13 +4386,13 @@ int main(void) {{
     mock_link_train_ok = true;
     mock_link_train_dsc = false;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x0800U; c.mode.pixel_clock_khz = 148500U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(dev.dsc_teardown_fec_mask == 0U && dev.dsc_pending_power_off_mask == 0U && pwr_off_log_n == 0U);
 
     /* Immediate OFF path on already-disconnected display also suppresses power-off! */
     dev.dsc_disconnected_mask = 0x0800U;
     c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(pwr_off_log_n == 0U && dev.dsc_pending_power_off_mask == 0U);
     dev.dsc_disconnected_mask = 0U;
     return 0;
@@ -4456,7 +4519,6 @@ static bool mock_dsc_plan_ok = true;
 static u32 mock_caps_calls = 0U;
 static u32 mock_aux_calls = 0U;
 
-static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
 }}
@@ -4786,6 +4848,16 @@ int main(void) {{
 
         open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
+        alloc_abi = "\n".join(
+            line for line in src.splitlines()
+            if line.startswith((
+                "#define NV_RS_KMS_VERSION_LEN ",
+                "#define NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET ",
+                "#define NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS ",
+            ))
+        ) + "\n" + extract_block(
+            src, "struct nv_rs_kms_alloc_device_req_head {", "\tu32 disp_handles[8];\n};"
+        )
 
         harness = f"""
 #define _POSIX_C_SOURCE 200809L
@@ -4807,8 +4879,7 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_MAX_CONNECTORS 16U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
-#define NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET 128U
-#define NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS 0U
+{alloc_abi}
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
@@ -4822,10 +4893,6 @@ static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock;
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
 
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
-struct nv_rs_kms_alloc_device_req_head {{ u32 rm_device_id; u32 mig_device; }};
-struct nv_rs_kms_alloc_device_reply_head {{
-    u32 status; u32 device_handle; u32 subdevice_mask; u32 num_heads; u32 num_disps; u32 disp_handles[1];
-}};
 struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
 struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
 struct nv_rs_kms_device {{
@@ -4833,7 +4900,7 @@ struct nv_rs_kms_device {{
 }};
 struct nv_rs_kms_device_slot {{
     bool in_use; bool has_ownership; bool conns_valid;
-    u32 handle; u32 rm_device_id; u32 mig_device;
+    u32 handle; u32 rm_device_id; u32 gpu_id; u32 mig_device;
     u32 num_disps; u32 num_heads; u32 num_conns;
     u32 dynamic_dpy_interest_mask;
     struct nv_rs_kms_device *kms_dev;
@@ -4885,7 +4952,7 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_m
 
 int main(void) {{
     struct nv_rs_modeset_file f;
-    u8 buf[256];
+    u8 buf[1024];
     struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)buf, .size = sizeof(buf) }};
     struct nv_rs_kms_alloc_device_req_head *req = (void *)buf;
     struct nv_rs_kms_alloc_device_reply_head *rep = (void *)(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET);
