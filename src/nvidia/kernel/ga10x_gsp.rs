@@ -3950,9 +3950,9 @@ impl Ga10xGsp {
         unsafe { nv_rs_firmware_release(handle) };
         build_res?;
         self.launch_reached = true;
-        let run_res = self.run(3, SEC2, 0, Some(0));
+        let (m0, m1) = self.run(3, SEC2, 0, Some(0))?;
+        // a falcon that did not halt may still read the image: on failure it goes in free_all, after the reset
         self.frts.buf.free(&mut self.dma);
-        let (m0, m1) = run_res?;
         let scratch15 = self.rd(0x11_80fc);
         self.note(
             b"ad10x scrubber done (mbox0, mbox1, scratch15)\0",
@@ -5337,11 +5337,10 @@ impl Ga10xGsp {
     /// `EXEC_GENERIC_BOOTLOADER` (Turing) run; other kernel-side commands are only logged in this boot-only mode;
     /// refusals are logged as the reference does.
     ///
-    /// A failed falcon command takes the GSP-RM transport out of service (`running = false`, `Err(ENODEV)`), as a
-    /// message that cannot be skipped does: GSP-RM may sit suspended waiting for the binary (the core is resumed
-    /// only at its end), so no later RPC may be sent to it. The reference only logs here ("GMCAPI event failed") and
-    /// relies on its RPC timeout and GPU recovery handling, which nvidia_rs does not have; every later request would
-    /// otherwise wait out its timeout under `nv_rs_rmapi_lock`.
+    /// A failed or refused falcon command is logged and the drain continues, as stock `_kgspRpcDrainOneEvent`
+    /// ("GMCAPI event 0x%08x failed"). A halt timeout in `exec_hs_binary` / `exec_generic_bootloader` skips
+    /// `core_resume`, so GSP-RM may sit waiting and later RPCs time out under the RM lock. `gsp_strict=1` stops
+    /// the transport here instead ([`Self::failed_falcon_request`]).
     #[inline(never)]
     fn gmc_event_gmc(&mut self, command: u32, size: u32) -> Result<(), i32> {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
