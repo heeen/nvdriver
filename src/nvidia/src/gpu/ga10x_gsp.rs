@@ -2966,6 +2966,8 @@ pub mod function {
     pub const EVENT_POST_EVENT: u32 = 0x1003;
     pub const EVENT_RC_TRIGGERED: u32 = 0x1004;
     pub const EVENT_MMU_FAULT_QUEUED: u32 = 0x1005;
+    /// 615 and later: GSP-RM asks for `ECC_NOTIFIER_WRITE_ACK` (`_kgspRpcEccPossibleErrFastPath`).
+    pub const EVENT_ECC_POSSIBLE_ERR_FAST_PATH: u32 = 0x102a;
     pub const EVENT_OS_ERROR_LOG: u32 = 0x1006;
     pub const EVENT_UCODE_LIBOS_PRINT: u32 = 0x100c;
     pub const EVENT_PERF_BRIDGELESS_INFO_UPDATE: u32 = 0x100f;
@@ -4234,15 +4236,17 @@ pub const fn encode_nv_notification(
     ]
 }
 
-/// Formats slot 0 of a channel's error notifier for `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER`
-/// (`ROBUST_CHANNEL_GR_EXCEPTION`, `NV2080_ENGINE_TYPE_*` in `info16`, status `0xffff`).
+/// Formats slot 0 of a channel's error notifier as `krcErrorSetNotifier_IMPL` does: `except_type` in `info32`
+/// (`ROBUST_CHANNEL_GR_EXCEPTION` for `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER`, the RC's Xid for an RC),
+/// `NV2080_ENGINE_TYPE_*` in `info16`, status `0xffff`.
 pub const fn error_notifier_record(
     time_ns: u64,
+    except_type: u32,
     engine_nv2080: u32,
 ) -> [u8; NV_NOTIFICATION_BYTES] {
     encode_nv_notification(
         time_ns,
-        ROBUST_CHANNEL_GR_EXCEPTION,
+        except_type,
         engine_nv2080 as u16,
         ERROR_NOTIFIER_STATUS,
     )
@@ -9633,7 +9637,7 @@ mod tests {
 
         // `notifyFillNvNotification` places TimeHi in nanoseconds[0] (+0) and TimeLo in
         // nanoseconds[1] (+4), then info32 (+8), info16 (+12), status (+14).
-        let rec = error_notifier_record(0x0123_4567_89ab_cdef, 0x0009);
+        let rec = error_notifier_record(0x0123_4567_89ab_cdef, ROBUST_CHANNEL_GR_EXCEPTION, 0x0009);
         assert_eq!(rd32(&rec, 0).unwrap(), 0x0123_4567);
         assert_eq!(rd32(&rec, 4).unwrap(), 0x89ab_cdef);
         assert_eq!(rd32(&rec, 8).unwrap(), ROBUST_CHANNEL_GR_EXCEPTION);
@@ -9657,7 +9661,7 @@ mod tests {
         assert_eq!(notifier_prefix_tail(0), (12, 4));
         assert_eq!(notifier_prefix_tail(51), (14, 2));
 
-        let rec = error_notifier_record(0x1122_3344_5566_7788, 0x0009);
+        let rec = error_notifier_record(0x1122_3344_5566_7788, ROBUST_CHANNEL_GR_EXCEPTION, 0x0009);
         for off in [0u64, 1, 2, 3, 4, 51] {
             let vram = std::cell::RefCell::new([0xaau8; 96]);
             let mut writes: std::vec::Vec<(u64, u32, [u8; 2], [u8; 2])> = std::vec::Vec::new();

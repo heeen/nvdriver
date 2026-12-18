@@ -81,10 +81,39 @@ fn rc_triggered_decodes_the_observed_tu117_mmu_fault() {
             scope: RC_SCOPE_TSG,
             partition: 3,
             fault_va: 0xde_adbe_0000,
+            ..RcTriggered::default()
         }
     );
-    // ends before mmuFaultAddrHi
-    assert_eq!(RcTriggered::parse(&rc_payload(31, 8, 0)[..0x23]), None);
+    // ends before rcJournalBufferSize
+    assert_eq!(RcTriggered::parse(&rc_payload(31, 8, 0)[..0x2b]), None);
+}
+
+fn decode_rc(abi: &crate::gpu::gsp_event::RpcAbi, p: &[u8]) -> Option<RcTriggered> {
+    match crate::gpu::gsp_event::decode(abi, abi.event("RC_TRIGGERED")?, p) {
+        crate::gpu::gsp_event::Event::RcTriggered(rc) => Some(rc.xid_report()),
+        _ => None,
+    }
+}
+
+#[test]
+fn rc_triggered_620_names_its_channel_by_instance_block() {
+    let abi = crate::profile::v620_73_04::PROFILE.rpc;
+    let mut p = rc_payload(31, 8, 0);
+    p.resize(0x44, 0);
+    set::u32(&mut p, 0x2c, RC_CHANNEL_INFO_TYPE_INSTBLK);
+    set::u32(&mut p, 0x30, 0x0012_3000);
+    set::u32(&mut p, 0x34, 0x1);
+    set::u32(&mut p, 0x38, INST_BLOCK_APERTURE_VIDEO_MEMORY);
+    let rc = decode_rc(abi, &p).unwrap();
+    assert_eq!((rc.xid, rc.chid, rc.scope), (31, 8, RC_SCOPE_TSG));
+    assert_eq!(
+        (rc.info_type, rc.inst, rc.inst_aperture),
+        (RC_CHANNEL_INFO_TYPE_INSTBLK, 0x1_0012_3000, 0)
+    );
+    // the 580 layout has no such fields: a 580 payload decodes as named by ChID
+    assert_eq!(RcTriggered::parse(&p).unwrap().info_type, 0);
+    // ends before rcJournalBufferSize
+    assert_eq!(decode_rc(abi, &p[..0x3f]), None);
 }
 
 #[test]
@@ -976,7 +1005,7 @@ fn rc_pending_keeps_order_and_counts_drops() {
 fn rc_pending_fast_path_owes_the_ack_after_earlier_rcs() {
     let mut q = RcPending::default();
     assert!(q.push(&rc(31, 1)));
-    assert!(q.push(&rc(XID_FAST_PATH, 0)));
+    q.owe_ack();
     assert!(!q.is_empty());
     // the RC queued before the fast path is delivered first
     assert!(!q.take_ack());

@@ -889,7 +889,8 @@ pub(crate) struct Ga10xGsp {
     pub scrub_watch_chid: u32,
     pub scrub_rc: bool,
     /// `ECC_NOTIFIER_WRITE_ACK` is due (`_kgspRpcEccPossibleErrFastPath`; 580.178.04: `_kgspRpcRCTriggered` on
-    /// `ROBUST_CHANNEL_FAST_PATH_ERROR`); sent by [`Self::flush_async`] once the message being read is done.
+    /// `ROBUST_CHANNEL_FAST_PATH_ERROR`). The request is recorded on [`Self::rc_pending`] and sent after the RCs
+    /// queued before it have been delivered (`gsp_route::deliver_gsp_rcs`, [`Self::flush_rc_ack`]).
     ecc_ack_pending: bool,
     /// Sends of the owed `ECC_NOTIFIER_WRITE_ACK` that published nothing, in a row: deferred event passes retry it
     /// until [`ECC_ACK_RETRIES`], then it is dropped and logged.
@@ -2718,8 +2719,7 @@ impl Ga10xGsp {
                 // `ROBUST_CHANNEL_FAST_PATH_ERROR` record with `ECC_NOTIFIER_WRITE_ACK` and stops there.
                 // The ack is owed until the RCs queued before it have been delivered (`RcPending`).
                 if abi.event("ECC_POSSIBLE_ERR_FAST_PATH").is_none() && rc.except_type == gsp_xid::XID_FAST_PATH {
-                    let report = rc.xid_report();
-                    let _ = self.rc_pending.push(&report);
+                    self.rc_pending.owe_ack();
                     // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
                     // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
                     // context.
@@ -2728,35 +2728,35 @@ impl Ga10xGsp {
                     if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
                         self.scrub_rc = true;
                     }
-                    return Ok(());
-                }
-                let rc = rc.xid_report();
-                self.error(
-                    b"GSP-RM: RC triggered (engine, chid, type, fault address)\0",
-                    u64::from(rc.engine),
-                    u64::from(rc.chid),
-                    u64::from(rc.xid),
-                    rc.fault_va,
-                );
-                if self.xid.push_rc_triggered(&rc) {
-                    self.xids_later();
-                }
-                if self.rc_pending.push(&rc) {
-                    // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
-                    // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
-                    // context.
-                    unsafe { nv_rs_rmapi_engine_events_later() };
                 } else {
+                    let rc = rc.xid_report();
                     self.error(
-                        b"GSP-RM: RC notification ring full, clients not woken (engine, chid, type, dropped)\0",
+                        b"GSP-RM: RC triggered (engine, chid, type, fault address)\0",
                         u64::from(rc.engine),
                         u64::from(rc.chid),
                         u64::from(rc.xid),
-                        u64::from(self.rc_pending.dropped),
+                        rc.fault_va,
                     );
-                }
-                if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
-                    self.scrub_rc = true;
+                    if self.xid.push_rc_triggered(&rc) {
+                        self.xids_later();
+                    }
+                    if self.rc_pending.push(&rc) {
+                        // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
+                        // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
+                        // context.
+                        unsafe { nv_rs_rmapi_engine_events_later() };
+                    } else {
+                        self.error(
+                            b"GSP-RM: RC notification ring full, clients not woken (engine, chid, type, dropped)\0",
+                            u64::from(rc.engine),
+                            u64::from(rc.chid),
+                            u64::from(rc.xid),
+                            u64::from(self.rc_pending.dropped),
+                        );
+                    }
+                    if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
+                        self.scrub_rc = true;
+                    }
                 }
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
@@ -2804,8 +2804,12 @@ impl Ga10xGsp {
                     u64::from(fw::rd32(p, 0).unwrap_or(0)), u64::from(fw::rd32(p, 4).unwrap_or(0)));
             }
             Event::EccPossibleErrFastPath => {
-                // `_kgspRpcEccPossibleErrFastPath` (615.71.09+): NV_RM_RPC_ECC_NOTIFIER_WRITE_ACK
-                self.ecc_ack_pending = true;
+                // `_kgspRpcEccPossibleErrFastPath` (615.71.09+): acked once the RCs before it reached their clients
+                self.rc_pending.owe_ack();
+                // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
+                // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
+                // context.
+                unsafe { nv_rs_rmapi_engine_events_later() };
             }
             Event::PmuHalted => {
                 // `_kgspRpcGspEventPmuHalted`: bFatalError, no further RPC

@@ -445,6 +445,7 @@ impl Objects {
         err_ctxdma: u32,
         err_ctxdma_id: u64,
         alloc_seq: u64,
+        with_notifier: bool,
     ) {
         let c = &mut self.chan[slot];
         c.client = client;
@@ -452,6 +453,11 @@ impl Objects {
         c.parent = tsg;
         c.tsg = tsg;
         c.chid = chid;
+        c.inst = 0x10_0000 + u64::from(chid) * 0x1000;
+        if with_notifier {
+            // a system-memory error notifier, slot 0 at offset 0
+            (c.err, c.err_mem, c.err_size) = (1, 0x3000 + chid, 64);
+        }
         c.err_ctxdma = err_ctxdma;
         c.err_ctxdma_id = err_ctxdma_id;
         c.alloc_seq = alloc_seq;
@@ -2963,11 +2969,14 @@ fn write_error_notifier_slot0(
     write_notifier_slot(g, ch, 0, rec)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn set_error_notifier_with(
     g: &mut Ga10xGpu,
     client: u32,
     object: u32,
     each_in_tsg: bool,
+    except_type: u32,
+    engine: Option<u32>,
     mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
     mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
@@ -2975,7 +2984,7 @@ fn set_error_notifier_with(
     let Some(c) = g.objs.live_chan(client, object) else {
         return ST_OBJECT_NOT_FOUND;
     };
-    let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    let engine = engine.or_else(|| chan_engine_nv2080(g, c)).unwrap_or(1);
     let (ch_client, ch_tsg, ch_err_ctxdma, ch_err_ctxdma_id) = (
         g.objs.chan[c].client,
         g.objs.chan[c].tsg,
@@ -2991,7 +3000,7 @@ fn set_error_notifier_with(
             let member = &g.objs.chan[idx];
             // Stock `krcErrorSetNotifier_IMPL` invokes the notifier writer per TSG member,
             // sampling PTIMER independently inside each member's write (`method_notification.c`).
-            let rec = fw::error_notifier_record(sample_time(g), engine);
+            let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
             let st = write_slot(g, member, &rec);
             if st != 0 {
                 return if notify_err != 0 { notify_err } else { st };
@@ -3006,7 +3015,7 @@ fn set_error_notifier_with(
         }
         notify_err
     } else {
-        let rec = fw::error_notifier_record(sample_time(g), engine);
+        let rec = fw::error_notifier_record(sample_time(g), except_type, engine);
         let st = write_slot(g, &g.objs.chan[c], &rec);
         if st == 0 && ch_err_ctxdma != 0 {
             return on_write(g, ch_err_ctxdma, ch_err_ctxdma_id);
@@ -3015,50 +3024,75 @@ fn set_error_notifier_with(
     }
 }
 
-/// The channels whose error-notifier listeners an `EVENT_RC_TRIGGERED` wakes
-/// (`krcErrorSendEventNotificationsCtxDma_FWCLIENT`, 580.178.04): the live channel holding `chid`, or
-/// with `tsg_scope` every member of its TSG in `pChanList` order. GSP-RM already wrote the
-/// notifiers, so `on_channel` only gets each channel's client and error ContextDma (handle, id).
-/// `false` when no live channel holds `chid` (stock: `NV_ERR_INVALID_CHANNEL`, nothing notified).
+/// How an `EVENT_RC_TRIGGERED` names its channel: by ChID (`kfifoChidMgrGetKernelChannel`), or from 615 on
+/// optionally by instance block (`kfifoConvertInstToKernelChannel_GM107`, which matches the gfid, aperture and
+/// address; ours are all PF channels with their instance block in video memory).
+#[derive(Clone, Copy)]
+pub(crate) enum RcChannel {
+    Chid(u32),
+    Inst(u64),
+}
+
+/// The live channel an `EVENT_RC_TRIGGERED` names, as `(client, handle)`. `None` is stock's
+/// `NV_ERR_INVALID_CHANNEL`: nothing is notified.
+#[inline(never)]
+pub(crate) fn rc_channel(g: &Ga10xGpu, key: RcChannel) -> Option<(u32, u32)> {
+    let objs = &g.objs;
+    objs.chan[..objs.chan_end]
+        .iter()
+        .find(|c| {
+            c.handle != 0
+                && !c.host_retired
+                && match key {
+                    RcChannel::Chid(chid) => c.chid == chid,
+                    RcChannel::Inst(inst) => c.inst == inst,
+                }
+        })
+        .map(|c| (c.client, c.handle))
+}
+
+/// The channels an RC on `(client, handle)` notifies (`krcErrorSendEventNotificationsCtxDma_FWCLIENT`): the
+/// channel, or with `tsg_scope` every live member of its TSG in `pChanList` order. `on_channel` gets each one's
+/// client, handle and error ContextDma (handle, id).
 #[inline(never)]
 pub(crate) fn rc_channels(
     g: &Ga10xGpu,
-    chid: u32,
+    client: u32,
+    handle: u32,
     tsg_scope: bool,
-    mut on_channel: impl FnMut(u32, u32, u64),
-) -> bool {
+    mut on_channel: impl FnMut(u32, u32, u32, u64),
+) {
     let objs = &g.objs;
-    let Some(c) = objs.chan[..objs.chan_end]
-        .iter()
-        .position(|c| c.handle != 0 && !c.host_retired && c.chid == chid)
-    else {
-        return false;
+    let Some(c) = objs.live_chan(client, handle) else {
+        return;
     };
     let ch = &objs.chan[c];
     if tsg_scope && ch.tsg != 0 {
         let mut prev_seq = 0u64;
         while let Some((seq, idx)) = objs.next_tsg_member(ch.client, ch.tsg, prev_seq) {
             let m = &objs.chan[idx];
-            on_channel(m.client, m.err_ctxdma, m.err_ctxdma_id);
+            on_channel(m.client, m.handle, m.err_ctxdma, m.err_ctxdma_id);
             prev_seq = seq;
         }
     } else {
-        on_channel(ch.client, ch.err_ctxdma, ch.err_ctxdma_id);
+        on_channel(ch.client, ch.handle, ch.err_ctxdma, ch.err_ctxdma_id);
     }
-    true
 }
 
 /// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`): CPU-RM only on GSP-RM
 /// (`kchannelCtrlCmdSetErrorNotifier_IMPL` -> `krcErrorSetNotifier_IMPL` in 580.178.04 & 620.73.04).
-/// Writes slot 0 (`ROBUST_CHANNEL_GR_EXCEPTION`, engine type, status `0xffff`) of the channel's
-/// error notifier, or of every channel in its explicit TSG when `each_in_tsg` is set; stops on
-/// the first channel without a valid error notifier with `NV_ERR_OBJECT_NOT_FOUND`.
+/// Writes slot 0 (`except_type`, the engine type, status `0xffff`) of the channel's error notifier, or of every
+/// channel in its explicit TSG when `each_in_tsg` is set; stops on the first channel without a valid error notifier
+/// with `NV_ERR_OBJECT_NOT_FOUND`. `engine` (`NV2080_ENGINE_TYPE_*`) defaults to the channel's. The control writes
+/// `ROBUST_CHANNEL_GR_EXCEPTION`; a 615+ RC writes its Xid and engine (`_kgspRpcRCTriggered`).
 #[inline(never)]
 pub(crate) fn set_error_notifier(
     g: &mut Ga10xGpu,
     client: u32,
     object: u32,
     each_in_tsg: bool,
+    except_type: u32,
+    engine: Option<u32>,
     on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
 ) -> u32 {
     set_error_notifier_with(
@@ -3066,6 +3100,8 @@ pub(crate) fn set_error_notifier(
         client,
         object,
         each_in_tsg,
+        except_type,
+        engine,
         ptimer,
         write_error_notifier_slot0,
         on_write,
@@ -4197,7 +4233,7 @@ mod tests {
     }
 
     #[test]
-    fn rc_channels_finds_the_chid_and_walks_its_tsg_in_list_order() {
+    fn rc_channel_finds_chid_or_instance_block_and_rc_channels_walks_its_tsg_in_list_order() {
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             crate::ga10x::with_test_control_gpu(1, gsp, || {
                 let g = crate::ga10x::get(1).unwrap();
@@ -4209,23 +4245,27 @@ mod tests {
                     (1, 9, 0, 30, false),
                     (3, 10, 0x2004, 15, true),
                 ] {
-                    g.objs.test_add_chan(slot, client, tsg, chid, err_ctxdma, u64::from(err_ctxdma), alloc_seq);
+                    g.objs.test_add_chan(slot, client, tsg, chid, err_ctxdma, u64::from(err_ctxdma), alloc_seq, false);
                     g.objs.chan[slot].host_retired = host_retired;
                 }
-                let walk = |chid: u32, tsg_scope: bool| {
+                let ch8 = Some((client, 0xc36f_0008));
+                assert_eq!(rc_channel(g, RcChannel::Chid(8)), ch8);
+                assert_eq!(rc_channel(g, RcChannel::Inst(g.objs.chan[0].inst)), ch8);
+                // no live channel holds it: stock's NV_ERR_INVALID_CHANNEL, nothing notified
+                assert_eq!(rc_channel(g, RcChannel::Chid(10)), None);
+                assert_eq!(rc_channel(g, RcChannel::Chid(99)), None);
+                assert_eq!(rc_channel(g, RcChannel::Inst(0x1234_5000)), None);
+                let walk = |tsg_scope: bool| {
                     let mut seen = std::vec::Vec::new();
-                    let found = rc_channels(g, chid, tsg_scope, |c, ctxdma, id| {
+                    rc_channels(g, client, 0xc36f_0008, tsg_scope, |c, h, ctxdma, id| {
                         assert_eq!((c, id), (client, u64::from(ctxdma)));
-                        seen.push(ctxdma);
+                        seen.push((h, ctxdma));
                     });
-                    (found, seen)
+                    seen
                 };
-                assert_eq!(walk(8, false), (true, std::vec![0x2002]));
+                assert_eq!(walk(false), std::vec![(0xc36f_0008, 0x2002)]);
                 // TSG scope: alloc_seq order, the retired member skipped, a member without a ContextDma passed as 0
-                assert_eq!(walk(8, true), (true, std::vec![0x2001, 0x2002, 0]));
-                // no live channel holds the ChID: stock's NV_ERR_INVALID_CHANNEL, nothing notified
-                assert_eq!(walk(10, true), (false, std::vec![]));
-                assert_eq!(walk(99, false), (false, std::vec![]));
+                assert_eq!(walk(true), std::vec![(0xc36f_0007, 0x2001), (0xc36f_0008, 0x2002), (0xc36f_0009, 0)]);
             });
         });
     }
@@ -4271,6 +4311,8 @@ mod tests {
                     client,
                     0xc36f_0001,
                     true,
+                    fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                    None,
                     |_| {
                         ts_samples += 1;
                         0x1000_0000_0000_0000 + ts_samples
@@ -4298,6 +4340,25 @@ mod tests {
                     "each live TSG member must sample ptimer independently"
                 );
 
+                // An RC (615+) writes its own Xid and engine instead of the control's GR exception and channel engine.
+                let mut recs = std::vec::Vec::new();
+                let st = set_error_notifier_with(
+                    g,
+                    client,
+                    0xc36f_0001,
+                    false,
+                    31,
+                    Some(5),
+                    |_| 0,
+                    |_, _, rec| {
+                        recs.push((fw::rd32(rec, 8).unwrap(), fw::rd16(rec, 12).unwrap(), fw::rd16(rec, 14).unwrap()));
+                        0
+                    },
+                    |_, _, _| 0,
+                );
+                assert_eq!(st, 0);
+                assert_eq!(recs, std::vec![(31, 5, 0xffff)]);
+
                 // Failed write on single channel does not notify and samples ptimer exactly once.
                 let mut single_fail = std::vec::Vec::new();
                 let mut single_samples = 0u64;
@@ -4306,6 +4367,8 @@ mod tests {
                     client,
                     0xc36f_0001,
                     false,
+                    fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                    None,
                     |_| {
                         single_samples += 1;
                         single_samples
@@ -4328,6 +4391,8 @@ mod tests {
                     client,
                     0xc36f_0001,
                     true,
+                    fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                    None,
                     |_| 1,
                     |_, ch, _| {
                         if ch.handle == 0xc36f_0002 {
@@ -4352,6 +4417,8 @@ mod tests {
                     client,
                     0xc36f_0001,
                     true,
+                    fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                    None,
                     |_| 1,
                     |_, ch, _| {
                         written_before_stop.push(ch.handle);
@@ -4379,6 +4446,8 @@ mod tests {
                     client,
                     0xc36f_0001,
                     true,
+                    fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                    None,
                     |_| 1,
                     |_, ch, _| {
                         written.push(ch.handle);

@@ -122,6 +122,9 @@ FIXED_ENCODER = {
 }
 # version -> OGKM checkout, filled by `use_ogkm` (`add --ogkm`).
 OGKM_TREES = {}
+# Event structs we decode, measured per release: their offsets go into RpcAbi (`rc_*`), so a
+# layout that differs across releases is expected and needs no review.
+DECODED_STRUCTS = ("rpc_rc_triggered_v17_02",)
 
 # Closed-driver controls we build ourselves. Confirmed against the 580 method table.
 CLOSED_CONTROLS = (
@@ -434,7 +437,9 @@ def read_hal(version: str) -> dict:
     minor = int(minor_m.group(1), 16)
     ip = (major << 24) | (minor << 16)
     private = (root / "src/nvidia/generated/g_rpc_private.h").read_text()
+    enums = (root / "src/nvidia/inc/kernel/vgpu/rpc_global_enums.h").read_text()
     return {
+        "fast_path_event": re.search(r"^\s*E\(ECC_POSSIBLE_ERR_FAST_PATH,", enums, re.M) is not None,
         "version": version,
         "root": root,
         "vgx_major": major,
@@ -682,6 +687,7 @@ def render_rust(facts: dict) -> str:
         dup = layout_of(rel, rel["slots"]["rpcDupObject"])
         root = layout_of(rel, rel["slots"]["rpcAllocRoot"])
         unload = layout_of(rel, rel["slots"]["rpcUnloadingGuestDriver"])
+        rc = rel["layouts"]["rpc_rc_triggered_v17_02"]
         lines += [
             f"pub static {name}: RpcAbi = RpcAbi {{",
             f'    version: "{version}",',
@@ -711,6 +717,12 @@ def render_rust(facts: dict) -> str:
             f"    alloc_root_bytes: {root['sizeof']},",
             f"    unloading_bytes: {unload['sizeof']},",
             f"    system_info_bytes: {rel['sysinfo']},",
+            f"    rc_journal_size: {field(rc, 'rcJournalBufferSize')},",
+            f"    rc_channel_info_type: {optional_field(rc, 'rcChannelInfoType')},",
+            f"    rc_instblk_lo: {optional_field(rc, 'instblkAddrLo')},",
+            f"    rc_instblk_hi: {optional_field(rc, 'instblkAddrHi')},",
+            f"    rc_instblk_aperture: {optional_field(rc, 'instblkAperture')},",
+            f"    rc_fast_path_event: {'true' if rel['fast_path_event'] else 'false'},",
             "};",
             "",
         ]
@@ -903,7 +915,7 @@ def structs_to_measure(hals: list) -> dict:
     changed = changed_slots({h["version"]: {"slots": h["slots"]} for h in hals})
     need = {}
     for hal in hals:
-        names = list(FIXED_STRUCTS)
+        names = list(FIXED_STRUCTS) + list(DECODED_STRUCTS)
         for slot in SEND_ON:
             fn = hal["slots"].get(slot)
             if fn:
@@ -944,6 +956,7 @@ def collect_releases(versions: list, recorded: dict | None = None) -> dict:
             "numa": probed["numa"],
             "sysinfo": probed.get("sysinfo", 0),
             "slots": hal["slots"],
+            "fast_path_event": hal["fast_path_event"],
             "layouts": probed["layouts"],
         }
     return extracted

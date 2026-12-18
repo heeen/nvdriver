@@ -372,6 +372,9 @@ impl RcTriggered {
             scope: self.scope,
             partition: self.partition_attribution_id,
             fault_va: self.mmu_fault_addr,
+            info_type: self.channel_info_type.unwrap_or(0),
+            inst: self.instblk_addr.unwrap_or(0),
+            inst_aperture: self.instblk_aperture.unwrap_or(0),
         }
     }
 }
