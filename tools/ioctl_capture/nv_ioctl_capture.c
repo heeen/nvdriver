@@ -59,7 +59,7 @@ __attribute__((constructor)) static void register_fork_handlers(void) {
     pthread_atfork(flush_before_fork, unlock_after_fork, reset_after_fork);
 }
 
-static void open_capture_out(void) {
+static void open_capture_out_locked(void) {
     if (inherited_out) {
         fclose(inherited_out);
         inherited_out = NULL;
@@ -73,24 +73,35 @@ static void open_capture_out(void) {
             fclose(c);
         }
         size_t n = 0;
-        for (const char *s = path; *s && n + 1 < sizeof name; s++) {
-            int w = 0;
-            if (s[0] == '%' && s[1] == 'p')
-                w = snprintf(name + n, sizeof name - n, "%d", (int)getpid());
-            else if (s[0] == '%' && s[1] == 'c')
-                w = snprintf(name + n, sizeof name - n, "%s", comm);
-            else {
-                name[n++] = *s;
-                continue;
+        for (const char *s = path; *s; s++) {
+            int w;
+            if (s[0] == '%' && (s[1] == 'p' || s[1] == 'c')) {
+                w = s[1] == 'p' ? snprintf(name + n, sizeof name - n, "%d", (int)getpid())
+                                : snprintf(name + n, sizeof name - n, "%s", comm);
+                s++;
+            } else {
+                w = snprintf(name + n, sizeof name - n, "%c", *s);
             }
-            n += (size_t)w < sizeof name - n ? (size_t)w : sizeof name - n - 1;
-            s++;
+            if (w < 0 || (size_t)w >= sizeof name - n) {
+                // Opening the truncated prefix would append to some other file.
+                fprintf(stderr, "nv_ioctl_capture: NV_CAPTURE_OUT expands past %zu bytes; not capturing\n",
+                        sizeof name - 1);
+                return;
+            }
+            n += (size_t)w;
         }
         name[n] = 0;
         path = name;
     }
     out = fopen(path ? path : "/dev/stderr", "a");
     if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
+}
+
+// Under lock so a fork from another thread sees inherited_out and out either before or after.
+static void open_capture_out(void) {
+    pthread_mutex_lock(&lock);
+    open_capture_out_locked();
+    pthread_mutex_unlock(&lock);
 }
 
 static size_t safe_read(const void *p, void *dst, size_t n) {
@@ -215,7 +226,16 @@ int ioctl(int fd, unsigned long req, ...) {
         pthread_mutex_lock(&lock);
         // Processes appending to one literal NV_CAPTURE_OUT: a record over the stdio buffer is
         // several write()s, so exclude the others across the whole record.
-        flock(fileno(out), LOCK_EX);
+        int locked;
+        while ((locked = flock(fileno(out), LOCK_EX)) < 0 && errno == EINTR)
+            ;
+        static int warned;
+        if (locked < 0 && !warned) {
+            // shortcut: an fs without flock still gets the records; fine with a "%p" per-process file
+            warned = 1;
+            fprintf(stderr, "nv_ioctl_capture: cannot lock the capture file (%s); records from other processes may interleave\n",
+                    strerror(errno));
+        }
         fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dur_ns\":%lld,\"dev\":\"",
                 seq++, (long)syscall(SYS_gettid), dur_ns);
         json_str(dev);
@@ -234,7 +254,7 @@ int ioctl(int fd, unsigned long req, ...) {
         }
         fprintf(out, "}\n");
         fflush(out);
-        flock(fileno(out), LOCK_UN);
+        if (locked == 0) flock(fileno(out), LOCK_UN);
         pthread_mutex_unlock(&lock);
     }
     errno = err;
