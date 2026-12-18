@@ -601,3 +601,14 @@ a new entry starts at SD-26.
 - **Suspect it when**: Policy counts differ after reconfiguration or an extended envelope or GPIO route refuses replay.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
 - **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
+
+## DRM
+
+### SD-14: SEMSURF_EXPORT_TO_SYNCOBJ_POINT frees its chain node on failure
+- **Stock:** 620 `nv_drm_semsurf_export_to_syncobj_point_ioctl` (`nvidia-drm-fence.c:1883-1910`) allocates the `dma_fence_chain` before creating the semsurf fence and jumps to `done` without freeing it when that create fails.
+- **nvdriver:** frees the chain with `dma_fence_chain_free`. Statuses and their order are unchanged.
+- **Why:** a leak on a user-triggerable error path.
+- **Stock's likely reason:** guess: oversight.
+- **Suspect it when:** never expected to matter; listed for completeness.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`).
+- **Status:** open.
