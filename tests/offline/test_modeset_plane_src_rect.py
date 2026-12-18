@@ -110,12 +110,13 @@ struct drm_framebuffer {
     u32 width, height;
     u32 pitches[4];
     struct drm_gem_object *obj[4];
+    struct { u32 id; } base;
 };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0, NV_RS_GEM_DMABUF = 1, NV_RS_GEM_USERMEMORY = 2 };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { u8 block_linear; };
+struct nv_rs_kms_memory { u8 block_linear, no_scanout; };
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
@@ -143,7 +144,8 @@ static inline struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *obj) {
 }
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
-struct drm_plane { enum drm_plane_type type; struct drm_device *dev; };
+struct drm_plane { enum drm_plane_type type; struct drm_device *dev; struct { u32 id; } base; };
+#define pr_warn_ratelimited(...) ((void)0)
 #define to_nv_drm_dev(dev) (&(dev)->nv)
 #define sg_dma_len(sg) ((sg)->len)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
