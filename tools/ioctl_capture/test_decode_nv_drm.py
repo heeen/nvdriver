@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,6 +28,13 @@ class DecodeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.layout = dec.load_layout()
+
+    def test_damaged_cache_is_rebuilt(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(dec, "CACHE", Path(d) / "layout.json"):
+            dec.CACHE.write_text('{"key": "trunc')
+            self.assertEqual(dec.load_layout(), self.layout)
+            self.assertEqual(json.loads(dec.CACHE.read_text()), self.layout)
+            self.assertEqual([p.name for p in Path(d).iterdir()], ["layout.json"])
 
     def test_real_semsurf_fence_create(self):
         d = dec.decode(REAL_CREATE, self.layout)

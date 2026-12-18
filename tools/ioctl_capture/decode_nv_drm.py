@@ -20,8 +20,10 @@ import argparse
 import collections
 import hashlib
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -96,10 +98,12 @@ def load_layout() -> dict:
     sources = [abi.RS_DRM_C, DRM_INCLUDE / "drm.h", DRM_INCLUDE / "drm_mode.h", Path(__file__), Path(abi.__file__)]
     nv620 = abi.sha256_file(NV620_HEADER) if NV620_HEADER.exists() else "no-620-header"
     key = hashlib.sha256(("".join(abi.sha256_file(p) for p in sources) + nv620).encode()).hexdigest()
-    if CACHE.exists():
+    try:
         cached = json.loads(CACHE.read_text())
-        if cached.get("key") == key:
-            return cached
+    except (OSError, ValueError):
+        cached = {}  # missing or damaged cache: rebuild
+    if cached.get("key") == key:
+        return cached
     uapi_text = (DRM_INCLUDE / "drm.h").read_text() + (DRM_INCLUDE / "drm_mode.h").read_text()
     core_fields = [(s, abi.extract_c_struct_fields(uapi_text, s)) for s in CORE_DECODED]
     core_probe = _probe_core(core_fields)
@@ -114,9 +118,17 @@ def load_layout() -> dict:
         e = nv_probe[suffix]
         nv[e["cmd_index"]] = {"name": f"NVIDIA_{suffix}", "struct": e["struct_name"], "size": e["struct_size"], "fields": e["fields"]}
     layout = {"key": key, "core": core, "nv": nv}
+    text = json.dumps(layout, indent=1)
     CACHE.parent.mkdir(parents=True, exist_ok=True)
-    CACHE.write_text(json.dumps(layout, indent=1))
-    return json.loads(CACHE.read_text())  # int keys become str, as on a cache hit
+    fd, tmp = tempfile.mkstemp(dir=CACHE.parent, prefix=CACHE.name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, CACHE)  # never leave a truncated cache behind
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return json.loads(text)  # int keys become str, as on a cache hit
 
 
 def _int(raw: bytes, name: str) -> str:
