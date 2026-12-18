@@ -292,7 +292,8 @@ struct nv_rs_kms_ops {
 						    u64 size);
 	void (*semsurf_destroy)(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_semsurf *ss);
-	/* 0 and *value, or a negative errno when the value could not be read. */
+	/* 0 and *value, or a negative errno when the value could not be read.
+	 * RM-backed surfaces return -EBUSY when the RM locks are held. */
 	int (*semsurf_read)(struct nv_rs_kms_semsurf *ss, u64 index, u64 *value);
 	int (*semsurf_signal)(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
 	int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *ss,

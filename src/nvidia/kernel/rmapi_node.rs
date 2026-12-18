@@ -424,6 +424,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_lock();
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_trylock() -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_ready(gpu_id: u32);
@@ -4062,6 +4064,19 @@ impl RmapiNodeLockGuard {
         }
         unsafe { nv_rs_rmapi_node_lock() };
         Self
+    }
+
+    /// Non-blocking take of the node mutex. `None` when another holder has it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(always)]
+    pub(crate) unsafe fn try_acquire() -> Option<Self> {
+        // SAFETY: C `nv_rs_rmapi_node_trylock` is the mutex_trylock of the same
+        // node mutex `acquire` takes; a non-zero return means this guard owns it.
+        if unsafe { nv_rs_rmapi_node_trylock() } == 0 {
+            None
+        } else {
+            Some(Self)
+        }
     }
 }
 

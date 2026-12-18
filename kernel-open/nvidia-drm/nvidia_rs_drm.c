@@ -1220,7 +1220,7 @@ static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool ex
 		nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_SIGNAL, nf->base.context, nf->sem_index,
 				    nf->wait_value, nf->base.seqno, -ECANCELED);
 	if (do_signal && expired) {
-		/* Read after signaling: semsurf_read may wait for the RM locks. */
+		/* After signaling: a best-effort read that does not wait for the RM locks. */
 		u64 value = 0;
 		int rc = nf->semsurf ? nv_kms.semsurf_read(nf->semsurf, nf->sem_index, &value) : -ENODEV;
 		char held[24] = "unknown";
