@@ -2135,6 +2135,9 @@ static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *dev) { (void)dev
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {
     (void)dev; (void)hs; (void)pre_modeset;
 }
+static void nvdisp_core_update(struct nv_rs_kms_device *d, u32 update, u32 win_mask) {
+    (void)d; (void)update; (void)win_mask;
+}
 static void nvdisp_pb_kickoff(void *c, u32 put) {
     (void)c; (void)put;
     if (saw_cursor_disable_push)
@@ -2232,6 +2235,7 @@ CLOSE_CHANNEL_FIELDS = r"""
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool rm_disp_ready, core_ch_ready;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_memory *lut_mem;
 """
 
 
@@ -2907,6 +2911,9 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     (void)pb; (void)m; (void)d; *put += 8U;
 }}
 static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
+static void nvdisp_core_update(struct nv_rs_kms_device *d, u32 update, u32 win_mask) {{
+    (void)d; (void)update; (void)win_mask;
+}}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; }}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     (void)c; (void)put;
@@ -4182,6 +4189,21 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_POINT_IN0 0x0290U
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
+#define NVDISP_WIN_SET_COMPOSITION_CONTROL 0x02ecU
+#define NVDISP_WIN_SET_COMPOSITION_FACTOR_SELECT 0x02f4U
+#define NVDISP_WIN_SET_INTERLOCK_FLAGS 0x0370U
+#define NVDISP_WIN_SET_WINDOW_INTERLOCK_FLAGS 0x0374U
+#define NVDISP_WIN_SET_ILUT_CONTROL 0x0440U
+#define NVDISP_WIN_SET_CONTEXT_DMA_ILUT 0x0444U
+#define NVDISP_WIN_SET_OFFSET_ILUT 0x0448U
+#define NVDISP_HEAD_SET_OCSC0_CONTROL 0x0240U
+#define NVDISP_HEAD_SET_OCSC0_COEFF_C00 0x0244U
+#define NVDISP_HEAD_SET_OLUT_CONTROL 0x0280U
+#define NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE 0x0284U
+#define NVDISP_HEAD_SET_CONTEXT_DMA_OLUT 0x0288U
+#define NVDISP_HEAD_SET_OFFSET_OLUT 0x028cU
+#define NVDISP_LUT_ENTRIES 1029U
+#define NVDISP_LUT_OUTPUT_OFF 0x2100U
 #define NVDISP_WIN_SET_CONTROL 0x0128U
 #define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
@@ -4232,6 +4254,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_memory *lut_mem;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -4272,12 +4295,14 @@ static void clear_logs(void) {{
     win_log_n = kick_log_n = win_kick_put = poll_sleeps = warnings = 0U;
     memset(core_log, 0, sizeof(core_log));
 }}
-/* The window was sent exactly a window-off, up to its UPDATE. */
+/* The window was sent exactly a window-off, up to its UPDATE, and the core never waits for a window that goes off. */
 static bool win_log_is_off(bool addr) {{
-    return win_log_n == 3U &&
+    return win_log_n == 5U &&
            win_log[0].m == (addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0) && win_log[0].d == 0U &&
            win_log[1].m == (addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0) && win_log[1].d == 0U &&
-           win_log[2].m == NVDISP_WIN_UPDATE && win_log[2].d == 1U && win_kick_put == win_log[2].put;
+           win_log[2].m == NVDISP_WIN_SET_INTERLOCK_FLAGS && win_log[2].d == 0U &&
+           win_log[3].m == NVDISP_WIN_SET_WINDOW_INTERLOCK_FLAGS && win_log[3].d == 1U &&
+           win_log[4].m == NVDISP_WIN_UPDATE && win_log[4].d == 1U && win_kick_put == win_log[4].put;
 }}
 
 struct nv_rs_kms_dp_sink {{ u32 unused; }};
@@ -4327,6 +4352,9 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         core_log[m / 4U].d = d;
     }}
     *put += 8U;
+}}
+static void nvdisp_core_update(struct nv_rs_kms_device *d, u32 update, u32 win_mask) {{
+    (void)d; (void)update; (void)win_mask;
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{
     detach_kickoff_calls++;
@@ -4637,19 +4665,19 @@ int main(void) {{
                     assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && poll_sleeps == 0U);
                     mock_idle_ok = true;
                 }}
-                assert(win_log_n == 3U);
+                assert(win_log_n == 5U);
                 /* The methods stay in the ring after a timeout, so they are not sent again. But the next commit waits
                  * for them again, and succeeds only once the surface is gone. */
                 if (step != 0U) {{
                     poll_sleeps = 0U;
-                    assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && win_log_n == 3U && poll_sleeps == 500U);
+                    assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && win_log_n == 5U && poll_sleeps == 500U);
                     poll_sleeps = 0U;
                     armed_until = 2U;
-                    assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 3U && poll_sleeps == 2U);
+                    assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 5U && poll_sleeps == 2U);
                 }}
                 armed_until = 0xffffffffU;
                 poll_sleeps = 0U;
-                assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 3U && poll_sleeps == 0U);
+                assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 5U && poll_sleeps == 0U);
             }}
             /* The wait runs without the commit lock: it confirms nothing about what was sent meanwhile. */
             armed_until = 0U;
@@ -4717,7 +4745,8 @@ int main(void) {{
             assert(kms_commit_head(&dev, &c) == 0 && win_log_is_off(addr));
             assert(core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].n == 0U);
             /* A modeset that detaches a DSC head first: with a surface the reserved space is enough for the window-off
-             * and the flip, without one the window is not turned off twice. */
+             * and the longest flip, without one the window is not turned off twice. */
+            dev.lut_mem = &fb;
             for (step = 0; step < 2U; step++) {{
                 c.enable = 1U; c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0);
@@ -4729,8 +4758,9 @@ int main(void) {{
                 clear_logs();
                 assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_win_off_unconfirmed);
                 assert(dev.heads[0].hw_win_off == (step != 0U));
-                assert(step != 0U ? win_log_is_off(addr) : win_log_n == 3U + 11U);
+                assert(step != 0U ? win_log_is_off(addr) : win_log_n == 5U + 13U + (addr ? 1U : i == 0U ? 2U : 5U));
             }}
+            dev.lut_mem = NULL;
             /* The takeover of a firmware head leaves the firmware's surface alone and takes the window's owner. */
             memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
             dev.ca_boot_dpy = 0x2000U;

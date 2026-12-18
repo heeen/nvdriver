@@ -728,6 +728,36 @@ a new entry starts at SD-26.
   `kms_restore_disp_instmem`).
 - **Status:** open.
 
+### SD-16: no WINIM channels, and windows not owned before a head is used
+- **Stock:** 580/620 `nvRMSetupEvoChannels` allocates every window immediate channel (C57B) next to each window
+  channel, and `EvoInitWindowMappingC3` assigns windows to heads (`win >> 1`) at init.
+- **nvdriver:** allocates window channels only, and gives a window an owner when its head is first modeset (in a
+  core update of its own, before the interlocked modeset update; see the comment at the `!hs->hw_active` push).
+- **Why:** nothing here uses immediate point-in updates; ownership at modeset was enough. Allocating WINIM and
+  assigning owners early did not change the cursor failure that led here (dumps in nv620-spike/dispdump-winim,
+  -owner).
+- **Stock's likely reason (guess):** WINIM exists for cursor-like point updates that do not wait for a flip, and
+  init-time ownership lets the first modeset interlock without a separate mapping update.
+- **Suspect it when:** a window update fails INVALID_STATE right after a head is enabled, or a window point-in
+  (cursor-like plane move) is needed.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_init_rm_display_session`, `kms_hw_commit_head`).
+- **Status:** open.
+
+### SD-17: C97E+ windows stay in composition bypass; no dither, wider window format bounds
+- **Stock:** `EvoFlipC5Common` gives every window the default identity ILUT and depth composition on all
+  nvdisplay 3+ classes (C97E+ address the LUT by surface address), sets `HEAD_SET_DITHER_CONTROL` (0x221 on a
+  TU104 8 bpc DP head) and core window format usage bounds 0x7.
+- **nvdriver:** the default LUT (ILUT + OLUT + OCSC0) is programmed only for C57E..C67E; C97E+ windows use
+  `COMPOSITION_CONTROL = BYPASS`, so the hardware cursor refuses to enable there (core UPDATE INVALID_STATE, code
+  0x43). Dither is left at 0. Format bounds are 0xe (the packed RGB formats the primary plane advertises).
+- **Why:** C97E LUT addressing is not implemented yet; dither and bounds are cosmetic for 8 bpc RGB scanout.
+- **Stock's likely reason (guess):** composition needs a valid ILUT on nvdisplay 3+, and dither hides banding
+  when the pipe is wider than the panel.
+- **Suspect it when:** on Blackwell, every cursor enable logs `CMDre 0 200 1 5 43`; banding on 8 bpc panels;
+  a format outside 0xe refused by the window.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_default_lut`, window flip composition).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
@@ -770,14 +800,12 @@ a new entry starts at SD-26.
   try if the channel does not read its methods, and roughly 100 to 350 ms if it reads them but the surface stays armed.
   The last close of the device (`kms_put_device_locked`) detaches the heads that use DSC or whose detach is still
   pending. It does so without that lock, because no commit can come any more.
-- **Why:** nvdriver does not interlock window and core updates yet. The head has to go off in any case, because DRM
-  frees the framebuffer after the disable.
+- **Why:** nvdriver interlocks a window with the core only for a flip, not for a window-off yet. The head has to go off
+  in any case, because DRM frees the framebuffer after the disable.
 - **Stock's likely reason:** guess: no dark frame between the two steps, and the core never sees an active head without
   its window.
 - **Suspect it when:** the picture goes dark a frame before the monitor turns off, another monitor stutters while one is
-  turned off or changes its mode, or dmesg has `window not off before the detach`. The channels keep their interlock
-  words, and nvdriver does not write those of the window. A bit that the firmware left there makes the window wait for
-  another channel and is one possible reason for the warning.
+  turned off or changes its mode, or dmesg has `window not off before the detach`.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
