@@ -71,6 +71,7 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_syncobj.h>
 #include <drm/drm_vblank.h>
@@ -5073,17 +5074,12 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
-		/* Stock nv_drm_crtc_create: DEGAMMA_LUT, CTM and GAMMA_LUT of NVKMS_LUT_ARRAY_SIZE.
-		 * Only where nvidia_rs_modeset programs them (stock divergence SD-17). */
-		if (nv_dev->caps.window_channel_class >= 0xc57eU &&
-		    nv_dev->caps.window_channel_class < 0xc97eU) {
-			drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE, true,
-						   NV_RS_KMS_LUT_SIZE);
-			ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base,
-							   NV_RS_KMS_LUT_SIZE);
-			if (ret)
-				goto err_cleanup;
-		}
+		/* Stock nv_drm_crtc_create: DEGAMMA_LUT, CTM and GAMMA_LUT of NVKMS_LUT_ARRAY_SIZE. */
+		drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE, true,
+					   NV_RS_KMS_LUT_SIZE);
+		ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE);
+		if (ret)
+			goto err_cleanup;
 	}
 
 	ret = drm_vblank_init(dev, nv_dev->num_heads);

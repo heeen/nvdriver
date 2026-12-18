@@ -82,7 +82,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
                     with self.subTest(core=hex(core), size=size):
                         self.assertEqual(run(core, 1920, size, 0), 0x800000cf | (index << 8))
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
-                                     (0x2030, 4), (0x209c, 0), (0, 0)]:
+                                     (0x2030, 0x24), (0x209c, 0), (0, 0)]:
                 self.assertEqual(run(0xc37d, 1920, 0, method), expected)
 
 

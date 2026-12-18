@@ -2245,7 +2245,8 @@ CLOSE_CHANNEL_FIELDS = r"""
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool rm_disp_ready, core_ch_ready;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
-    struct nv_rs_kms_memory *lut_mem;
+    struct nv_rs_kms_memory *lut_mem[13];
+    bool color_ready;
 """
 
 
@@ -4203,11 +4204,8 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_COMPOSITION_FACTOR_SELECT 0x02f4U
 #define NVDISP_WIN_SET_INTERLOCK_FLAGS 0x0370U
 #define NVDISP_WIN_SET_WINDOW_INTERLOCK_FLAGS 0x0374U
-#define NVDISP_WIN_SET_ILUT_CONTROL 0x0440U
-#define NVDISP_WIN_SET_CONTEXT_DMA_ILUT 0x0444U
-#define NVDISP_WIN_SET_OFFSET_ILUT 0x0448U
-#define NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE 0x0284U
-#define NVDISP_LUT_CONTROL ((1029U << 8) | (2U << 2))
+#define NVDISP_WIN_C37_SET_PARAMS_CSC_ENABLE (1U << 17)
+#define KMS_LUT_C37 0
 #define NVDISP_WIN_SET_CONTROL 0x0128U
 #define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
@@ -4247,7 +4245,7 @@ struct nv_rs_kms_head_state {{
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings mode, hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
-    bool olut_dirty;
+    bool olut_dirty, csc_custom;
 }};
 struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
@@ -4259,7 +4257,8 @@ struct nv_rs_kms_device {{
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
-    struct nv_rs_kms_memory *lut_mem;
+    struct nv_rs_kms_memory *lut_mem[13];
+    bool color_ready;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -4410,14 +4409,16 @@ static void kms_set_head_color(struct nv_rs_kms_device *d, struct nv_rs_kms_head
                                const struct nv_rs_kms_head_commit *c) {{
     (void)d; (void)hs; (void)c;
 }}
-static u32 kms_ilut_offset(const struct nv_rs_kms_head_state *hs) {{ (void)hs; return 0U; }}
+static int kms_lut_family(const struct nv_rs_kms_device *d) {{
+    return d->caps.window_channel_class >= 0xc57eU ? 1 : 0;
+}}
 static void kms_push_head_olut(struct nv_rs_kms_device *d, u32 hbase, struct nv_rs_kms_head_state *hs) {{
     (void)d; (void)hbase; hs->olut_dirty = false;
 }}
 /* As many methods as the driver sends at most: the reservation has to cover them. */
-static void kms_push_window_csc11(struct nv_rs_kms_device *d, u32 head, const struct nv_rs_kms_head_state *hs) {{
+static void kms_push_window_color(struct nv_rs_kms_device *d, u32 head, const struct nv_rs_kms_head_state *hs) {{
     (void)hs;
-    for (u32 i = 0; i < 13U; i++)
+    for (u32 i = 0; i < 16U; i++)
         nvdisp_pb_push1(&d->win_pb[head], &d->win_put[head], 0U, 0U);
 }}
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor, u32 head,
@@ -4767,7 +4768,7 @@ int main(void) {{
             assert(core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].n == 0U);
             /* A modeset that detaches a DSC head first: with a surface the reserved space is enough for the window-off
              * and the longest flip, without one the window is not turned off twice. */
-            dev.lut_mem = &fb;
+            dev.lut_mem[0] = &fb;
             for (step = 0; step < 2U; step++) {{
                 c.enable = 1U; c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0);
@@ -4779,9 +4780,9 @@ int main(void) {{
                 clear_logs();
                 assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_win_off_unconfirmed);
                 assert(dev.heads[0].hw_win_off == (step != 0U));
-                assert(step != 0U ? win_log_is_off(addr) : win_log_n == 5U + 13U + (addr ? 1U : i == 0U ? 2U : 5U + 13U));
+                assert(step != 0U ? win_log_is_off(addr) : win_log_n == 5U + 13U + 2U + 16U);
             }}
-            dev.lut_mem = NULL;
+            dev.lut_mem[0] = NULL;
             /* The takeover of a firmware head leaves the firmware's surface alone and takes the window's owner. */
             memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
             dev.ca_boot_dpy = 0x2000U;
