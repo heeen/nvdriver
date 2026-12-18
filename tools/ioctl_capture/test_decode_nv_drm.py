@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,31 @@ class DecodeTest(unittest.TestCase):
             self.assertEqual(dec.load_layout(), self.layout)
             self.assertEqual(json.loads(dec.CACHE.read_text()), self.layout)
             self.assertEqual([p.name for p in Path(d).iterdir()], ["layout.json"])
+            key = self.layout["key"]
+            for payload in ("[]", "null", json.dumps({"key": key, "core": self.layout["core"]})):
+                dec.CACHE.write_text(payload)
+                self.assertEqual(dec.load_layout(), self.layout)
+                self.assertEqual(json.loads(dec.CACHE.read_text()), self.layout)
+                self.assertEqual([p.name for p in Path(d).iterdir()], ["layout.json"])
+
+    def test_cache_mode_follows_umask(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(dec, "CACHE", Path(d) / "layout.json"):
+            old = os.umask(0o027)
+            try:
+                dec.load_layout()
+            finally:
+                os.umask(old)
+            self.assertEqual(dec.CACHE.stat().st_mode & 0o777, 0o640)
+
+    def test_unwritable_cache_still_returns_layout(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(dec, "CACHE", Path(d) / "layout.json"):
+            err = io.StringIO()
+            with unittest.mock.patch.object(dec.tempfile, "mkstemp", side_effect=OSError("denied")):
+                with contextlib.redirect_stderr(err):
+                    got = dec.load_layout()
+            self.assertEqual(got, self.layout)
+            self.assertIn("could not write DRM layout cache", err.getvalue())
+            self.assertFalse(dec.CACHE.exists())
 
     def test_real_semsurf_fence_create(self):
         d = dec.decode(REAL_CREATE, self.layout)

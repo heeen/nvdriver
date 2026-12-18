@@ -93,16 +93,47 @@ def _probe_core(structs: list[tuple[str, list[str]]]) -> dict:
     return probe
 
 
+def _cached_layout(key: str) -> dict | None:
+    """A cache hit only when the file is a layout object decode() can index."""
+    try:
+        cached = json.loads(CACHE.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cached, dict) or cached.get("key") != key:
+        return None
+    if not isinstance(cached.get("core"), dict) or not isinstance(cached.get("nv"), dict):
+        return None
+    return cached
+
+
+def _umask_file_mode() -> int:
+    mask = os.umask(0)
+    try:
+        return 0o666 & ~mask
+    finally:
+        os.umask(mask)
+
+
+def _publish_cache(text: str) -> None:
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=CACHE.parent, prefix=CACHE.name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            os.fchmod(f.fileno(), _umask_file_mode())
+        os.replace(tmp, CACHE)  # never leave a truncated cache behind
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def load_layout() -> dict:
     """{"core": {nr: {name, struct, size, fields}}, "nv": {index: {...}}}, from cache or gcc."""
     sources = [abi.RS_DRM_C, DRM_INCLUDE / "drm.h", DRM_INCLUDE / "drm_mode.h", Path(__file__), Path(abi.__file__)]
     nv620 = abi.sha256_file(NV620_HEADER) if NV620_HEADER.exists() else "no-620-header"
     key = hashlib.sha256(("".join(abi.sha256_file(p) for p in sources) + nv620).encode()).hexdigest()
-    try:
-        cached = json.loads(CACHE.read_text())
-    except (OSError, ValueError):
-        cached = {}  # missing or damaged cache: rebuild
-    if cached.get("key") == key:
+    cached = _cached_layout(key)
+    if cached is not None:
         return cached
     uapi_text = (DRM_INCLUDE / "drm.h").read_text() + (DRM_INCLUDE / "drm_mode.h").read_text()
     core_fields = [(s, abi.extract_c_struct_fields(uapi_text, s)) for s in CORE_DECODED]
@@ -119,15 +150,10 @@ def load_layout() -> dict:
         nv[e["cmd_index"]] = {"name": f"NVIDIA_{suffix}", "struct": e["struct_name"], "size": e["struct_size"], "fields": e["fields"]}
     layout = {"key": key, "core": core, "nv": nv}
     text = json.dumps(layout, indent=1)
-    CACHE.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=CACHE.parent, prefix=CACHE.name)
     try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.replace(tmp, CACHE)  # never leave a truncated cache behind
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+        _publish_cache(text)
+    except OSError as e:
+        print(f"warning: could not write DRM layout cache {CACHE}: {e}", file=sys.stderr)
     return json.loads(text)  # int keys become str, as on a cache hit
 
 
