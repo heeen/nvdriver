@@ -2228,6 +2228,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
+                extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
                 extract_function(source, "static int kms_prepare_scanout("),
             ]
         )
@@ -2295,6 +2296,8 @@ static inline void mutex_init(struct mutex *m) { m->locked = 0; m->lock_count = 
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
 static inline void mutex_lock(struct mutex *m) { m->locked++; m->lock_count++; }
 static inline void mutex_unlock(struct mutex *m) { m->locked--; }
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 
 struct ida { uint64_t bits[1024]; };
 static int live_ida_slots = 0;
@@ -2351,6 +2354,8 @@ struct nv_rs_kms_memory {
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
     struct page **pages; u32 cpu_cache; void *kmap_addr; u64 sysmem_pin_token; u32 refcount;
 };
+struct sg_table { int dummy; };
+struct device { int dummy; };
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
@@ -2358,9 +2363,10 @@ struct nv_rs_kms_mem_entry {
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
     bool exported;
-    void *sysmem_dma_sgt;
-    void *sysmem_dma_dev;    bool disowned;
+    bool disowned;
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
