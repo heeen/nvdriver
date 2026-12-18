@@ -41,3 +41,23 @@ a new entry starts at SD-26.
 - **Suspect it when:** `ENABLE_VBLANK_SEM_CONTROL` fails at "map" / "vblank sem surface import (0x3d06)" even though `REGISTER_SURFACE` succeeded, or a surface registered without a retained RM export fd cannot be enabled.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_vblank_sem_map`).
 - **Status:** open.
+
+## DRM
+
+### SD-14: SEMSURF_EXPORT_TO_SYNCOBJ_POINT frees its chain node on failure
+- **Stock:** 620 `nv_drm_semsurf_export_to_syncobj_point_ioctl` (`nvidia-drm-fence.c:1883-1910`) allocates the `dma_fence_chain` before creating the semsurf fence and jumps to `done` without freeing it when that create fails.
+- **nvdriver:** frees the chain with `dma_fence_chain_free`. Statuses and their order are unchanged.
+- **Why:** a leak on a user-triggerable error path.
+- **Stock's likely reason:** guess: oversight.
+- **Suspect it when:** never expected to matter; listed for completeness.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`).
+- **Status:** open.
+
+### SD-27: CPU-only FENCE_WAIT writes post_wait_value without waiting for pre_wait_value
+- **Stock:** 620 `__nv_drm_semsurf_wait_fence_work_cb` (`nvidia-drm-fence.c:1575-1597`) registers an RM waiter `{waitValue = pre, newValue = post}` through `nvKmsKapiRegisterSemaphoreSurfaceCallback` (`nvkms-kapi-sync.c:408-439`). RM writes `newValue` only after the semaphore has reached `waitValue`.
+- **nvdriver:** an RM-backed surface does the same (`REGISTER_WAITER` with `pCallback = NULL`). A CPU-only surface (`rm_client == 0`) writes `post_wait_value` immediately and ignores `pre_wait_value`.
+- **Why:** a CPU-only surface has no GPU writer that could overwrite a later value; the DRM fence context path is RM-backed.
+- **Stock's likely reason:** guess: every DRM semaphore surface is an RM object, so stock has no CPU-only path.
+- **Suspect it when:** a host fixture or a surface created without RM handles sees `post_wait_value` before `pre_wait_value`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_semsurf_signal`).
+- **Status:** open.

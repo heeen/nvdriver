@@ -754,7 +754,6 @@ struct nv_rs_kms_mem_entry {
 
 #define NV_SEMSURF_CMD_REF_MEMORY        0x00da0001U
 #define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
-#define NV_SEMSURF_CMD_SET_VALUE         0x00da0004U
 #define NV_SEMSURF_CMD_UNREGISTER_WAITER 0x00da0005U
 #define NV_RM_STATUS_ALREADY_SIGNALLED   0x0000007bU
 
@@ -7309,7 +7308,8 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 	return val;
 }
 
-static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
+static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 wait_value,
+			      u64 value)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
 	LIST_HEAD(ready);
@@ -7319,16 +7319,23 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 		return -EINVAL;
 
 	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
-		u64 params[2] = { index, value };
+		/* Stock nvKmsKapiRegisterSemaphoreSurfaceCallback(pCallback = NULL): an RM waiter
+		 * that writes newValue once the GPU has reached waitValue, never a plain
+		 * SET_VALUE. Writing early lets the GPU's pending lower release overwrite the
+		 * value, and its acquire then never completes (nvd-6t1). */
+		u64 params[4] = { index, wait_value, value, 0ULL };
 		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-					NV_SEMSURF_CMD_SET_VALUE,
+					NV_SEMSURF_CMD_REGISTER_WAITER,
 					params, sizeof(params));
+		if (st == 0U || st == NV_RM_STATUS_ALREADY_SIGNALLED)
+			return 0;
 		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
-		if (st != 0U)
-			return -EIO;
-		return 0;
+		return -EIO;
 	}
+	/* Stock divergence SD-27: a CPU-only semaphore has no GPU writer to race, so it is
+	 * set at once whatever wait_value says. */
+	(void)wait_value;
 
 	if (index >= ss->count)
 		return -EINVAL;
