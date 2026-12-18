@@ -47,7 +47,8 @@ TRACE_DEFINE_ENUM(NV_RS_FLIP_FAIL);
 	{ NV_RS_SEMSURF_ATTACH,          "attach" }
 
 /* A semaphore-surface event: obj names the surface or fence context, a and b are event values
- * (register: wait value, current value; set_value: value; fence_*: wait value, fence seqno). */
+ * (register: wait value, current value; set_value: value; fence_*: wait value, fence seqno;
+ * fence_timeout: wait value, held value, status -ETIMEDOUT or the errno of a failed read). */
 TRACE_EVENT(semsurf,
 	TP_PROTO(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status),
 	TP_ARGS(kind, obj, index, a, b, status),
