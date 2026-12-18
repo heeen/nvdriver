@@ -8,12 +8,16 @@ brace blocks are tracked.  Rules:
       schedule_timeout* / read(x)_poll_timeout* result for expiry, has no reporting
       call in its block (nested child blocks, braced or braceless, excluded; a
       braceless if/while body is its own block), unless the wait is wrapped by
-      NV_RS_WAIT_TIMEOUT.  Every #if/#elif/#else branch is scanned.
+      NV_RS_WAIT_TIMEOUT.  A tracked result is dropped at its variable's first
+      unconditional reassignment; a member write, a shadowing declaration or a
+      conditional write only hides it inside that block or body.  Every
+      #if/#elif/#else branch is scanned.
   R2  (void) cast of an RM status helper (`*_status`, `kms_rm_*`, `nv_rs_rmapi_*`,
       `*_rm_control`, `*_rm_free*`).
   R3  a function whose whole body is `(void)x(...);` (a status-discarding wrapper).
   R4  (warning; fatal with --strict) a Rust `nv_rs_*` FFI export returning i32 with a
-      literal negative errno not routed through `ffi_status(`.
+      literal negative errno not routed through `ffi_status(` (a block or match passed
+      to it is routed; an early `return` inside one is not).
 A comment (not a string) `silent-ok: <reason>` on the finding's line or the line
 before suppresses one finding.  Usage: check_silent_errors.py [--strict] [--baseline F] [--write-baseline F] [paths...]
 """
@@ -217,21 +221,28 @@ def match_pairs(code, open_ch, close_ch):
     return fwd, back
 
 
-def enclosing_parens(code, paren_back, pos):
-    """Unclosed '(' before pos, innermost first, up to the enclosing brace."""
+def enclosing_parens(code, paren_back, pos, brace_back=None, stop=-1):
+    """Unclosed '(' before pos, innermost first, up to the enclosing brace; with brace_back,
+    across closed and enclosing braces down to offset stop (a block or match as an argument)."""
     found, i = [], pos - 1
-    while i >= 0 and code[i] not in "{}":
-        if code[i] == ")":
+    while i > stop:
+        c = code[i]
+        if c == ")":
             i = paren_back[i]
-        elif code[i] == "(":
+        elif c == "(":
             found.append(i)
+        elif c in "{}":
+            if brace_back is None:
+                break
+            if c == "}":
+                i = brace_back[i]
         i -= 1
     return found
 
 
-def inside_call(code, paren_back, pos, name):
+def inside_call(code, paren_back, pos, name, brace_back=None, stop=-1):
     return any(re.search(r"\b" + name + r"\s*$", code[max(0, o - 64):o])
-               for o in enclosing_parens(code, paren_back, pos))
+               for o in enclosing_parens(code, paren_back, pos, brace_back, stop))
 
 
 class CFile:
@@ -324,11 +335,17 @@ class CFile:
                 return i + 1
         return len(self.code)
 
+    def braceless_body(self, pos):
+        """Whether the statement at pos is the braceless body of an if/while/for/else/do."""
+        s = self.stmt_start(pos)
+        k = re.match(r"\s*(?:(?:if|while|for)\s*(\()|else\b|do\b)", self.code[s:pos])
+        return bool(k) and not (k.group(1) and self.parens[s + k.start(1)] > pos)
+
     def region(self, pos):
         """Text a report for the statement at pos must appear in."""
         s = self.stmt_start(pos)
-        if re.match(r"\s*(?:if|while|for|else|do)\b", self.code[s:pos]):
-            return self.code[s:self.stmt_end(pos)]  # braceless body: its own block
+        if self.braceless_body(pos):
+            return self.code[s:self.stmt_end(pos)]  # its own block
         o = self.block_of(pos)
         return self.block_text(o) if o is not None else self.code[s:self.stmt_end(pos)]
 
@@ -354,6 +371,31 @@ class CFile:
 
     def inside_call(self, pos, name):
         return inside_call(self.code, self.paren_back, pos, name)
+
+    def tracked_until(self, var, home, start, limit):
+        """Where `var`, assigned in block `home`, stops holding that value on every path, and the
+        (start, end) spans before it where it holds another: after a conditional write (to the end
+        of that body) or in the block of a shadowing declaration."""
+        other = []
+        for r in re.compile(r"\b" + re.escape(var) + r"\s*=(?!=)").finditer(self.code, start, limit):
+            if re.search(r"(?:\.|->)\s*$", self.code[max(0, r.start() - 8):r.start()]):
+                continue  # a member of the same name
+            b = self.block_of(r.start())
+            if self.braceless_body(r.start()):
+                other.append((r.start(), self.stmt_end(r.start())))
+            elif re.search(r"[\w*]\s*$", self.code[self.stmt_start(r.start()):r.start()]):
+                other.append((r.start(), self.braces[b] if b is not None else limit))  # a declaration
+            elif not self.encloses(b, home):
+                other.append((r.start(), self.braces[b]))
+            else:
+                return r.start(), other  # unconditional: past it the variable holds something else
+        return limit, other
+
+    def encloses(self, o, inner):
+        """Whether block o is block `inner` or one of its ancestors."""
+        while inner is not None and inner != o:
+            inner = self.parent[inner]
+        return inner == o
 
 
 # wait_*/schedule_timeout helpers return 0 when the time ran out.
@@ -419,9 +461,10 @@ def _scan_c(f):
         var = a.group(1)
         top = f.top_block(m.start())
         limit = f.braces[top] if top is not None else len(code)
-        reassigned = re.compile(r"\b" + re.escape(var) + r"\s*=(?!=)").search(code, f.stmt_end(call_end), limit)
-        limit = reassigned.start() if reassigned else limit  # past it the variable holds something else
+        limit, other = f.tracked_until(var, f.block_of(m.start()), f.stmt_end(call_end), limit)
         for c in re.compile(r"\b(?:if|while)\s*\(").finditer(code, f.stmt_end(call_end), limit):
+            if any(lo <= c.start() < hi for lo, hi in other):
+                continue  # tests a value other than the wait result
             o = c.end() - 1
             text = code[o + 1:f.parens[o]]
             if not expiry_test(m.group(0), re.escape(var), text):
@@ -469,7 +512,7 @@ NEG_LITERAL_RE = re.compile(r"(?:\breturn\s+|=>\s*|\{\s*|^\s*)-\s*\d+\b(?!\s*[-+
 
 def scan_rust(path, src):
     code = strip_rust(src)
-    braces, _ = match_pairs(code, "{", "}")
+    braces, brace_back = match_pairs(code, "{", "}")
     parens, paren_back = match_pairs(code, "(", ")")
     findings = []
     for m in EXPORT_RE.finditer(code):
@@ -479,7 +522,9 @@ def scan_rust(path, src):
         body_open = tail.end() - 1
         for n in NEG_LITERAL_RE.finditer(code, body_open + 1, braces[body_open]):
             ln = code.count("\n", 0, n.end()) + 1
-            if not inside_call(code, paren_back, n.end(), "ffi_status"):
+            # A block or match result passed to ffi_status is routed; an early return in it is not.
+            across = (None, -1) if n.group(0).startswith("return") else (brace_back, body_open)
+            if not inside_call(code, paren_back, n.end(), "ffi_status", *across):
                 findings.append((ln, "R4", f"{m.group(1)} returns a literal errno not through ffi_status()"))
     return findings
 
