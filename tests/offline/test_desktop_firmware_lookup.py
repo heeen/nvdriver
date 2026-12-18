@@ -205,14 +205,15 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         # admitted; what remains is its 580 SEC2 scrubber set, which this test does not install
         self.assertNotIn("cannot boot under driver release", run("0x2684").stderr)
 
-    def test_the_desktop_selects_no_gb20x_release_yet(self):
-        """The GB20x FSP/FMC lookup above is preparatory: the desktop scripts accept 580.x and 615.71.09 only, and
-        615 has no GB20x pair, so a 620 release is refused at selection."""
+    def test_the_desktop_selects_a_620_release(self):
+        """620.x is a desktop form (Stage 2). The GB20x FSP/FMC lookup above still decides whether that GPU can
+        cold-boot the release; selection itself accepts 620.73.04."""
         result = subprocess.run(
-            ["bash", "-c", '. "$1"; NV_RS_DRIVER_VERSION=620.73.04 nv_rs_desktop_release 0.0.0-x', "x",
+            ["bash", "-c", '. "$1"; NV_RS_DRIVER_VERSION=620.73.04; nv_rs_desktop_release 0.0.0-x || exit; '
+             'printf "%s\\n" "$NV_RS_FORM"', "x",
              str(ROOT / "tools/desktop_release.sh")], capture_output=True, text=True, timeout=10)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("'620.73.04' is not supported", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "620")
 
 
 class EntryFirmwarePathTests(unittest.TestCase):
