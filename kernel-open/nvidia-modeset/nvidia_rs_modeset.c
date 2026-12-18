@@ -8579,26 +8579,20 @@ static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
 	kfree(ss);
 }
 
-static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
+static int kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index, u64 *value)
 {
 	unsigned long flags;
-	u64 val = 0;
 
 	if (!ss)
-		return 0;
-	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
-		if (nv_rs_modeset_read_semsurf(ss->rm_client,
-					       ss->rm_semsurf_handle,
-					       index, &val) != 0)
-			return 0;
-		return val;
-	}
+		return -EINVAL;
+	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U)
+		return nv_rs_modeset_read_semsurf(ss->rm_client, ss->rm_semsurf_handle, index, value);
 	if (index >= ss->count)
-		return 0;
+		return -EINVAL;
 	spin_lock_irqsave(&ss->lock, flags);
-	val = ss->values[index];
+	*value = ss->values[index];
 	spin_unlock_irqrestore(&ss->lock, flags);
-	return val;
+	return 0;
 }
 
 /* Sort software advances by threshold ahead of the FIFO of ordinary
