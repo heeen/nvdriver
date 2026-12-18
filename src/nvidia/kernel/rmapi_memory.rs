@@ -314,7 +314,7 @@ fn gsp_bar1_static_check(gpu: u32, bar1_offset: u64, length: u64) -> Result<(), 
     let Some(g) = crate::ga10x::get(gpu) else {
         return Ok(());
     };
-    if bar1_offset.checked_add(length).is_some_and(|end| end <= g.mem.bar1_mapped) {
+    if g.mem.bar1_window_covers(bar1_offset, length) {
         return Ok(());
     }
     crate::ga10x_gsp::note(

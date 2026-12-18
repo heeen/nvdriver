@@ -657,9 +657,7 @@ fn ga10x_bar1_arena(gpu_id: u32) -> Option<&'static mut crate::ga10x::Ga10xGpu> 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn bar1_dynamic_for(gpu_id: u32, offset: u64, length: u64) -> bool {
     bar1_dynamic_active(gpu_id)
-        || ga10x_bar1_arena(gpu_id).is_some_and(|g| {
-            offset.checked_add(length).is_none_or(|end| end > g.mem.bar1_mapped)
-        })
+        || ga10x_bar1_arena(gpu_id).is_some_and(|g| !g.mem.bar1_window_covers(offset, length))
 }
 
 /// Opens a GSP GPU's BAR1 arena to mappings once the GPU is published, as the GV100 runtime does after activation.

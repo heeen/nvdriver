@@ -11455,6 +11455,9 @@ static void nv_rs_rmapi_revoke_dyn_bar1_matching_locked(bool by_cookie, u32 gpu_
                                                         bool by_minor, int minor,
                                                         unsigned int generation)
 {
+    unsigned int revoked = 0;
+    u64 revoked_bytes = 0;
+
     for (;;) {
         struct nv_rs_dyn_bar1_map *map, *target = NULL;
         struct file *file = NULL;
@@ -11471,9 +11474,8 @@ static void nv_rs_rmapi_revoke_dyn_bar1_matching_locked(bool by_cookie, u32 gpu_
                 match = (map->gpu_id == gpu_id);
             if (!match)
                 continue;
-            pr_info_ratelimited("nvidia_rs: %s[%d]: dynamic BAR1 map (cookie 0x%llx, 0x%llx bytes) revoked by %pS\n",
-                                current->comm, task_pid_nr(current), map->cookie, map->total_bytes,
-                                __builtin_return_address(0));
+            revoked++;
+            revoked_bytes += map->total_bytes;
             map->revoked = true;
             list_del_init(&map->link);
             if (map->context) {
@@ -11497,6 +11499,11 @@ static void nv_rs_rmapi_revoke_dyn_bar1_matching_locked(bool by_cookie, u32 gpu_
         }
         kref_put(&target->refcount, nv_rs_dyn_bar1_free);
     }
+    /* A cookie or file match is an ordinary unmap; a GPU-wide revoke (suspend, park, teardown) takes
+     * live maps away from their processes, whose next access gets SIGBUS. */
+    if (revoked && !by_cookie && !by_minor)
+        pr_info("nvidia_rs: gpu 0x%x: %u dynamic BAR1 maps (0x%llx bytes) revoked by %pS\n",
+                gpu_id, revoked, revoked_bytes, __builtin_return_address(0));
 }
 
 void nv_rs_rmapi_os_revoke_bar1_cookie(u32 gpu_id, u64 bar1_cookie)
