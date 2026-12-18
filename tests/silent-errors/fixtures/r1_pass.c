@@ -50,3 +50,20 @@ static int conditional(int x) {
 #endif
 	return 0;
 }
+
+/* Past an unconditional write the variable no longer holds the wait result. */
+static int reassigned(wait_queue_head_t *wq, bool cond, bool cancel)
+{
+	long ret;
+
+	ret = wait_event_timeout(*wq, cond, HZ);
+	if (cancel) {
+		ret = 0;
+		if (!ret)
+			return -EINTR;
+	}
+	ret = 0;
+	if (!ret)
+		return -EIO;
+	return 0;
+}

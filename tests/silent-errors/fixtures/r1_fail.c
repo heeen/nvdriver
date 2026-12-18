@@ -61,3 +61,37 @@ static int alternate_branch(void)
 	return -ETIMEDOUT; /* expect R1 */
 #endif
 }
+
+struct demo_state {
+	long ret;
+};
+
+/* Writes that leave the wait result in place on some path keep it tracked. */
+static int still_tracked(wait_queue_head_t *wq, struct demo_state *state, bool cond, bool cancel)
+{
+	long ret;
+
+	ret = wait_event_timeout(*wq, cond, HZ);
+	state->ret = 0;
+	if (!ret) /* expect R1 */
+		return -EIO;
+	ret = wait_event_timeout(*wq, cond, HZ);
+	if (cancel) {
+		ret = -EINTR;
+		return ret;
+	}
+	if (cancel)
+		ret = 1;
+	if (!ret) /* expect R1 */
+		return -EIO;
+	ret = wait_event_timeout(*wq, cond, HZ);
+	if (cancel) {
+		long ret = 1;
+
+		if (!ret)
+			return -EINVAL;
+	}
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}

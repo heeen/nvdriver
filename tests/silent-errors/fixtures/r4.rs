@@ -44,6 +44,29 @@ pub extern "C" fn nv_rs_demo_lifetime_bad<'a>(x: &'a i32) -> i32 {
     )
 }
 
+#[no_mangle]
+pub extern "C" fn nv_rs_demo_wrapped(x: i32) -> i32 {
+    if x == 0 {
+        return ffi_status({ -22 });
+    }
+    ffi_status(match x {
+        1 => {
+            0
+        }
+        _ => -22,
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nv_rs_demo_wrapped_return(x: i32) -> i32 {
+    ffi_status({
+        if x == 0 {
+            return -22; // expect R4
+        }
+        0
+    })
+}
+
 fn helper() -> i32 {
     -12
 }
