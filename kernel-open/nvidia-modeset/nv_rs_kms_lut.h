@@ -66,6 +66,15 @@ static inline u16 nv_rs_lut_unorm16_to_fp16(u16 c)
 }
 
 /*
+ * Stock ColorToLUTEntry / GammaToEvo (nvdisplay 2, C37x LUTs): a 16-bit ramp value in EVO's
+ * 14-bit shifted range with the low 3 bits cleared for HW bug 813188.
+ */
+static inline u16 nv_rs_lut_unorm16_to_evo14(u16 v)
+{
+	return (u16)(((v >> 2) & ~7U) + 24576U);
+}
+
+/*
  * Stock nvidia-drm ctm_val_to_csc_val: DRM CTM S31.32 sign-magnitude to NVKMS S15.16 two's
  * complement, truncating (low 16 fraction bits and high 17 integer bits dropped).
  */
