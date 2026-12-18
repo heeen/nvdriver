@@ -1811,7 +1811,7 @@ struct drm_format_info { u32 format; };
 struct drm_framebuffer { const struct drm_format_info *format; };
 struct drm_plane_state { struct drm_framebuffer *fb; };
 struct drm_plane { struct drm_plane_state *state; };
-struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; };
+struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; struct { int id; } base; };
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
 struct drm_display_mode {
@@ -1822,13 +1822,23 @@ struct drm_display_mode {
 };
 enum drm_mode_status { MODE_OK = 0, MODE_CLOCK_HIGH = 1, MODE_CLOCK_LOW = 2 };
 #define NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST 1
+#define NV_RS_KMS_LUT_SIZE 1024
+struct drm_property_blob { void *data; };
 struct drm_crtc_state {
     bool enable;
     bool active;
     bool async_flip;
     bool needs_modeset;
+    bool color_mgmt_changed;
+    struct drm_property_blob *degamma_lut;
+    struct drm_property_blob *gamma_lut;
     struct drm_display_mode adjusted_mode;
 };
+static int drm_color_lut_size(const struct drm_property_blob *blob) {
+    (void)blob;
+    return NV_RS_KMS_LUT_SIZE;
+}
+#define drm_dbg_atomic(...) ((void)0)
 typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
 
 struct nv_rs_kms_device { int dummy; };
@@ -4196,14 +4206,8 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_ILUT_CONTROL 0x0440U
 #define NVDISP_WIN_SET_CONTEXT_DMA_ILUT 0x0444U
 #define NVDISP_WIN_SET_OFFSET_ILUT 0x0448U
-#define NVDISP_HEAD_SET_OCSC0_CONTROL 0x0240U
-#define NVDISP_HEAD_SET_OCSC0_COEFF_C00 0x0244U
-#define NVDISP_HEAD_SET_OLUT_CONTROL 0x0280U
 #define NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE 0x0284U
-#define NVDISP_HEAD_SET_CONTEXT_DMA_OLUT 0x0288U
-#define NVDISP_HEAD_SET_OFFSET_OLUT 0x028cU
-#define NVDISP_LUT_ENTRIES 1029U
-#define NVDISP_LUT_OUTPUT_OFF 0x2100U
+#define NVDISP_LUT_CONTROL ((1029U << 8) | (2U << 2))
 #define NVDISP_WIN_SET_CONTROL 0x0128U
 #define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
@@ -4243,6 +4247,7 @@ struct nv_rs_kms_head_state {{
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings mode, hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
+    bool olut_dirty;
 }};
 struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
@@ -4269,6 +4274,8 @@ struct nv_rs_kms_head_commit {{
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
+    u8 color_changed;
+    const void *degamma, *ctm, *gamma;
 }};
 
 static bool mock_make_room_ok = true;
@@ -4282,7 +4289,7 @@ static int mock_validate_mode_rc = 0;
 static u32 core_idle_waits, hdmi_packet_calls;
 static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static struct nv_rs_modeset_dma_buf *win_pb_watch;
-static struct {{ u32 m, d, put; }} win_log[32]; /* put: the PUT that covers the method */
+static struct {{ u32 m, d, put; }} win_log[64]; /* put: the PUT that covers the method */
 static u32 win_log_n = 0;
 static u32 win_room; /* what is left of the last reservation in the window ring */
 static struct nv_rs_modeset_dma_buf *core_pb_watch;
@@ -4342,7 +4349,7 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     if (pb == win_pb_watch) {{
         assert(win_room >= 8U);
         win_room -= 8U;
-        if (win_log_n < 32U) {{
+        if (win_log_n < 64U) {{
             win_log[win_log_n].m = m;
             win_log[win_log_n].put = *put + 8U;
             win_log[win_log_n++].d = d;
@@ -4398,6 +4405,20 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     dev->dsc_teardown_fec_mask &= ~dpy_id;
     dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
     return true;
+}}
+static void kms_set_head_color(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs,
+                               const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)hs; (void)c;
+}}
+static u32 kms_ilut_offset(const struct nv_rs_kms_head_state *hs) {{ (void)hs; return 0U; }}
+static void kms_push_head_olut(struct nv_rs_kms_device *d, u32 hbase, struct nv_rs_kms_head_state *hs) {{
+    (void)d; (void)hbase; hs->olut_dirty = false;
+}}
+/* As many methods as the driver sends at most: the reservation has to cover them. */
+static void kms_push_window_csc11(struct nv_rs_kms_device *d, u32 head, const struct nv_rs_kms_head_state *hs) {{
+    (void)hs;
+    for (u32 i = 0; i < 13U; i++)
+        nvdisp_pb_push1(&d->win_pb[head], &d->win_put[head], 0U, 0U);
 }}
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor, u32 head,
                                   u32 proto, const struct nv_rs_kms_mode_timings *m, u64 pclk_hz,
@@ -4758,7 +4779,7 @@ int main(void) {{
                 clear_logs();
                 assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_win_off_unconfirmed);
                 assert(dev.heads[0].hw_win_off == (step != 0U));
-                assert(step != 0U ? win_log_is_off(addr) : win_log_n == 5U + 13U + (addr ? 1U : i == 0U ? 2U : 5U));
+                assert(step != 0U ? win_log_is_off(addr) : win_log_n == 5U + 13U + (addr ? 1U : i == 0U ? 2U : 5U + 13U));
             }}
             dev.lut_mem = NULL;
             /* The takeover of a firmware head leaves the firmware's surface alone and takes the window's owner. */

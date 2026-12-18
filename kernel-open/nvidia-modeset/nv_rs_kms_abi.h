@@ -16,6 +16,8 @@ struct module;
 
 #define NV_RS_KMS_MAX_GPUS        32
 #define NV_RS_KMS_MAX_HEADS        4
+/* Stock NVKMS_LUT_ARRAY_SIZE: entries of DRM GAMMA_LUT / DEGAMMA_LUT (GAMMA_LUT_SIZE). */
+#define NV_RS_KMS_LUT_SIZE         1024
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
@@ -208,6 +210,9 @@ struct nv_rs_kms_memory {
 	u32 refcount;
 };
 
+struct drm_color_lut;
+struct drm_color_ctm;
+
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
@@ -238,6 +243,13 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	/* CRTC colour management (DRM DEGAMMA_LUT / CTM / GAMMA_LUT); the pointers are valid for the
+	 * call only.  A NULL LUT or CTM means identity.  The LUTs have NV_RS_KMS_LUT_SIZE entries. */
+	u8  color_changed;    /* apply the three below; otherwise keep the head's current colour */
+	u8  pad2[7];
+	const struct drm_color_lut *degamma;
+	const struct drm_color_ctm *ctm;
+	const struct drm_color_lut *gamma;
 };
 
 struct nv_rs_kms_device;
