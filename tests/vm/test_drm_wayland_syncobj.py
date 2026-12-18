@@ -459,11 +459,12 @@ int main(void) {
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef uint8_t  u8;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64; /* As the kernel's, so %llu matches. */
 typedef int32_t  s32;
 typedef int atomic_t;
 typedef long long atomic64_t;
@@ -886,7 +887,7 @@ static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
     g_signal_calls++;
     return g_signal_rc;
 }
-static u64 mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx) { (void)ss; (void)idx; return 0; }
+static int mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx, u64 *v) { (void)ss; (void)idx; *v = 0; return 0; }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
                                    void (*)(void *), void *,
@@ -894,7 +895,7 @@ static struct {
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
-    u64 (*semsurf_read)(struct nv_rs_kms_semsurf *, u64);
+    int (*semsurf_read)(struct nv_rs_kms_semsurf *, u64, u64 *);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
@@ -1010,7 +1011,7 @@ int main(void) {
 
     /* 6a. LEAK #2 REPRODUCER: nv_rs_prime_poll_work re-queue refused while cancel_delayed_work_sync
      * is canceling -> MUST fall back to nv_rs_semsurf_timeout_work and drop timeout_work ref! */
-    u32 prime_sem[4] = { 0, 0, 0, 0 };
+    u32 prime_sem[8] = { 0 };
     struct nv_rs_kms_memory prime_mem = { .kmap_addr = prime_sem, .size = sizeof(prime_sem), .is_vidmem = false };
     struct nv_rs_gem_object pgem;
     memset(&pgem, 0, sizeof(pgem));
@@ -1019,11 +1020,14 @@ int main(void) {
     pgem.kind = NV_RS_GEM_PRIME_FENCE_CTX;
     pgem.kms_mem = &prime_mem;
     pgem.fence_ctx_id = 2;
+    pgem.fence_sem_index = 1;
     INIT_LIST_HEAD(&pgem.fence_signal_list);
     assert(nv_rs_gem_open_object(&pgem.base, &fp) == 0);
     struct dma_fence *pf = nv_rs_create_prime_fence(&pgem, 5U);
     assert(!IS_ERR(pf) && g_mod_refs == 1);
     struct nv_rs_semsurf_fence *pnf = container_of(pf, struct nv_rs_semsurf_fence, base);
+    /* The forced-complete trace names the PRIME slot and threshold. */
+    assert(pnf->sem_index == 1 && pnf->wait_value == 5);
     pnf->timeout_work.pending = false;
     g_queue_dw_fail = true;
     nv_rs_prime_poll_work(&pnf->timeout_work.work);
@@ -1193,10 +1197,10 @@ int main(void) {
     assert(pgem.fence_ctx_closing && pgem.fence_ctx_open_handles == 0);
     assert(nv_rs_gem_open_object(&pgem.base, &fp) == 0);
     assert(!pgem.fence_ctx_closing && pgem.fence_ctx_open_handles == 1 && pgem.fence_ctx_gen == 2);
-    prime_sem[0] = 0;
+    prime_sem[4] = 0;
     pf = nv_rs_create_prime_fence(&pgem, 5U);
     assert(!IS_ERR(pf) && !pf->signaled && g_mod_refs == 1 && !list_empty(&nv_rs_active_fences));
-    prime_sem[0] = 5;
+    prime_sem[4] = 5;
     pnf = container_of(pf, struct nv_rs_semsurf_fence, base);
     pnf->timeout_work.pending = false;
     nv_rs_prime_poll_work(&pnf->timeout_work.work);
@@ -1261,12 +1265,13 @@ int main(void) {
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 typedef uint8_t  u8;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64; /* As the kernel's, so %llu matches. */
 typedef int32_t  s32;
 typedef _Atomic int atomic_t;
 typedef _Atomic long long atomic64_t;
@@ -1748,7 +1753,7 @@ static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
     atomic_fetch_add(&g_signal_calls, 1);
     return 0;
 }
-static u64 mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx) { (void)ss; (void)idx; return 0; }
+static int mock_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 idx, u64 *v) { (void)ss; (void)idx; *v = 0; return 0; }
 static struct {
     int (*semsurf_register_waiter)(struct nv_rs_kms_semsurf *, u64, u64,
                                    void (*)(void *), void *,
@@ -1756,7 +1761,7 @@ static struct {
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
-    u64 (*semsurf_read)(struct nv_rs_kms_semsurf *, u64);
+    int (*semsurf_read)(struct nv_rs_kms_semsurf *, u64, u64 *);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,

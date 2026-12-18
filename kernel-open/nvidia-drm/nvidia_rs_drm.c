@@ -1221,14 +1221,19 @@ static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool ex
 				    nf->wait_value, nf->base.seqno, -ECANCELED);
 	if (do_signal && expired) {
 		/* Read after signaling: semsurf_read may wait for the RM locks. */
-		u64 value = nf->semsurf ? nv_kms.semsurf_read(nf->semsurf, nf->sem_index) : 0ULL;
+		u64 value = 0;
+		int rc = nf->semsurf ? nv_kms.semsurf_read(nf->semsurf, nf->sem_index, &value) : -ENODEV;
+		char held[24] = "unknown";
 
-		/* A fence that only completes here stalls its client for the whole timeout. */
+		if (!rc)
+			snprintf(held, sizeof(held), "%llu", value);
+		/* A fence that only completes here stalls its client for the whole timeout. The
+		 * status is the read's errno when the held value b is unknown. */
 		nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_TIMEOUT, nf->base.context, nf->sem_index,
-				    nf->wait_value, value, -ETIMEDOUT);
+				    nf->wait_value, value, rc ? rc : -ETIMEDOUT);
 		NV_RS_WAIT_TIMEOUT("nvidia_rs_drm", true, nf->timeout_ms,
-				   "semaphore surface fence %llu:%llu (index %llu reaching %llu, holds %llu)",
-				   nf->base.context, nf->base.seqno, nf->sem_index, nf->wait_value, value);
+				   "semaphore surface fence %llu:%llu (index %llu reaching %llu, holds %s)",
+				   nf->base.context, nf->base.seqno, nf->sem_index, nf->wait_value, held);
 	}
 	dma_fence_put(&nf->base); /* Drop timeout_work ref. */
 }
@@ -1388,6 +1393,8 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	nf->ctx_gem = ctx_gem;
 	nf->ctx_gen = ctx_gen;
 	nf->prime_thresh = sem_thresh;
+	nf->sem_index = ctx_gem->fence_sem_index; /* For the traces. */
+	nf->wait_value = sem_thresh;
 	nf->prime_deadline = jiffies + msecs_to_jiffies(NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
 	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
 		       ctx_gem->fence_ctx_id,
