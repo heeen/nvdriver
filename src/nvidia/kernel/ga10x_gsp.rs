@@ -859,6 +859,8 @@ pub(crate) struct Ga10xGsp {
     posted_count: u16,
     /// Xids from `EVENT_OS_ERROR_LOG` / `EVENT_RC_TRIGGERED`, printed by `Ga10xGpu::log_gsp_xids`.
     pub(crate) xid: gsp_xid::XidQueue,
+    /// `EVENT_RC_TRIGGERED` client notifications, delivered by `gsp_route::deliver_gsp_rcs`.
+    pub(crate) rc_pending: gsp_xid::RcPending,
     /// Records read while `posted_events` was full (only an RPC `wait()` reads past a full ring), oldest at
     /// `posted_spill_head`. They come after every ring record, and the overflow is empty whenever the ring has room.
     /// The records already taken are dropped from the front before it grows ([`Self::reserve_spill_slot`]).
@@ -2713,9 +2715,15 @@ impl Ga10xGsp {
             Event::OsErrorLog(e) => self.os_error_log(&e),
             Event::RcTriggered(rc) => {
                 // 580.178.04 (no `ECC_POSSIBLE_ERR_FAST_PATH` event): `_kgspRpcRCTriggered` answers a
-                // `ROBUST_CHANNEL_FAST_PATH_ERROR` record with `ECC_NOTIFIER_WRITE_ACK` and stops there
+                // `ROBUST_CHANNEL_FAST_PATH_ERROR` record with `ECC_NOTIFIER_WRITE_ACK` and stops there.
+                // The ack is owed until the RCs queued before it have been delivered (`RcPending`).
                 if abi.event("ECC_POSSIBLE_ERR_FAST_PATH").is_none() && rc.except_type == gsp_xid::XID_FAST_PATH {
-                    self.ecc_ack_pending = true;
+                    let report = rc.xid_report();
+                    let _ = self.rc_pending.push(&report);
+                    // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
+                    // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
+                    // context.
+                    unsafe { nv_rs_rmapi_engine_events_later() };
                     // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's)
                     if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
                         self.scrub_rc = true;
@@ -2732,6 +2740,20 @@ impl Ga10xGsp {
                 );
                 if self.xid.push_rc_triggered(&rc) {
                     self.xids_later();
+                }
+                if self.rc_pending.push(&rc) {
+                    // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
+                    // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
+                    // context.
+                    unsafe { nv_rs_rmapi_engine_events_later() };
+                } else {
+                    self.error(
+                        b"GSP-RM: RC notification ring full, clients not woken (engine, chid, type, dropped)\0",
+                        u64::from(rc.engine),
+                        u64::from(rc.chid),
+                        u64::from(rc.xid),
+                        u64::from(self.rc_pending.dropped),
+                    );
                 }
                 if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
                     self.scrub_rc = true;
@@ -2939,8 +2961,18 @@ impl Ga10xGsp {
     }
 
     /// Whether an `ECC_NOTIFIER_WRITE_ACK` is still owed and can be sent ([`Self::flush_async`]).
+    /// A 580 fast-path RC records the ack on [`Self::rc_pending`] until the RCs queued before it have been taken.
     pub(crate) fn ecc_ack_owed(&self) -> bool {
-        self.ecc_ack_pending && self.running && !self.fatal
+        (self.ecc_ack_pending || self.rc_pending.ack_ready()) && self.running && !self.fatal
+    }
+
+    /// Moves a 580 fast-path ack from [`Self::rc_pending`] onto [`Self::ecc_ack_pending`] once every earlier RC
+    /// has been taken, then sends it ([`Self::flush_async`]).
+    pub(crate) fn flush_rc_ack(&mut self) {
+        if self.rc_pending.take_ack() {
+            self.ecc_ack_pending = true;
+        }
+        self.flush_async();
     }
 
     /// A request whose reply is not waited for, on either framing (`_issueRpcAsync`; the reply is dropped when it

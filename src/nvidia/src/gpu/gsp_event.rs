@@ -369,6 +369,8 @@ impl RcTriggered {
             chid: self.chid,
             gfid: self.gfid,
             xid: self.except_type,
+            scope: self.scope,
+            partition: self.partition_attribution_id,
             fault_va: self.mmu_fault_addr,
         }
     }

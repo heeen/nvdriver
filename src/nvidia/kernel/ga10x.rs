@@ -2034,6 +2034,28 @@ impl Ga10xGpu {
         }
     }
 
+    /// Pops the next queued `EVENT_RC_TRIGGERED` client notification ([`nv_rs_core::gpu::gsp_xid::RcPending`]).
+    pub(crate) fn take_gsp_rc(&mut self) -> Option<nv_rs_core::gpu::gsp_xid::RcTriggered> {
+        if self.gsp.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown
+            // (`fini`, `abandon_dma`) frees only after it set the pointer to null; this unique borrow lasts only
+            // for the call.
+            unsafe { (*self.gsp).rc_pending.pop() }
+        }
+    }
+
+    /// Moves a 580 fast-path ack onto the owed ECC ack once every earlier RC has been taken, then sends it
+    /// (`Ga10xGsp::flush_rc_ack`).
+    pub(crate) fn flush_gsp_rc_ack(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the
+            // pointer to null. The unique borrow `flush_rc_ack` takes lasts only for the call.
+            unsafe { (*self.gsp).flush_rc_ack() };
+        }
+    }
+
     /// Prints the stock `NVRM: Xid` line of each Xid GSP-RM raised since the last call (`krcReportXid_IMPL`), with the
     /// pid and name of the process that allocated the channel (`KernelChannel::ProcessID`), the name as captured then
     /// ([`ChannelProcess`]). The lines are rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]). An
@@ -2083,15 +2105,16 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
     }
 
-    /// Sends an owed `ECC_NOTIFIER_WRITE_ACK` now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard): the
-    /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send it.
+    /// Sends an owed `ECC_NOTIFIER_WRITE_ACK` now (`Ga10xGsp::flush_rc_ack`, with its retry limit and fatal guard): the
+    /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send it. A 580 fast-path ack
+    /// recorded on `rc_pending` is moved onto the owed ack first, once every earlier RC has been taken.
     pub(crate) fn flush_ecc_ack(&self) {
         if !self.gsp.is_null() {
             // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
             // to null. It is a separate allocation, not borrowed through `&self`, and the one caller
             // (`ga10x_events::retry`, under `nv_rs_rmapi_node_lock`) holds no other reference to it, so the unique
-            // borrow `flush_async` takes lasts only for the call.
-            unsafe { (*self.gsp).flush_async() };
+            // borrow `flush_rc_ack` takes lasts only for the call.
+            unsafe { (*self.gsp).flush_rc_ack() };
         }
     }
 
