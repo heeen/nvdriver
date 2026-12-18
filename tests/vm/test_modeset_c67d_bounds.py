@@ -18,6 +18,9 @@ struct nv_rs_kms_device { struct { u32 core_channel_class; } caps; u32 core_pb, 
 struct memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; };
 static u32 payload[0x3000 / 4];
+static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
+    return dev->caps.core_channel_class >= 0xc97dU;
+}
 static void nvdisp_pb_push1(u32 *pb, u32 *put, u32 method, u32 word) {
     (void)pb; (void)put;
     payload[method / 4] = word;
@@ -82,7 +85,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
                     with self.subTest(core=hex(core), size=size):
                         self.assertEqual(run(core, 1920, size, 0), 0x800000cf | (index << 8))
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
-                                     (0x2030, 4), (0x209c, 0), (0, 0)]:
+                                     (0x2030, 0x24), (0x209c, 0), (0, 0)]:
                 self.assertEqual(run(0xc37d, 1920, 0, method), expected)
 
 

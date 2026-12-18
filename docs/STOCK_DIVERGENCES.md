@@ -477,26 +477,24 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_init_rm_display_session`, `kms_hw_commit_head`).
 - **Status:** open.
 
-### SD-17: colour pipeline only on C57E..C67E: C97E+ windows stay in bypass; no dither, wider format bounds
-- **Stock:** `EvoFlipC5Common` gives every window the default identity ILUT and depth composition on all
-  nvdisplay 3+ classes (C97E+ address the LUT by surface address), and nvidia-drm exposes `DEGAMMA_LUT` / `CTM` /
-  `GAMMA_LUT` on every CRTC whose head has an OLUT. Stock also sets `HEAD_SET_DITHER_CONTROL` (0x221 on a TU104
-  8 bpc DP head) and core window format usage bounds 0x7.
-- **nvdriver:** the default LUT (ILUT + OLUT + OCSC0) and the DRM colour properties (custom LUTs in three
-  buffers per head, CTM as window CSC11) exist only for C57E..C67E. Elsewhere the CRTCs have no colour properties
-  and C97E+ windows use `COMPOSITION_CONTROL = BYPASS`, so the hardware cursor refuses to enable there (core UPDATE
-  INVALID_STATE, code 0x43). Dither is left at 0. Format bounds are 0xe (the packed RGB formats the primary plane
-  advertises). The NVKMS `SET_LUT` ioctl still refuses real LUTs (`-ENODEV`); only DRM drives them. Stock waits
-  for the LUT notifier before reusing a buffer; here one commit per vblank per head is assumed.
-- **Why:** C97E LUT addressing and pre-C57 LUT formats are not implemented yet; dither and bounds are cosmetic
-  for 8 bpc RGB scanout.
-- **Stock's likely reason (guess):** composition needs a valid ILUT on nvdisplay 3+, and dither hides banding
-  when the pipe is wider than the panel.
-- **Suspect it when:** on Blackwell, every cursor enable logs `CMDre 0 200 1 5 43`; no night light / gamma on
-  Volta or Blackwell; banding on 8 bpc panels; a format outside 0xe refused by the window; a gamma change that
-  tears or flashes during fast night-light transitions.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_default_lut`, `kms_set_head_color`,
-  window flip composition), `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`drm_crtc_enable_color_mgmt`).
+### SD-17: colour pipeline: no dither, wider format bounds, no LUT notifier wait, NVKMS SET_LUT refused
+- **Stock:** sets `HEAD_SET_DITHER_CONTROL` (0x221 on a TU104 8 bpc DP head) and core window format usage
+  bounds 0x7. `nvEvoSetLut` waits for the LUT notifier before reusing one of a head's three LUT buffers, and the
+  NVKMS `SET_LUT` ioctl programs client LUTs.
+- **nvdriver:** the default LUT, the three LUT buffers per head and the DRM `DEGAMMA_LUT` / `CTM` / `GAMMA_LUT`
+  properties follow stock per class (C37E: UNORM14 LUTs by ctxdma, no default LUT; C57E..C67E: FP16 ILUT / UNORM16
+  OLUT by ctxdma; C97E+: the same by vidmem address). Dither is left at 0. Format bounds are 0xe (the packed RGB
+  formats the primary plane advertises). The NVKMS `SET_LUT` ioctl still refuses real LUTs (`-ENODEV`); only DRM
+  drives them. No notifier wait: one commit per vblank per head is assumed. Only the C57E path has run on
+  hardware (TU104); C37E and C97E+ are built from stock's code and headers alone.
+- **Why:** dither and bounds are cosmetic for 8 bpc RGB scanout; no NVKMS client sets LUTs yet.
+- **Stock's likely reason (guess):** dither hides banding when the pipe is wider than the panel, and the LUT
+  notifier is how stock knows a buffer is no longer scanned out.
+- **Suspect it when:** banding on 8 bpc panels; a format outside 0xe refused by the window; a gamma change that
+  tears or flashes during fast night-light transitions; on Volta or Blackwell, any `CMDre` at a LUT/CSC method
+  (C37: 0x2b0..0x2ec window, 0x20a4..0x20ac head; C97: 0x688/0x68c window, 0x2158/0x215c head) or a cursor
+  enable refused with `CMDre 0 200 1 5 43`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_set_head_color`, format usage bounds, `nv_rs_modeset_set_lut`).
 - **Status:** open.
 
 ## RM API objects
