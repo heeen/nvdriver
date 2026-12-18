@@ -24,8 +24,9 @@ use crate::le::{get, idx};
 pub const XID_MMU_FAULT: u32 = 31;
 /// `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`: the only Xid printed with its root cause.
 pub const XID_PREEMPTIVE_REMOVAL: u32 = 45;
-/// `ROBUST_CHANNEL_FAST_PATH_ERROR`: GSP-RM asking for the notifier-write ack, not an error
-/// (`_kgspRpcRCTriggered` returns before any channel lookup).
+/// `ROBUST_CHANNEL_FAST_PATH_ERROR`: before 615, GSP-RM asking for the notifier-write ack, not an error
+/// (580 `_kgspRpcRCTriggered` returns before any channel lookup). Later releases ask with their own event
+/// (`RpcAbi::rc_fast_path_event`).
 pub const XID_FAST_PATH: u32 = 141;
 /// `rpc_os_error_log_v17_00.errString` (`char[0x100]`).
 pub const TEXT_BYTES: usize = 0x100;
@@ -49,7 +50,8 @@ pub const RATELIMIT_BURST: u32 = 10;
 pub const EMPTY_LOG_HOLD_NS: u64 = 10_000_000;
 
 /// `rpc_rc_triggered_v17_02`: `nv2080EngineType` +0x00, `chid` +0x04, `gfid` +0x08, `exceptLevel` +0x0c,
-/// `exceptType` +0x10, `scope` +0x14, `partitionAttributionId` +0x18, `mmuFaultAddrLo` +0x1c, `mmuFaultAddrHi` +0x20.
+/// `exceptType` +0x10, `scope` +0x14, `partitionAttributionId` +0x18, `mmuFaultAddrLo` +0x1c, `mmuFaultAddrHi` +0x20;
+/// from 615 also `rcChannelInfoType`, `instblkAddrLo` / `Hi` and `instblkAperture` (offsets in `RpcAbi`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RcTriggered {
     pub engine: u32,
@@ -60,7 +62,17 @@ pub struct RcTriggered {
     pub scope: u32,
     pub partition: u16,
     pub fault_va: u64,
+    /// `RC_CHANNEL_INFO_TYPE_*`: the channel is named by `chid`, or by its instance block (`inst`, `inst_aperture`).
+    pub info_type: u32,
+    pub inst: u64,
+    /// `INST_BLOCK_APERTURE_*`.
+    pub inst_aperture: u32,
 }
+
+/// `RC_CHANNEL_INFO_TYPE_INSTBLK`: the RC names its channel by instance block, not by ChID.
+pub const RC_CHANNEL_INFO_TYPE_INSTBLK: u32 = 1;
+/// `INST_BLOCK_APERTURE_VIDEO_MEMORY`.
+pub const INST_BLOCK_APERTURE_VIDEO_MEMORY: u32 = 0;
 
 /// `RC_NOTIFIER_SCOPE_TSG`.
 pub const RC_SCOPE_TSG: u32 = 1;
@@ -69,26 +81,27 @@ pub const RC_PENDING: usize = 32;
 
 /// The client side of `_kgspRpcRCTriggered` (580.178.04): the MSGQ handler queues each RC here, and the deferred
 /// event pass, which holds the RM API node's lock, wakes the channel's listeners and posts the subdevice event
-/// (`krcErrorSendEventNotifications_KERNEL`). A fast-path RC is not queued: it owes GSP-RM the
-/// `ECC_NOTIFIER_WRITE_ACK`, sent after the RCs queued before it were delivered. The all-zero value is empty.
+/// (`krcErrorSendEventNotifications_KERNEL`). A fast-path request ([`Self::owe_ack`]) is not queued: it owes GSP-RM
+/// the `ECC_NOTIFIER_WRITE_ACK`, sent after the RCs queued before it were delivered. The all-zero value is empty.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RcPending {
     ring: [RcTriggered; RC_PENDING],
     head: u8,
     count: u8,
-    /// Set by a fast-path RC; cleared by [`Self::take_ack`].
+    /// Set by [`Self::owe_ack`]; cleared by [`Self::take_ack`].
     ack_owed: bool,
     /// RCs lost to a full ring.
     pub dropped: u32,
 }
 
 impl RcPending {
-    /// Queues `rc`, or records the owed ack for a fast-path RC. `false` when the ring was full and `rc` was dropped.
+    /// GSP-RM asked for the `ECC_NOTIFIER_WRITE_ACK`.
+    pub fn owe_ack(&mut self) {
+        self.ack_owed = true;
+    }
+
+    /// Queues `rc`. `false` when the ring was full and `rc` was dropped.
     pub fn push(&mut self, rc: &RcTriggered) -> bool {
-        if rc.xid == XID_FAST_PATH {
-            self.ack_owed = true;
-            return true;
-        }
         if usize::from(self.count) == RC_PENDING {
             self.dropped = self.dropped.saturating_add(1);
             return false;
@@ -123,8 +136,23 @@ impl RcPending {
 }
 
 impl RcTriggered {
-    /// `None` when the payload ends before `mmuFaultAddrHi`.
+    /// [`Self::parse_abi`] in the active profile's layout.
     pub fn parse(p: &[u8]) -> Option<Self> {
+        Self::parse_abi(p, crate::profile::rpc_abi())
+    }
+
+    /// `None` when the payload ends before `rcJournalBufferSize`.
+    pub fn parse_abi(p: &[u8], abi: &crate::gpu::rpc_layout::RpcAbi) -> Option<Self> {
+        if p.len() < abi.rc_journal_size {
+            return None;
+        }
+        let opt = |off: usize| {
+            if abi.rc_channel_info_type == 0 {
+                Some(0)
+            } else {
+                get::u32(p, off)
+            }
+        };
         Some(Self {
             engine: get::u32(p, 0x00)?,
             chid: get::u32(p, 0x04)?,
@@ -133,6 +161,9 @@ impl RcTriggered {
             scope: get::u32(p, 0x14)?,
             partition: get::u16(p, 0x18)?,
             fault_va: u64::from(get::u32(p, 0x20)?) << 32 | u64::from(get::u32(p, 0x1c)?),
+            info_type: opt(abi.rc_channel_info_type)?,
+            inst: u64::from(opt(abi.rc_instblk_hi)?) << 32 | u64::from(opt(abi.rc_instblk_lo)?),
+            inst_aperture: opt(abi.rc_instblk_aperture)?,
         })
     }
 }

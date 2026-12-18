@@ -2568,7 +2568,7 @@ impl Ga10xGsp {
             }
             function::EVENT_RC_TRIGGERED => {
                 // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi
-                if let Some(rc) = gsp_xid::RcTriggered::parse(p).filter(|_| n >= 0x2c) {
+                if let Some(rc) = gsp_xid::RcTriggered::parse(p) {
                     self.error(
                         b"GSP-RM: RC triggered (engine, chid, type, fault address)\0",
                         u64::from(rc.engine),
@@ -2579,7 +2579,11 @@ impl Ga10xGsp {
                     if self.xid.push_rc_triggered(&rc) {
                         self.xids_later();
                     }
-                    if self.rc_pending.push(&rc) {
+                    if rc.xid == gsp_xid::XID_FAST_PATH && !nv_rs_core::profile::rpc_abi().rc_fast_path_event {
+                        // 580: the fast-path request comes as an RC (`_kgspRpcRCTriggered`)
+                        self.rc_pending.owe_ack();
+                        unsafe { nv_rs_rmapi_engine_events_later() };
+                    } else if self.rc_pending.push(&rc) {
                         unsafe { nv_rs_rmapi_engine_events_later() };
                     } else {
                         self.error(
@@ -2594,6 +2598,11 @@ impl Ga10xGsp {
                         self.scrub_rc = true;
                     }
                 }
+            }
+            function::EVENT_ECC_POSSIBLE_ERR_FAST_PATH => {
+                // `_kgspRpcEccPossibleErrFastPath`: acked once the RCs before it reached their clients
+                self.rc_pending.owe_ack();
+                unsafe { nv_rs_rmapi_engine_events_later() };
             }
             function::EVENT_MMU_FAULT_QUEUED => {
                 self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0)
@@ -3363,7 +3372,7 @@ impl Ga10xGsp {
         !self.dma_open
     }
 
-    /// `rpcEccNotifierWriteAck_v23_05`: tells GSP-RM the clients of the RCs before its fast-path RC were notified.
+    /// `rpcEccNotifierWriteAck_v23_05`: tells GSP-RM the clients of the RCs before its fast-path request were notified.
     /// Header only, sent without waiting (`_issueRpcAsync`).
     pub(crate) fn send_ecc_notifier_write_ack(&mut self) -> Result<(), i32> {
         if !self.running {

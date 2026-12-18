@@ -194,32 +194,47 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
     err_ctxdma: u32,
     err_ctxdma_id: u64,
 ) -> u32 {
-    if err_ctxdma == 0 || err_ctxdma_id == 0 {
+    if !error_ctxdma_live(classes, client, err_ctxdma, err_ctxdma_id) {
         return 0;
     }
-    if classes.context_dma_object_id(client, err_ctxdma) != Some(err_ctxdma_id) {
-        return 0;
-    }
+    post_index0_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma)
+}
+
+/// The channel's error ContextDma is still the object it was bound to (`ctxdmaGetByHandle(hErrorContext)` succeeds).
+fn error_ctxdma_live<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    client: u32,
+    err_ctxdma: u32,
+    err_ctxdma_id: u64,
+) -> bool {
+    err_ctxdma != 0
+        && err_ctxdma_id != 0
+        && classes.context_dma_object_id(client, err_ctxdma) == Some(err_ctxdma_id)
+}
+
+/// Posts the events of `client` registered on `source` with notify index 0, a kernel callback getting `data`
+/// (`notifyEvents` / `osEventNotificationWithInfo`). `NV_ERR_NO_MEMORY` when one could not be queued.
+#[inline(never)]
+fn post_index0_listeners<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    client: u32,
+    source: u32,
+    data: u32,
+) -> u32 {
     let events = &classes.events;
     let mut kcb_ring_full = false;
     let mut queued_kcb = false;
     let mut all_delivered = true;
     for e in events.events.iter().flatten() {
-        if e.client != client || e.source != err_ctxdma {
+        if e.client != client || e.source != source {
             continue;
         }
         if (e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK) != 0 {
             continue;
         }
-        if !deliver_matched_event(
-            g,
-            gpu,
-            events,
-            e,
-            err_ctxdma,
-            &mut kcb_ring_full,
-            &mut queued_kcb,
-        ) {
+        if !deliver_matched_event(g, gpu, events, e, data, &mut kcb_ring_full, &mut queued_kcb) {
             all_delivered = false;
         }
     }
@@ -231,44 +246,89 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
     if all_delivered { 0 } else { ST_NO_MEMORY }
 }
 
-/// The client side of each queued `EVENT_RC_TRIGGERED` (`_kgspRpcRCTriggered` ->
-/// `krcErrorSendEventNotifications_KERNEL`, 580.178.04): GSP-RM already wrote the error notifiers,
-/// so this only wakes the index-0 listeners of the channel's error ContextDma, or of every channel
-/// in its TSG for `RC_NOTIFIER_SCOPE_TSG`. Then sends the `ECC_NOTIFIER_WRITE_ACK` a fast-path RC
-/// owes. Not yet: the subdevice event `NV2080_NOTIFIERS_RC_ERROR` (needs the subdevices'
-/// `notifyActions` on the host, nvd-avl.27) and 620's CPU-side notifier write (nvd-avl.28).
-#[inline(never)]
+/// The client side of each queued `EVENT_RC_TRIGGERED` (`_kgspRpcRCTriggered` -> `krcErrorSendEventNotifications`
+/// in 580.178.04, `krcErrorNotifyClients` from 615):
+/// - The channel is the live one holding the ChID, or from 615 the one whose instance block the RC names.
+/// - From 615 CPU-RM first writes the error notifier of the channel, or of each TSG member for TSG scope, with the
+///   RC's Xid and engine, waking each error ContextDma's listeners (`krcErrorSetNotifier`); a failed write ends the
+///   RC there. Before 615 GSP-RM wrote them.
+/// - Then the same channels' error-ContextDma listeners are woken (again, from 615); from 620 a channel without an
+///   error ContextDma gets its own `rcNotifierIndex` (0) event instead. 615 has no such fallback; we give it one.
+/// - Last, the `ECC_NOTIFIER_WRITE_ACK` a fast-path request owes.
+///
+/// Not yet: the subdevice event `NV2080_NOTIFIERS_RC_ERROR` (needs the subdevices' `notifyActions` on the host,
+/// nvd-avl.27).
 fn deliver_gsp_rcs<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
     gpu: u32,
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
 ) {
+    deliver_gsp_rcs_abi(g, gpu, classes, nv_rs_core::profile::rpc_abi());
+}
+
+#[inline(never)]
+fn deliver_gsp_rcs_abi<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    abi: &nv_rs_core::gpu::rpc_layout::RpcAbi,
+) {
+    use nv_rs_core::gpu::gsp_xid::{INST_BLOCK_APERTURE_VIDEO_MEMORY, RC_CHANNEL_INFO_TYPE_INSTBLK, RC_SCOPE_TSG};
+    let cpu_writes = abi.cpu_rm_writes_rc_notifier();
     while let Some(rc) = g.take_gsp_rc() {
         // only a PF RC names a channel of ours (`IS_GFID_PF`)
         if rc.gfid != 0 {
             continue;
         }
-        let mut st = 0u32;
+        let key = if rc.info_type == RC_CHANNEL_INFO_TYPE_INSTBLK {
+            // ours are all in video memory: another aperture names none of them
+            (rc.inst_aperture == INST_BLOCK_APERTURE_VIDEO_MEMORY).then_some(objs::RcChannel::Inst(rc.inst))
+        } else {
+            Some(objs::RcChannel::Chid(rc.chid))
+        };
+        let Some((client, handle)) = key.and_then(|k| objs::rc_channel(g, k)) else {
+            rc_not_delivered(g, &rc, b"GSP-RM RC: no channel, clients not notified (chid, type, info type, inst)\0", 0);
+            continue;
+        };
+        let tsg = rc.scope == RC_SCOPE_TSG;
+        let mut wake_st = 0u32;
+        if cpu_writes {
+            let st = objs::set_error_notifier(g, client, handle, tsg, rc.xid, Some(rc.engine), |g, ctxdma, id| {
+                let s = notify_error_notifier_listeners(g, gpu, classes, client, ctxdma, id);
+                if wake_st == 0 {
+                    wake_st = s;
+                }
+                0
+            });
+            if st != 0 {
+                rc_not_delivered(g, &rc, b"GSP-RM RC: error notifier not written, clients not notified (chid, type, info type, status)\0", st);
+                continue;
+            }
+        }
         let g_ref: &Ga10xGpu = g;
-        let tsg = rc.scope == nv_rs_core::gpu::gsp_xid::RC_SCOPE_TSG;
-        let found = objs::rc_channels(g_ref, rc.chid, tsg, |client, err_ctxdma, err_ctxdma_id| {
-            let s = notify_error_notifier_listeners(g_ref, gpu, classes, client, err_ctxdma, err_ctxdma_id);
-            if st == 0 {
-                st = s;
+        objs::rc_channels(g_ref, client, handle, tsg, |c, h, ctxdma, id| {
+            let s = if error_ctxdma_live(classes, c, ctxdma, id) {
+                post_index0_listeners(g_ref, gpu, classes, c, ctxdma, ctxdma)
+            } else if cpu_writes {
+                // `kchannelNotifyEvent(rcNotifierIndex)`: `NV*6F_NOTIFIERS_RC` is 0 for every channel class
+                post_index0_listeners(g_ref, gpu, classes, c, h, 0)
+            } else {
+                0
+            };
+            if wake_st == 0 {
+                wake_st = s;
             }
         });
-        if !found || st != 0 {
-            crate::ga10x_gsp::error(
-                g.pci,
-                b"GSP-RM RC: listeners not woken (chid, type, channel found, status)\0",
-                u64::from(rc.chid),
-                u64::from(rc.xid),
-                u64::from(found),
-                u64::from(st),
-            );
+        if wake_st != 0 {
+            rc_not_delivered(g, &rc, b"GSP-RM RC: listeners not all woken (chid, type, info type, status)\0", wake_st);
         }
     }
     g.ack_gsp_fast_path_rc();
+}
+
+fn rc_not_delivered(g: &Ga10xGpu, rc: &nv_rs_core::gpu::gsp_xid::RcTriggered, what: &'static [u8], st: u32) {
+    let last = if st != 0 { u64::from(st) } else { rc.inst };
+    crate::ga10x_gsp::error(g.pci, what, u64::from(rc.chid), u64::from(rc.xid), u64::from(rc.info_type), last);
 }
 
 const CLASS_ROOT: u32 = 0;
@@ -2545,6 +2605,8 @@ pub(crate) fn pre(
                 client,
                 object,
                 each_in_tsg,
+                fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                None,
                 |g, err_ctxdma, err_ctxdma_id| {
                     notify_error_notifier_listeners(
                         g,
@@ -16552,10 +16614,52 @@ mod tests {
         classes.context_dma_object_id(client, handle).unwrap()
     }
 
-    #[test]
-    fn gsp_rc_wakes_the_error_ctxdma_listeners_of_its_tsg() {
-        use nv_rs_core::gpu::gsp_xid::{RcTriggered, RC_SCOPE_TSG, XID_FAST_PATH};
+    unsafe extern "C" {
+        fn nv_rs_test_take_kernel_writes(last_info32: *mut u32) -> u32;
+    }
+
+    fn take_kernel_writes() -> (u32, u32) {
+        let mut last = 0u32;
+        let n = unsafe { nv_rs_test_take_kernel_writes(&mut last) };
+        (n, last)
+    }
+
+    /// An OS event (wake only) on `source` for each `(fd, file, handle, source)`.
+    fn add_os_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+        classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+        client: u32,
+        gpu: u32,
+        list: &[(u32, u64, u32, u32)],
+    ) {
         use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT, FLAG_WITHOUT_EVENT_DATA};
+        let lookup_source = |_src: u32| Some((Source::Notifier, gpu));
+        for &(fd, file, h, source) in list {
+            let mut esc = [0u8; 16];
+            wr(&mut esc, 0, client);
+            wr(&mut esc, 4, 0x0080_0001);
+            wr(&mut esc, 8, fd);
+            classes.events.alloc_os_event(file, &mut esc).unwrap();
+            let mut p = [0u8; 24];
+            wr(&mut p, 0, client);
+            wr(&mut p, 4, source);
+            wr(&mut p, 8, CLASS_OS_EVENT);
+            wr(&mut p, 12, FLAG_WITHOUT_EVENT_DATA);
+            wr(&mut p, 16, fd);
+            let req = &mut Request {
+                client,
+                handle: h,
+                class: CLASS_OS_EVENT,
+                kernel: false,
+                kernel_cb_ex: None,
+                params: &mut p,
+            };
+            assert_eq!(classes.events.construct(req, &lookup_source).0, 0);
+        }
+    }
+
+    #[test]
+    fn gsp_rc_580_wakes_the_error_ctxdma_listeners_of_its_tsg() {
+        use nv_rs_core::gpu::gsp_xid::{RcTriggered, RC_SCOPE_TSG};
 
         let gpu = 1u32;
         let client = 0xc1d0_0001u32;
@@ -16566,29 +16670,7 @@ mod tests {
         let mut node = Node::new();
         let id_a = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma_a);
         let id_b = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma_b);
-        let lookup_source = |_src: u32| Some((Source::Notifier, gpu));
-        for (fd, file, h, ctxdma) in [(10u32, file_a, 0xe000_0001u32, ctxdma_a), (11, file_b, 0xe000_0002, ctxdma_b)] {
-            let mut esc = [0u8; 16];
-            wr(&mut esc, 0, client);
-            wr(&mut esc, 4, 0x0080_0001);
-            wr(&mut esc, 8, fd);
-            node.classes.events.alloc_os_event(file, &mut esc).unwrap();
-            let mut p = [0u8; 24];
-            wr(&mut p, 0, client);
-            wr(&mut p, 4, ctxdma);
-            wr(&mut p, 8, CLASS_OS_EVENT);
-            wr(&mut p, 12, FLAG_WITHOUT_EVENT_DATA);
-            p[16..20].copy_from_slice(&fd.to_le_bytes());
-            let req = &mut Request {
-                client,
-                handle: h,
-                class: CLASS_OS_EVENT,
-                kernel: false,
-                kernel_cb_ex: None,
-                params: &mut p,
-            };
-            assert_eq!(node.classes.events.construct(req, &lookup_source).0, 0);
-        }
+        add_os_events(&mut node.classes, client, gpu, &[(10, file_a, 0xe000_0001, ctxdma_a), (11, file_b, 0xe000_0002, ctxdma_b)]);
 
         let _ = take_posted_files();
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
@@ -16599,18 +16681,79 @@ mod tests {
             assert!(gsp.rc_pending.push(&rc(99, 31, 0)));
             // a VF RC names no channel of ours
             assert!(gsp.rc_pending.push(&RcTriggered { gfid: 1, ..rc(7, 31, 0) }));
-            assert!(gsp.rc_pending.push(&rc(0, XID_FAST_PATH, 0)));
+            gsp.rc_pending.owe_ack();
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = ga10x::get(gpu).unwrap();
-                g.objs.test_add_chan(0, client, tsg, 7, ctxdma_a, id_a, 10);
-                g.objs.test_add_chan(1, client, tsg, 8, ctxdma_b, id_b, 20);
-                deliver_gsp_rcs(g, gpu, &node.classes);
-                // ChID 7 alone, then ChID 8's whole TSG in list order
+                g.objs.test_add_chan(0, client, tsg, 7, ctxdma_a, id_a, 10, true);
+                g.objs.test_add_chan(1, client, tsg, 8, ctxdma_b, id_b, 20, true);
+                deliver_gsp_rcs_abi(g, gpu, &node.classes, &nv_rs_core::gpu::rpc_abi_gen::R580);
+                // ChID 7 alone, then ChID 8's whole TSG in list order; GSP-RM wrote the notifiers
                 assert_eq!(take_posted_files(), std::vec![file_a, file_a, file_b]);
+                assert_eq!(take_kernel_writes().0, 0);
                 assert!(g.take_gsp_rc().is_none());
             });
             // the ack was taken (its send fails on this transport and is logged)
             assert!(gsp.rc_pending.is_empty());
+        });
+    }
+
+    #[test]
+    fn gsp_rc_620_writes_the_notifiers_then_wakes_ctxdma_or_channel_listeners() {
+        use nv_rs_core::gpu::gsp_xid::{RcTriggered, RC_CHANNEL_INFO_TYPE_INSTBLK, RC_SCOPE_TSG};
+
+        let gpu = 1u32;
+        let client = 0xc1d0_0001u32;
+        let tsg = 0xa06c_0001u32;
+        let (ctxdma_a, ctxdma_b) = (0x2000_0001u32, 0x2000_0002u32);
+        let (file_a, file_b, file_c) = (0xaaaa_0001u64, 0xaaaa_0002u64, 0xaaaa_0003u64);
+
+        let mut node = Node::new();
+        let id_a = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma_a);
+        let id_b = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma_b);
+        // ChID 9 has no error ContextDma: its listener waits on the channel itself (`NV*6F_NOTIFIERS_RC`)
+        add_os_events(
+            &mut node.classes,
+            client,
+            gpu,
+            &[(10, file_a, 0xe000_0001, ctxdma_a), (11, file_b, 0xe000_0002, ctxdma_b), (12, file_c, 0xe000_0003, 0xc36f_0009)],
+        );
+
+        let _ = take_posted_files();
+        let _ = take_kernel_writes();
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            let by_inst = |chid: u32, xid, scope, aperture| RcTriggered {
+                chid: 0x7ff,
+                xid,
+                scope,
+                info_type: RC_CHANNEL_INFO_TYPE_INSTBLK,
+                inst: 0x10_0000 + u64::from(chid) * 0x1000,
+                inst_aperture: aperture,
+                ..RcTriggered::default()
+            };
+            assert!(gsp.rc_pending.push(&by_inst(7, 31, 0, 0)));
+            assert!(gsp.rc_pending.push(&RcTriggered { chid: 8, xid: 43, scope: RC_SCOPE_TSG, ..RcTriggered::default() }));
+            // the instance block in system memory: none of ours
+            assert!(gsp.rc_pending.push(&by_inst(7, 31, 0, 2)));
+            // ChID 11 has no error notifier: the write fails and the RC ends there, nothing woken
+            assert!(gsp.rc_pending.push(&RcTriggered { chid: 11, xid: 31, ..RcTriggered::default() }));
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.objs.test_add_chan(0, client, tsg, 7, ctxdma_a, id_a, 10, true);
+                g.objs.test_add_chan(1, client, tsg, 8, ctxdma_b, id_b, 20, true);
+                g.objs.test_add_chan(2, client, tsg, 9, 0, 0, 30, true);
+                g.objs.test_add_chan(3, client, 0, 11, ctxdma_a, id_a, 40, false);
+                deliver_gsp_rcs_abi(g, gpu, &node.classes, &nv_rs_core::gpu::rpc_abi_gen::V620_73_04);
+                // ChID 7: its notifier written and woken, then woken again (`krcErrorNotifyClients`).
+                // ChID 8's TSG: every member written, the two ContextDmas woken, then both again and ChID 9's
+                // channel event.
+                assert_eq!(
+                    take_posted_files(),
+                    std::vec![file_a, file_a, file_a, file_b, file_a, file_b, file_c]
+                );
+                // 1 + 3 notifiers, the last one with the TSG RC's Xid
+                assert_eq!(take_kernel_writes(), (4, 43));
+                assert!(g.take_gsp_rc().is_none());
+            });
         });
     }
 
