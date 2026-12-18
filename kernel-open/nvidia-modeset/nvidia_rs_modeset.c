@@ -49,6 +49,7 @@
 
 #include "nv_rs_kms_abi.h"
 #include "dp_sink_caps.h"
+#include "nv_rs_kms_lut.h"
 
 /* A display path that fails says why, named by the failing function. */
 #define kms_fail(rc, fmt, ...)                                                          \
@@ -639,6 +640,13 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
  * NV_LUT_VSS_HEADER_SIZE + NV_NUM_EVO_LUT_ENTRIES entries of 4 x u16. */
 #define NVDISP_LUT_ENTRIES             (4U + 1025U)
 #define NVDISP_LUT_OUTPUT_OFF          ALIGN(NVDISP_LUT_ENTRIES * 8U, 0x100U)
+/* dev->lut_mem holds slot 0, the default LUT, then stock's three LUT buffers per head
+ * (pDevEvo->lut.apiHead[].LUT[3]) for DRM DEGAMMA_LUT / GAMMA_LUT. */
+#define NVDISP_LUT_SLOT_SIZE           ALIGN(NVDISP_LUT_OUTPUT_OFF + NVDISP_LUT_ENTRIES * 8U, 0x100U)
+#define NVDISP_LUT_SLOTS               (1U + NV_RS_KMS_MAX_HEADS * 3U)
+#define NVDISP_LUT_CONTROL             ((NVDISP_LUT_ENTRIES << 8) | (2U << 2) /* DIRECT10 */)
+#define NVDISP_WIN_SET_CSC11_CONTROL   0x059cU
+#define NVDISP_WIN_SET_CSC11_COEFF_C00 0x05a0U
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
 /* A window channel's 4 KiB user area is 2 KiB of assembly state (what was pushed), then 2 KiB of armed
@@ -970,6 +978,15 @@ struct nv_rs_kms_head_state {
 	u32  hw_audio_cleanup_mask;
 	u32  hw_audio_cleanup_dpy_id;
 	u32  hw_audio_cleanup_conn_type;
+	/* Colour state from DRM (kms_set_head_color): custom LUTs live in dev->lut_mem slot lut_slot,
+	 * the CTM is the window's CSC11 matrix (S15.16, stock NvKmsCscMatrix). */
+	u8   lut_slot;
+	u8   lut_next;          /* which of the head's three LUT buffers is filled next */
+	bool ilut_custom;
+	bool olut_custom;
+	bool olut_dirty;        /* the head's OLUT methods still have to go out in a core update */
+	bool csc_custom;
+	s32  csc[12];
 };
 
 /* Unconfirmed display session resources and unquiesced DSC cleanup bits
@@ -1819,6 +1836,14 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put,
 			    u32 method, u32 data);
 static void nvdisp_pb_kickoff(void __iomem *ch_ctrl, u32 put_byte_off);
 static void kms_alloc_default_lut(struct nv_rs_kms_device *dev);
+struct nv_rs_kms_head_state;
+static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
+			       const struct nv_rs_kms_head_commit *commit);
+static void kms_push_head_olut(struct nv_rs_kms_device *dev, u32 hbase,
+			       struct nv_rs_kms_head_state *hs);
+static void kms_push_window_csc11(struct nv_rs_kms_device *dev, u32 head,
+				  const struct nv_rs_kms_head_state *hs);
+static u32 kms_ilut_offset(const struct nv_rs_kms_head_state *hs);
 static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put);
 
 /* Stock UpdateCoreC3: both interlock flag words, then UPDATE (16 bytes before the UPDATE's 8).
@@ -7812,6 +7837,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	will_flip = win_usable && have_surface;
 	/* Only once: a later commit without a surface, such as a cursor change, does not need the window. */
 	win_off = win_usable && !have_surface && !hs->hw_win_off;
+	/* Custom colour needs the LUT surface (C57E..C67E, stock divergence SD-17). */
+	if (commit->color_changed && dev->lut_mem)
+		kms_set_head_color(dev, hs, commit);
 	/* A commit that carries a scanout surface has to go through the head's
 	 * Window channel.  When that channel is not there nothing below submits
 	 * the surface, and a zero return would have kms_commit_head() report the
@@ -7828,7 +7856,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window update that times out with -EBUSY. */
 	if ((will_flip || win_off) &&
-	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 184U))
+	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 288U))
 		return -EBUSY;
 
 	/* 1. Full Core modeset (ONLY on off->on, mode change, connector change, or bpc change).
@@ -8098,30 +8126,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * scaler taps. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c57d_plus ? 0x1014U : 0x4U);
-		/* Stock EvoSetOutputLutC5 for SDR with the default LUT: OCSC0 coefficients
-		 * (EvoSetOCsc0C5: identity with the output rounding fix's +0x20 offsets), OLUT_CONTROL
-		 * DIRECT10 / 1029 entries / no interpolation, the default LUT's output half,
-		 * OLUT_FP_NORM_SCALE NVKMS_OLUT_FP_NORM_SCALE_DEFAULT, then OCSC0 enabled.  Values as stock
-		 * 620 armed them on this TU104.  Without the default LUT the windows stay in bypass and
-		 * stock's bypass path applies: no OLUT, OCSC0 disabled (both reset values). */
+		/* Without the default LUT the windows stay in bypass and stock's bypass path applies:
+		 * no OLUT, OCSC0 disabled (both reset values). */
 		if (is_c57d_plus && dev->lut_mem) {
-			static const u32 ocsc0[12] = {
-				0x10000U, 0U, 0U, 0x20U, 0U, 0x10000U, 0U, 0x20U, 0U, 0U, 0x10000U, 0x20U,
-			};
-			u32 k;
-
-			for (k = 0; k < 12U; k++)
-				nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-						hbase + NVDISP_HEAD_SET_OCSC0_COEFF_C00 + k * 4U, ocsc0[k]);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OLUT_CONTROL,
-					(NVDISP_LUT_ENTRIES << 8) | (2U << 2) /* DIRECT10 */);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CONTEXT_DMA_OLUT,
-					dev->lut_mem->rm_ctxdma_handle);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OFFSET_OLUT,
-					NVDISP_LUT_OUTPUT_OFF >> 8);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-					hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
-			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OCSC0_CONTROL, 1U);
+			kms_push_head_olut(dev, hbase, hs);
 		} else if (is_c57d_plus) {
 			/* reset value 0xcccccccc otherwise: stock always writes it */
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -8221,12 +8229,20 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_w = commit->cursor_w;
 		kms_audio_enable_head(dev, head, hs, commit);
 	} else {
-		if (cursor_changed) {
-			/* Fast Core update for cursor image/enable change without modeset or link retrain. */
-			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U))
+		if (cursor_changed || hs->olut_dirty) {
+			/* Fast Core update for a cursor or OLUT change without modeset or link retrain.  An
+			 * OLUT change interlocks with this commit's window flip, which carries the matching
+			 * ILUT and CSC11 (stock nvEvoUpdateC3). */
+			bool olut = hs->olut_dirty;
+
+			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 216U))
 				return -EBUSY;
-			kms_hw_push_cursor_core(dev, hbase, commit);
-			nvdisp_core_update(dev, 0x1U, 0U);
+			if (cursor_changed)
+				kms_hw_push_cursor_core(dev, hbase, commit);
+			if (olut)
+				kms_push_head_olut(dev, hbase, hs);
+			nvdisp_core_update(dev, 0x1U, olut && will_flip ? 1U << win : 0U);
+			core_interlocked = olut && will_flip;
 			nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 			hs->hw_cursor_handle_id = cur_handle_id;
 			hs->hw_cursor_w = commit->cursor_w;
@@ -8290,13 +8306,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		    (dev->lut_mem && dev->caps.window_channel_class < 0xc97eU)) {
 			if (dev->caps.window_channel_class >= 0xc57eU) {
 				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-						NVDISP_WIN_SET_ILUT_CONTROL,
-						(NVDISP_LUT_ENTRIES << 8) | (2U << 2) /* DIRECT10 */);
+						NVDISP_WIN_SET_ILUT_CONTROL, NVDISP_LUT_CONTROL);
 				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 						NVDISP_WIN_SET_CONTEXT_DMA_ILUT,
 						dev->lut_mem->rm_ctxdma_handle);
 				nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-						NVDISP_WIN_SET_OFFSET_ILUT, 0U);
+						NVDISP_WIN_SET_OFFSET_ILUT, kms_ilut_offset(hs) >> 8);
+				kms_push_window_csc11(dev, head, hs);
 			}
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMPOSITION_CONTROL, 8U << 4);
@@ -13284,17 +13300,6 @@ static bool kms_kmap_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memor
 	return mem->kmap_addr != NULL;
 }
 
-/* nvUnorm10ToFp16(i) = i / 1024 as FP16; exact for i < 1024, so integer bit assembly suffices. */
-static u16 kms_unorm10_to_fp16(u32 i)
-{
-	u32 e;
-
-	if (i == 0)
-		return 0;
-	e = (u32)fls(i) - 1U;
-	return (u16)(((e + 5U) << 10) | ((i << (10U - e)) & 0x3ffU));
-}
-
 static void kms_lut_store(struct nv_rs_kms_memory *mem, u32 off, u64 e)
 {
 	if (mem->is_vidmem)
@@ -13315,7 +13320,7 @@ static void kms_alloc_default_lut(struct nv_rs_kms_device *dev)
 
 	if (dev->caps.window_channel_class < 0xc57eU || dev->caps.window_channel_class >= 0xc97eU)
 		return;
-	mem = kms_alloc_memory(dev, NVDISP_LUT_OUTPUT_OFF + NVDISP_LUT_ENTRIES * 8U, 0, 0, 0);
+	mem = kms_alloc_memory(dev, NVDISP_LUT_SLOTS * NVDISP_LUT_SLOT_SIZE, 0, 0, 0);
 	if (!mem) {
 		pr_warn("nvidia_rs_modeset: default LUT: no memory; windows stay in bypass, no cursor\n");
 		return;
@@ -13330,7 +13335,7 @@ static void kms_alloc_default_lut(struct nv_rs_kms_device *dev)
 		/* 4 header entries of 0, then entry i < 1024 as FP16 i/1024 (ILUT) and i << 6 (OLUT);
 		 * entry 1024 repeats 1023 for interpolation. */
 		u32 n = i < 4U ? 0U : min(i - 4U, 1023U);
-		u64 bv = i < 4U ? 0U : kms_unorm10_to_fp16(n);
+		u64 bv = i < 4U ? 0U : nv_rs_lut_unorm10_to_fp16(n);
 		u64 ov = i < 4U ? 0U : (u64)(n << 6);
 
 		kms_lut_store(mem, i * 8U, bv | (bv << 16) | (bv << 32));
@@ -13338,6 +13343,123 @@ static void kms_alloc_default_lut(struct nv_rs_kms_device *dev)
 	}
 	wmb();
 	dev->lut_mem = mem;
+}
+
+static u32 kms_ilut_offset(const struct nv_rs_kms_head_state *hs)
+{
+	return hs->ilut_custom ? hs->lut_slot * NVDISP_LUT_SLOT_SIZE : 0U;
+}
+
+static u32 kms_olut_offset(const struct nv_rs_kms_head_state *hs)
+{
+	return (hs->olut_custom ? hs->lut_slot * NVDISP_LUT_SLOT_SIZE : 0U) + NVDISP_LUT_OUTPUT_OFF;
+}
+
+/* NVKMS_IDENTITY_CSC_MATRIX: S15.16 3x4, rows R, G, B. */
+static const s32 kms_identity_csc[12] = {
+	0x10000, 0, 0, 0, 0, 0x10000, 0, 0, 0, 0, 0x10000, 0,
+};
+
+/*
+ * DRM colour state for a head.  Stock nvidia-drm turns DEGAMMA_LUT / GAMMA_LUT into the NVKMS
+ * legacy LUT (color_mgmt_config_set_luts) and the CTM into every window's csc (ctm_to_csc);
+ * nvEvoSetLut / GetNewLutBuffer then fill the next of the head's three LUT buffers: the input
+ * ramps as FP16 through nvEvoFillLUTSurfaceC5 (depth 30: entry i, last entry left 0), the output
+ * ramps copied as UNORM16 (hasUnorm16OLUT) with the last entry repeated.  A NULL LUT selects the
+ * default LUT, as stock's input.end == 0 / output.enabled == FALSE do.  The next buffer is never
+ * the one scanned out or armed: commits on a head go out one per vblank.
+ */
+static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
+			       const struct nv_rs_kms_head_commit *commit)
+{
+	const struct drm_color_lut *de = commit->degamma, *ga = commit->gamma;
+	u32 i, base;
+
+	hs->ilut_custom = de != NULL;
+	hs->olut_custom = ga != NULL;
+	hs->olut_dirty = true;
+	if (de || ga) {
+		hs->lut_slot = (u8)(1U + hs->head * 3U + hs->lut_next);
+		hs->lut_next = (u8)((hs->lut_next + 1U) % 3U);
+		base = hs->lut_slot * NVDISP_LUT_SLOT_SIZE;
+		for (i = 0; i < NVDISP_LUT_ENTRIES; i++) {
+			u64 b = 0, o = 0;
+
+			if (de && i >= 4U && i < 4U + NV_RS_KMS_LUT_SIZE)
+				b = (u64)nv_rs_lut_unorm16_to_fp16(de[i - 4U].red) |
+				    ((u64)nv_rs_lut_unorm16_to_fp16(de[i - 4U].green) << 16) |
+				    ((u64)nv_rs_lut_unorm16_to_fp16(de[i - 4U].blue) << 32);
+			if (ga && i >= 4U) {
+				const struct drm_color_lut *e = &ga[min(i - 4U, NV_RS_KMS_LUT_SIZE - 1U)];
+
+				o = (u64)e->red | ((u64)e->green << 16) | ((u64)e->blue << 32);
+			}
+			kms_lut_store(dev->lut_mem, base + i * 8U, b);
+			kms_lut_store(dev->lut_mem, base + NVDISP_LUT_OUTPUT_OFF + i * 8U, o);
+		}
+		wmb();
+	}
+	if (commit->ctm) {
+		u32 x, y;
+
+		/* stock ctm_to_csc: the 3x3 CTM fills columns 0..2, the offset column is 0 */
+		for (y = 0; y < 3U; y++) {
+			for (x = 0; x < 3U; x++)
+				hs->csc[y * 4U + x] = nv_rs_lut_ctm_to_csc(commit->ctm->matrix[y * 3U + x]);
+			hs->csc[y * 4U + 3U] = 0;
+		}
+	} else {
+		for (i = 0; i < 12U; i++)
+			hs->csc[i] = kms_identity_csc[i];
+	}
+	hs->csc_custom = false;
+	for (i = 0; i < 12U; i++)
+		hs->csc_custom |= hs->csc[i] != kms_identity_csc[i];
+}
+
+/*
+ * Stock EvoSetOutputLutC5 for an SDR head that composes (default or custom OLUT): OCSC0
+ * coefficients (EvoSetOCsc0C5: identity with the output rounding fix's +0x20 offsets),
+ * OLUT_CONTROL DIRECT10 / 1029 entries / no interpolation, the LUT surface, OLUT_FP_NORM_SCALE
+ * NVKMS_OLUT_FP_NORM_SCALE_DEFAULT, then OCSC0 enabled.  Values as stock 620 armed them on this
+ * TU104.  17 methods.
+ */
+static void kms_push_head_olut(struct nv_rs_kms_device *dev, u32 hbase,
+			       struct nv_rs_kms_head_state *hs)
+{
+	static const u32 ocsc0[12] = {
+		0x10000U, 0U, 0U, 0x20U, 0U, 0x10000U, 0U, 0x20U, 0U, 0U, 0x10000U, 0x20U,
+	};
+	u32 k;
+
+	for (k = 0; k < 12U; k++)
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				hbase + NVDISP_HEAD_SET_OCSC0_COEFF_C00 + k * 4U, ocsc0[k]);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OLUT_CONTROL,
+			NVDISP_LUT_CONTROL);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_CONTEXT_DMA_OLUT,
+			dev->lut_mem->rm_ctxdma_handle);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OFFSET_OLUT,
+			kms_olut_offset(hs) >> 8);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE, 0xffffffffU);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + NVDISP_HEAD_SET_OCSC0_CONTROL, 1U);
+	hs->olut_dirty = false;
+}
+
+/* Stock SetCsc11MatrixC5 (every flip): identity only disables CSC11; coefficients are 21 bits. */
+static void kms_push_window_csc11(struct nv_rs_kms_device *dev, u32 head,
+				  const struct nv_rs_kms_head_state *hs)
+{
+	u32 k;
+
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_SET_CSC11_CONTROL,
+			hs->csc_custom ? 1U : 0U);
+	if (!hs->csc_custom)
+		return;
+	for (k = 0; k < 12U; k++)
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_CSC11_COEFF_C00 + k * 4U, (u32)hs->csc[k] & 0x1fffffU);
 }
 
 /* Stock EnableVblankSemControl / nvEvoEnableVblankSemControl. */
