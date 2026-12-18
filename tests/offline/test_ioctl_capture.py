@@ -388,6 +388,29 @@ int main(void) {
             self.assertEqual(over.returncode, 3)
             self.assertIn("expands past 4095 bytes", over.stderr)
 
+    def test_capture_stream_is_close_on_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe_c, probe_bin = root / "cloexec.c", root / "cloexec"
+            probe_c.write_text(
+                f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
+                "#include <fcntl.h>\n"
+                "int main(void) {\n"
+                "    open_capture_out();\n"
+                "    if (!out) return 3;\n"
+                "    int flags = fcntl(fileno(out), F_GETFD);\n"
+                "    return (flags >= 0 && (flags & FD_CLOEXEC)) ? 0 : 4;\n"
+                "}\n"
+            )
+            subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
+            result = subprocess.run(
+                [str(probe_bin)],
+                env=dict(os.environ, NV_CAPTURE_OUT=str(root / "out.jsonl")),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"
         expected = (ROOT / "captures" / "golden" / "controls.tsv").read_text()

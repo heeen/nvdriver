@@ -93,7 +93,8 @@ static void open_capture_out_locked(void) {
         name[n] = 0;
         path = name;
     }
-    out = fopen(path ? path : "/dev/stderr", "a");
+    // "e": close-on-exec, so a lock held across exec is released with the descriptor.
+    out = fopen(path ? path : "/dev/stderr", "ae");
     if (out) setvbuf(out, NULL, _IOFBF, 1 << 16);
 }
 
