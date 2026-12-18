@@ -2048,9 +2048,11 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
-                extract_function(source, "static void kms_release_entry_rm_handles("),
+                extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
+                extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
                 extract_function(source, "static int kms_prepare_scanout("),
             ]
@@ -2114,6 +2116,8 @@ static inline void mutex_init(struct mutex *m) { m->locked = 0; m->lock_count = 
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
 static inline void mutex_lock(struct mutex *m) { m->locked++; m->lock_count++; }
 static inline void mutex_unlock(struct mutex *m) { m->locked--; }
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 
 struct ida { uint64_t bits[1024]; };
 static int live_ida_slots = 0;
@@ -2162,7 +2166,7 @@ struct nv_rs_kms_bar1_revoker {
 };
 struct nv_rs_kms_memory {
     u64 handle_id; u64 size; u32 page_count;
-    u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout;
+    u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout; u8 kernel_uncached;
     u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_zap_done;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
@@ -2170,6 +2174,8 @@ struct nv_rs_kms_memory {
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
     struct page **pages; void *kmap_addr; u64 sysmem_pin_token; u32 refcount;
 };
+struct sg_table { int dummy; };
+struct device { int dummy; };
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
@@ -2177,6 +2183,8 @@ struct nv_rs_kms_mem_entry {
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
     bool exported;
 };
 struct nv_rs_kms_device {
@@ -2185,10 +2193,13 @@ struct nv_rs_kms_device {
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    int retained_mem_lock;
+    struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
 };
+static inline void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *entry) { (void)entry; }
 
 static int live_mem_handles = 0;
 static int live_ctx_handles = 0;
@@ -2227,8 +2238,11 @@ static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, 
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
 static int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
-                                                 u64 *out_size, u64 *out_token) {
+                                                 u64 *out_size, u64 *out_token,
+                                                 u8 allow_uncached, u8 *out_uncached) {
     (void)h_client; (void)h_mem; (void)out_pages; (void)out_cnt; (void)out_size; (void)out_token;
+    (void)allow_uncached;
+    if (out_uncached) *out_uncached = 0;
     return fail_sysmem_rc;
 }
 static void nv_rs_rmapi_os_release_kms_pages(u64 token) { (void)token; }

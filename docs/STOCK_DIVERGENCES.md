@@ -32,3 +32,12 @@ a new entry starts at SD-26.
 - **Suspect it when:** a multi-head or framelock client (nvidia-settings, a VR compositor) fails to lock flips; dmesg shows "SET_FLIPLOCK_GROUP ... refused".
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_set_fliplock_group`).
 - **Status:** open.
+
+### SD-26: vblank-sem surfaces are imported at ENABLE, not REGISTER_SURFACE
+- **Stock:** `REGISTER_SURFACE` with `useFd` imports the RM object into the modeset client at register time (`nvkms-surface.c:506-526`). `EnableVblankSemControl` then lazily CPU-maps that already-imported surface (`nvkms-vblank-sem-control.c:266-277`).
+- **nvdriver:** `REGISTER_SURFACE` retains the export fd. `ENABLE_VBLANK_SEM_CONTROL` imports that fd with `0x3d06` through a temporary fd, then CPU-maps the imported memory.
+- **Why:** this tree's `REGISTER_SURFACE` keeps a dma-buf or RM export fd for later scanout import; it does not yet create the stock per-plane RM handle at register time.
+- **Stock's likely reason:** guess: importing at register time lets later NVKMS commands use the surface without another fd import, and matches the RM handle lifetime of the registered surface.
+- **Suspect it when:** `ENABLE_VBLANK_SEM_CONTROL` fails at "map" / "vblank sem surface import (0x3d06)" even though `REGISTER_SURFACE` succeeded, or a surface registered without a retained RM export fd cannot be enabled.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_vblank_sem_map`).
+- **Status:** open.

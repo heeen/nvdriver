@@ -170,6 +170,7 @@ struct nv_rs_kms_memory {
 	u8  compressible;
 	u8  is_vidmem;
 	u8  no_scanout;
+	u8  kernel_uncached;	/* sysmem pages whose kernel linear map is uncached */
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;
@@ -311,7 +312,7 @@ struct nv_rs_kms_ops {
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 };
 
-#define NV_RS_KMS_ABI_VERSION      2U
+#define NV_RS_KMS_ABI_VERSION      3U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

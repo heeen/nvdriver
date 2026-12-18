@@ -745,9 +745,9 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         57: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
         58: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
         59: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
-        61: ("nv_rs_nvkms_validate_enable_vblank_sem_control(", "test_enable_vblank_sem_control"),
-        62: ("nv_rs_nvkms_validate_disable_vblank_sem_control(", "test_disable_vblank_sem_control"),
-        63: ("nv_rs_nvkms_validate_accel_vblank_sem_controls(", "test_accel_vblank_sem_controls"),
+        61: ("nv_rs_nvkms_vblank_sem_offset_ok(", "vblank_sem_offset_matches_stock_validate"),
+        62: ("kms_vblank_sem_request(", "vblank_sem_control_validation_uses_stock_sizes"),
+        63: ("kms_vblank_sem_request(", "vblank_sem_control_validation_uses_stock_sizes"),
         64: ("kms_vrr_semaphore_request(", "test_vrr_semaphore_request"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
