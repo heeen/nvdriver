@@ -488,6 +488,24 @@ a new entry starts at SD-26.
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
 - **Status:** open.
 
+### SD-15: SET_FLIPLOCK_GROUP is refused
+- **Stock:** 580 `SetFlipLockGroup` (`nvkms.c:4753-4840`) validates the request (devices, disps, active heads, modeset ownership) and `nvSetFlipLockGroup` enables hardware fliplock across the requested heads.
+- **nvdriver:** returns `-EINVAL` for every request, with a one-time warning. Stock's own failures are also `-EINVAL`, so only a valid request differs.
+- **Why:** nothing in `nvidia_rs_modeset` drives fliplock yet. 620 changed the layout (328 -> 72 bytes), so 620 clients are refused before the handler.
+- **Stock's likely reason:** guess: fliplock keeps multi-head flips from tearing across CRTCs that share a swap group.
+- **Suspect it when:** a multi-head or framelock client (nvidia-settings, a VR compositor) fails to lock flips; dmesg shows "SET_FLIPLOCK_GROUP ... refused".
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_set_fliplock_group`).
+- **Status:** open.
+
+### SD-33: 620 clients cannot subscribe to NVKMS events
+- **Stock:** 620 `DECLARE_DYNAMIC_DPY_INTEREST` and `DECLARE_EVENT_INTEREST` select the events a file queues, and `GET_NEXT_EVENT` drains them.
+- **nvdriver:** all three return `-EINVAL` to a client that allocated its device with a 620 version string. 580 clients are served.
+- **Why:** the 620 `GET_NEXT_EVENT` layout is not ported. If a subscription were accepted, the first hotplug would leave `poll()` readable for ever.
+- **Stock's likely reason:** not applicable, this is a missing port.
+- **Suspect it when:** a 620 client does not notice a monitor being plugged in or removed; dmesg shows "620 NVKMS cmd 15" or "cmd 32 ... not ported".
+- **Code:** `src/nvidia/src/nvkms/mod.rs` (`CMD_620_TO_580`).
+- **Status:** open.
+
 ## RM API objects
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client

@@ -2043,6 +2043,12 @@ pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
     nv_rs_core::nvkms::param_size_580(cmd)
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: the 580 command serving a 620 command, or `-EINVAL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_cmd_from_620(cmd: u32) -> i32 {
+    nv_rs_core::nvkms::cmd_from_620(cmd).map_or_else(|e| e, |c| c as i32)
+}
+
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_alloc_device(
@@ -2395,6 +2401,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
 pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
@@ -2402,6 +2409,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     nv_rs_core::nvkms::validate_query_dpy_dynamic_data(
         address,
         size,
+        abi_620,
         device_handle,
         disp_handle,
         dpy_id,
@@ -2413,11 +2421,12 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
 pub extern "C" fn nv_rs_nvkms_validate_mode_index(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_mode_index(address, size, device_handle, disp_handle, dpy_id)
+    nv_rs_core::nvkms::validate_mode_index(address, size, abi_620, device_handle, disp_handle, dpy_id)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -2707,31 +2716,19 @@ pub extern "C" fn nv_rs_nvkms_validate_get_mux_state(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_set_fliplock_group(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_set_fliplock_group(address, size, device_handle, disp_handle, head)
-        .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_enable_vblank_sem_control(
     address: u64,
     size: u32,
     device_handle: u32,
     disp_handle: u32,
-    head: u32,
+    surface_handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_enable_vblank_sem_control(
         address,
         size,
         device_handle,
         disp_handle,
-        head,
+        surface_handle,
     )
     .map_or_else(|e| e, |()| 0)
 }
@@ -2742,14 +2739,14 @@ pub extern "C" fn nv_rs_nvkms_validate_disable_vblank_sem_control(
     size: u32,
     device_handle: u32,
     disp_handle: u32,
-    head: u32,
+    handle: u32,
 ) -> i32 {
     nv_rs_core::nvkms::validate_disable_vblank_sem_control(
         address,
         size,
         device_handle,
         disp_handle,
-        head,
+        handle,
     )
     .map_or_else(|e| e, |()| 0)
 }
@@ -2766,21 +2763,13 @@ pub extern "C" fn nv_rs_nvkms_validate_accel_vblank_sem_controls(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_580_cmd_63(
+pub extern "C" fn nv_rs_nvkms_validate_vrr_semaphore_request(
     address: u64,
     size: u32,
     device_handle: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_580_cmd_63(address, size, device_handle).map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_580_cmd_64(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_580_cmd_64(address, size, device_handle).map_or_else(|e| e, |()| 0)
+    nv_rs_core::nvkms::validate_vrr_semaphore_request(address, size, device_handle)
+        .map_or_else(|e| e, |()| 0)
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_FRAMELOCK`.
@@ -3957,19 +3946,6 @@ pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_accel(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_fliplock_set(
-    rm_device_id: u32,
-    head: u32,
-    group_id: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.set_fliplock_group(rm_device_id, head, group_id) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mux_switch(rm_device_id: u32, target_state: u32) -> i32 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
     match st.switch_mux(rm_device_id, target_state) {
@@ -3988,15 +3964,6 @@ pub unsafe extern "C" fn nv_rs_nvkms_mux_get(rm_device_id: u32, out_state: *mut 
             }
             0
         }
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_cmd64_mark(rm_device_id: u32, index: u32) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.mark_cmd64_slot(rm_device_id, index) {
-        Ok(()) => 0,
         Err(e) => e,
     }
 }
