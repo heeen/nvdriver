@@ -807,6 +807,7 @@ impl Ga10xMem {
     ///
     /// The window can be shorter than video memory and shorter than one PD0 covers (`fw::bar1_identity_extent`). The
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
+    /// The fixed 1:1 window below the on-demand arena is stock divergence SD-1.
     #[inline(never)]
     pub fn bar1_identity(&mut self, chip: nv_rs_core::gpu::chip_arch::BootId) -> Result<(), i32> {
         let kind = fw::Bar1Invalidate::from_boot(chip);
@@ -1114,7 +1115,7 @@ impl Ga10xMem {
     }
 
     /// Drops `cookie`'s references; spans nothing else uses go back to sparse and, once the TLB forgot them, to the
-    /// free list.
+    /// free list. An unmap the TLB did not confirm retires its range for good: stock divergence SD-2.
     #[inline(never)]
     pub fn bar1_dyn_unmap(&mut self, cookie: u64) {
         let begun = self.bar1_dyn.begin_unmap(cookie, &mut self.bar1_dyn_unmap_ops);
