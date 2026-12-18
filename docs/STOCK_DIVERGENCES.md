@@ -34,11 +34,12 @@ a new entry starts at SD-26.
   top of the earlier all-identity window (nvd-j8t.28).
 - **Stock's likely reason:** with on-demand mapping all of BAR1 is shared by whoever maps now; no fixed carve-out
   wastes it, and any VRAM offset is mappable.
-- **Suspect it when:** a CPU map fails with -12 / `NV_ERR_NO_MEMORY` (arena full); dma-buf export, P2P through
-  BAR1 or `nv_rs_modeset_vram_alloc(BAR1-mappable)` fails for memory above about 110 MiB (they only use the static
-  window); `BAR1: static map past the window refused` in dmesg.
+- **Suspect it when:** a CPU map fails with -12 / `NV_ERR_NO_MEMORY`, or a dma-buf importer's map or mmap fails
+  with -ENOSPC (arena full); P2P through BAR1 or `nv_rs_modeset_vram_alloc(BAR1-mappable)` fails for memory above
+  about 110 MiB (they only use the static window); `BAR1: static map past the window refused` in dmesg. dma-buf
+  exports map pieces the window covers 1:1 and the rest through the arena at map time (`dmabuf_bar1_place`).
 - **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`bar1_identity`, `bar1_dyn_*`), `src/nvidia/src/mmu/bar1_dynamic.rs`
-  (`init_window`), `rmapi_memory.rs` (`gsp_bar1_static_check`).
+  (`init_window`), `rmapi_memory.rs` (`gsp_bar1_static_check`), `rmapi_node.rs` (`dmabuf_bar1_place`).
 - **Status:** open.
 
 ### SD-2: an arena unmap that is not confirmed retires the range

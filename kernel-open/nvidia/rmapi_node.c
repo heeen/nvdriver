@@ -180,7 +180,7 @@ struct nv_rs_dmabuf_resolved {
     u32 reserved;
 };
 struct nv_rs_dmabuf_range {
-    u64 bar1_offset;
+    u64 vram_offset;
     u64 size;
 };
 extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_owner,
@@ -190,6 +190,10 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_range *ranges, u32 max_ranges,
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
+/* struct nv_rs_dmabuf_extent has the Rust DmabufRange's layout */
+extern int nv_rs_rmapi_dmabuf_bar1_map(u32 gpu_id, const struct nv_rs_dmabuf_extent *pieces,
+                                       u32 count, u64 *bar1, u64 *cookie);
+extern void nv_rs_rmapi_dmabuf_bar1_unmap(u32 gpu_id, u64 cookie);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
@@ -10178,14 +10182,21 @@ void nv_rs_dmabuf_unpin_pins_locked(const struct nv_rs_dmabuf_pin *pins, u32 num
         nv_rs_rmapi_dmabuf_unpin(nv_rs_rmapi_state, &pins[i]);
 }
 
-void nv_rs_dmabuf_unpin_pins(const struct nv_rs_dmabuf_pin *pins, u32 num_pins)
+int nv_rs_dmabuf_bar1_map_locked(u32 gpu_id, const struct nv_rs_dmabuf_extent *extents, u32 count,
+                                 u64 *bar1, u64 *cookie)
 {
-    nv_rs_rmapi_lock_acquire();
-    nv_rs_dmabuf_unpin_pins_locked(pins, num_pins);
-    mutex_unlock(&nv_rs_rmapi_lock);
+    BUILD_BUG_ON(sizeof(struct nv_rs_dmabuf_extent) != sizeof(struct nv_rs_dmabuf_range));
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    return nv_rs_rmapi_dmabuf_bar1_map(gpu_id, extents, count, bar1, cookie);
 }
 
-/* The growing list of BAR1 extents one export resolves to. */
+void nv_rs_dmabuf_bar1_unmap_locked(u32 gpu_id, u64 cookie)
+{
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_dmabuf_bar1_unmap(gpu_id, cookie);
+}
+
+/* The growing list of video memory extents one export resolves to. */
 struct nv_rs_dmabuf_extents {
     struct nv_rs_dmabuf_extent *ext;
     u32 count;
@@ -10221,7 +10232,7 @@ static void nv_rs_dmabuf_extents_free(struct nv_rs_dmabuf_extents *e)
     kvfree(e->scratch);
 }
 
-/* Resolve and pin one (h_client, h_memory, offset, size) entry and append its BAR1 extents. With
+/* Resolve and pin one (h_client, h_memory, offset, size) entry and append its extents. With
  * nv_rs_rmapi_lock held. *pdev is the GPU of the earlier entries (NULL for the first): an entry
  * on another GPU is refused. Returns the NV_STATUS; on success *pin holds the pin, on failure
  * nothing is pinned. */
@@ -10231,7 +10242,6 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
                                     struct nv_rs_dmabuf_resolved *res,
                                     struct nv_rs_dmabuf_pin *pin)
 {
-    resource_size_t bar1_start, bar1_len;
     struct pci_dev *gpu_pdev;
     u32 st, i;
 
@@ -10267,22 +10277,15 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
     st = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT: cross-GPU mix */
     if (*pdev && *pdev != gpu_pdev)
         goto unpin;
-    bar1_start = pci_resource_start(gpu_pdev, nv_rs_pci_bar_index(gpu_pdev, 1));
-    bar1_len = pci_resource_len(gpu_pdev, nv_rs_pci_bar_index(gpu_pdev, 1));
-    st = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: outside the BAR1 aperture */
-    if (!bar1_start || res->num_ranges == 0 || res->num_ranges > e->scratch_cap)
+    st = 0x00000056u; /* NV_ERR_NOT_SUPPORTED: no BAR1 to map it through */
+    if (!pci_resource_start(gpu_pdev, nv_rs_pci_bar_index(gpu_pdev, 1)) ||
+        res->num_ranges == 0 || res->num_ranges > e->scratch_cap)
         goto unpin;
-    for (i = 0; i < res->num_ranges; i++) {
-        const struct nv_rs_dmabuf_range *r = &e->scratch[i];
-
-        if (r->bar1_offset >= (u64)bar1_len || r->size > (u64)bar1_len - r->bar1_offset)
-            goto unpin;
-    }
     st = 0x00000051u; /* NV_ERR_NO_MEMORY */
     if (nv_rs_dmabuf_extents_reserve(e, res->num_ranges))
         goto unpin;
     for (i = 0; i < res->num_ranges; i++) {
-        e->ext[e->count].bar1_phys = bar1_start + (resource_size_t)e->scratch[i].bar1_offset;
+        e->ext[e->count].offset = e->scratch[i].vram_offset;
         e->ext[e->count].size = e->scratch[i].size;
         e->count++;
     }
