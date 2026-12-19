@@ -8,3 +8,8 @@ static void other_wrapper(u32 x) /* expect R3 */
 {
 	(void)whatever(x, 1);
 }
+
+static void grouped_wrapper(u32 x) /* expect R3 */
+{
+	(void)(whatever(x, 1));
+}

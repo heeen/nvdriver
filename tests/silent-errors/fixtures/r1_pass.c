@@ -51,6 +51,47 @@ static int conditional(int x) {
 	return 0;
 }
 
+#ifdef COMP
+static int split_header(void) {
+#endif
+#ifndef COMP
+static int split_header(int x) {
+#endif
+	return 0;
+}
+
+static int poll_sizeof(void __iomem *reg)
+{
+	u32 v;
+	int ret;
+
+	ret = read_poll_timeout(readl, v, v & 1, 10, 1000, false, reg);
+	if (sizeof(ret) == sizeof(int))
+		return 0;
+	return ret;
+}
+
+static int block_local(wait_queue_head_t *wq, bool enabled, bool ready)
+{
+	int ret = 0;
+
+	if (enabled) {
+		long ret = wait_event_timeout(*wq, ready, HZ);
+
+		(void)ret;
+	}
+	if (!ret)
+		return -EIO;
+	return 0;
+}
+
+static int grouped_timeout_compare(int rc)
+{
+	if (rc == (-ETIMEDOUT))
+		return 0;
+	return rc;
+}
+
 /* Past an unconditional write the variable no longer holds the wait result. */
 static int reassigned(wait_queue_head_t *wq, bool cond, bool cancel)
 {

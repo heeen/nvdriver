@@ -95,3 +95,38 @@ static int still_tracked(wait_queue_head_t *wq, struct demo_state *state, bool c
 		return -EIO;
 	return 0;
 }
+
+static int outer_assign(wait_queue_head_t *wq, bool cond, bool enabled)
+{
+	long ret = 1;
+
+	if (enabled) {
+		ret = wait_event_timeout(*wq, cond, HZ);
+	}
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
+
+static int parenthesized_timeout(bool cond)
+{
+	int rc = 0;
+
+	if (cond)
+		return (-ETIMEDOUT); /* expect R1 */
+	rc = (-ETIMEDOUT); /* expect R1 */
+	return rc;
+}
+
+static int bypassable_first(wait_queue_head_t *wq, bool cond, bool debug)
+{
+	long ret;
+
+	ret = wait_event_timeout(*wq, cond, HZ);
+	if (!ret && debug) {
+		pr_warn("demo: expired\n");
+	}
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}

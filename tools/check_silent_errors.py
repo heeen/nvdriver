@@ -10,21 +10,27 @@ brace blocks are tracked.  Rules:
       braceless if/while body is its own block), unless the wait is wrapped by
       NV_RS_WAIT_TIMEOUT.  A tracked result is dropped at its variable's first
       unconditional reassignment; a member write, a shadowing declaration or a
-      conditional write only hides it inside that block or body.  Every
-      #if/#elif/#else branch is scanned.
+      conditional write only hides it inside that block or body.  A wait that
+      initializes a local is tracked only to the end of that local's block.
+      An expiry test whose condition can be bypassed (`if (!ret && debug)`) does
+      not stop the scan.  Every #if/#elif/#else branch is scanned; a one-arm
+      group keeps an implicit empty arm, and complementary `#ifdef A` /
+      `#ifndef A` guards are not both kept in one scan.
   R2  (void) cast of an RM status helper (`*_status`, `kms_rm_*`, `nv_rs_rmapi_*`,
-      `*_rm_control`, `*_rm_free*`).
+      `*_rm_control`, `*_rm_free*`), including a grouped operand `(void)(call())`.
   R3  a function whose whole body is `(void)x(...);` (a status-discarding wrapper).
   R4  (warning; fatal with --strict) a Rust `nv_rs_*` FFI export returning i32 with a
       literal negative errno not routed through `ffi_status(` (a block or match passed
       to it is routed; an early `return` inside one is not).
 A comment (not a string) `silent-ok: <reason>` on the finding's line or the line
-before suppresses one finding.  Usage: check_silent_errors.py [--strict] [--baseline F] [--write-baseline F] [paths...]
+before suppresses one finding; the preceding-line marker is consumed first.
+Usage: check_silent_errors.py [--strict] [--baseline F] [--write-baseline F] [paths...]
 """
 import argparse
 import bisect
 import collections
 import glob
+import itertools
 import json
 import os
 import re
@@ -42,7 +48,10 @@ REPORT_RE = re.compile(
 WAIT_RE = re.compile(
     r"\b(?:wait_event\w*_timeout|wait_for_completion\w*_timeout|dma_fence_wait_timeout|"
     r"schedule_timeout\w*|readx?_poll_timeout\w*)\s*\(")
-VOID_CALL_RE = re.compile(r"\(\s*void\s*\)\s*([A-Za-z_]\w*)\s*\(")
+VOID_CALL_RE = re.compile(r"\(\s*void\s*\)\s*\(*\s*([A-Za-z_]\w*)\s*\(")
+GUARD_RE = re.compile(
+    r"#\s*(ifdef|ifndef)\s+([A-Za-z_]\w*)"
+    r"|#\s*if\s+(!\s*)?defined\s*\(?\s*([A-Za-z_]\w*)\s*\)?\s*$")
 STATUS_NAME_RE = re.compile(r"(?:\w*_status|kms_rm_\w*|nv_rs_rmapi_\w*|\w*_rm_control|\w*_rm_free\w*)")
 SILENT_OK_RE = re.compile(r"silent-ok:(.*?)(?:\*/|$)", re.M)
 
@@ -68,27 +77,93 @@ def _directives(lines):
         k += 1
 
 
-def strip_c(src, pick=0):
+def _directive_text(lines, first, last):
+    return " ".join(lines[i].rstrip("\\").strip() for i in range(first, last + 1))
+
+
+def _simple_guard(text):
+    """(macro, polarity) for `#ifdef M` / `#ifndef M` / `#if defined(M)` / `#if !defined(M)`."""
+    m = GUARD_RE.match(text)
+    if not m:
+        return None
+    if m.group(1) == "ifdef":
+        return m.group(2), True
+    if m.group(1) == "ifndef":
+        return m.group(2), False
+    return m.group(4), m.group(3) is None
+
+
+def _groups(lines):
+    """Each #if group: start line, explicit branch count, whether it has #else/#elif, guard."""
+    groups, stack = {}, []
+    directives = list(_directives(lines))
+    by_first = {first: (last, word) for first, last, word in directives}
+    for first, last, word in directives:
+        if word.startswith("if"):
+            stack.append(first)
+            groups[first] = {
+                "branches": 1,
+                "else": False,
+                "guard": _simple_guard(_directive_text(lines, first, last)),
+            }
+        elif word in ("elif", "else") and stack:
+            groups[stack[-1]]["branches"] += 1
+            groups[stack[-1]]["else"] = True
+        elif word == "endif" and stack:
+            stack.pop()
+    return groups, by_first
+
+
+def _complementary_macros(groups):
+    """Macros that appear as both polarities of a one-arm `#if` group."""
+    seen = collections.defaultdict(set)
+    for g in groups.values():
+        if g["guard"] and not g["else"]:
+            seen[g["guard"][0]].add(g["guard"][1])
+    return sorted(m for m, poles in seen.items() if poles == {False, True})
+
+
+def scan_configs(src):
+    """(pick, polarity) pairs covering every #if arm and complementary one-arm guards."""
+    lines = _strip_c_lexical(src).split("\n")
+    groups, _ = _groups(lines)
+    picks = max((g["branches"] for g in groups.values()), default=1)
+    macros = _complementary_macros(groups)
+    polarities = [dict(zip(macros, bits)) for bits in itertools.product((False, True), repeat=len(macros))]
+    return [(pick, pol) for pick in range(picks) for pol in polarities]
+
+
+def strip_c(src, pick=0, polarity=None):
     """Blank comments, string/char literals and preprocessor directives, keeping offsets.
 
     Of each #if/#elif/#else group only branch `pick` (or the group's last branch when it
-    has fewer) is kept as code; scanning pick = 0 .. branch_count(src) - 1 covers every
-    branch while a function header split across branches stays balanced.
+    has fewer) is kept as code.  A one-arm group keeps its body unless `polarity` selects
+    the complementary guard, in which case the implicit empty arm is kept.  Scanning
+    every `scan_configs` entry covers every branch while a function header split across
+    branches stays balanced.
     """
+    polarity = polarity or {}
     lines = _strip_c_lexical(src).split("\n")
-    branches = _group_branches(lines)
+    groups, directives = _groups(lines)
     keep = [True] * len(lines)
-    stack = []  # [branch index, branch kept] per open group
-    directives = {first: (last, word) for first, last, word in _directives(lines)}
+    stack = []  # [branch index, wanted branch] per open group
     k = 0
     while k < len(lines):
         if k in directives:
             last, word = directives[k]
             if word.startswith("if"):
-                stack.append([0, min(pick, branches[k] - 1)])
+                g = groups[k]
+                if g["guard"] and not g["else"] and g["guard"][0] in polarity:
+                    want = 0 if polarity[g["guard"][0]] == g["guard"][1] else 1
+                elif g["else"]:
+                    want = min(pick, g["branches"] - 1)
+                else:
+                    want = 0
+                stack.append([0, want])
             elif word in ("elif", "else") and stack:
                 stack[-1][0] += 1
             elif word == "endif" and stack:
+                # Implicit empty arm of a one-arm group: nothing to keep after the body.
                 stack.pop()
             for j in range(k, last + 1):
                 keep[j] = False
@@ -97,25 +172,6 @@ def strip_c(src, pick=0):
         keep[k] = all(i == want for i, want in stack)
         k += 1
     return "\n".join(line if kept else " " * len(line) for line, kept in zip(lines, keep))
-
-
-def _group_branches(lines):
-    """#if line index -> number of branches of that group."""
-    branches, stack = {}, []
-    for first, _, word in _directives(lines):
-        if word.startswith("if"):
-            stack.append(first)
-            branches[first] = 1
-        elif word in ("elif", "else") and stack:
-            branches[stack[-1]] += 1
-        elif word == "endif" and stack:
-            stack.pop()
-    return branches
-
-
-def branch_count(src):
-    """Most branches of any #if group in src (1 without conditionals)."""
-    return max(_group_branches(_strip_c_lexical(src).split("\n")).values(), default=1)
 
 
 def _strip_c_lexical(src, comments=None):
@@ -246,9 +302,9 @@ def inside_call(code, paren_back, pos, name, brace_back=None, stop=-1):
 
 
 class CFile:
-    def __init__(self, src, pick=0):
+    def __init__(self, src, pick=0, polarity=None):
         self.src = src
-        self.code = strip_c(src, pick)
+        self.code = strip_c(src, pick, polarity)
         self.braces, _ = match_pairs(self.code, "{", "}")
         self.parens, self.paren_back = match_pairs(self.code, "(", ")")
         self.line_starts = [0] + [m.end() for m in re.finditer("\n", src)]
@@ -402,22 +458,70 @@ class CFile:
 EXPIRY = r"(?:!\s*{x}\b(?!\s*[-.\[(])|\b{x}\s*(?:==|<=)\s*0\b|\b0\s*(?:==|>=)\s*{x}\b)"
 # read(x)_poll_timeout* return 0 on success and -ETIMEDOUT on expiry, nothing else
 # (include/linux/iopoll.h), so a nonzero or negative result is the expiry.
-POLL_EXPIRY = (r"(?:\b{x}\s*(?:==\s*-\s*ETIMEDOUT|!=\s*0|<\s*0)\b|"
-               r"(?:^|[(&|]|\|\||&&)\s*{x}\s*(?:$|[)&|]))")
+POLL_CMP = r"\b{x}\s*(?:==\s*-\s*ETIMEDOUT|!=\s*0|<\s*0)\b"
 
 
-def expiry_test(wait_name, x, text):
-    """Whether condition `text` tests the result `x` of `wait_name` for expiry."""
-    form = POLL_EXPIRY if re.match(r"readx?_poll_timeout", wait_name) else EXPIRY
-    return re.search(form.format(x=x), text)
+def _split_top(text, seps):
+    """Split `text` on `seps` at parenthesis depth 0."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(text):
+        c = text[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0:
+            hit = next((sep for sep in seps if text.startswith(sep, i)), None)
+            if hit:
+                parts.append(text[start:i])
+                i += len(hit)
+                start = i
+                continue
+        i += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _ungroup(text):
+    """Drop grouping parentheses that wrap the whole of `text`."""
+    text = text.strip()
+    while len(text) >= 2 and text[0] == "(" and text[-1] == ")":
+        depth, wraps = 0, True
+        for i, c in enumerate(text):
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0 and i != len(text) - 1:
+                    wraps = False
+                    break
+        if not wraps or depth != 0:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def expiry_test(wait_name, var, text):
+    """Whether condition `text` tests the result `var` of `wait_name` for expiry."""
+    x = re.escape(var)
+    if re.match(r"readx?_poll_timeout", wait_name):
+        if re.search(POLL_CMP.format(x=x), text):
+            return True
+        return any(_ungroup(atom) == var for atom in _split_top(text, ("||", "&&")))
+    return re.search(EXPIRY.format(x=x), text)
+
+
+def _bypassable(text):
+    """Whether a condition can be false even when its expiry atom is true."""
+    return len(_split_top(_ungroup(text), ("||", "&&"))) > 1
 
 
 def scan_c(path, src):
     """Findings of every preprocessor branch variant, each once."""
     found = []
-    for pick in range(branch_count(src)):
+    for pick, polarity in scan_configs(src):
         try:
-            f = CFile(src, pick)
+            f = CFile(src, pick, polarity)
         except ParseError as e:
             raise ParseError(f"#if branch {pick}: {e}") from None
         found += [fd for fd in _scan_c(f) if fd not in found]
@@ -431,6 +535,8 @@ def _scan_c(f):
     timeout_sites = []
     for m in re.finditer(r"-\s*ETIMEDOUT\b", code):
         before = code[max(0, m.start() - 64):m.start()].rstrip()
+        while before.endswith("("):
+            before = before[:-1].rstrip()
         if re.search(r"\breturn$", before):
             what = "returns -ETIMEDOUT"
         elif before.endswith("=") and not re.search(r"[=!<>]=$", before):
@@ -455,25 +561,31 @@ def _scan_c(f):
                 findings.append((f.line(cond), "R1",
                                  f"{m.group(0).rstrip('( ')} expiry branch without a report"))
             continue
-        a = re.search(r"\b([A-Za-z_]\w*)\s*=\s*$", code[f.stmt_start(m.start()):m.start()])
+        stmt0 = f.stmt_start(m.start())
+        a = re.search(r"\b([A-Za-z_]\w*)\s*=\s*$", code[stmt0:m.start()])
         if not a:
             continue
         var = a.group(1)
         top = f.top_block(m.start())
         limit = f.braces[top] if top is not None else len(code)
+        if re.search(r"[\w*]\s*$", code[stmt0:stmt0 + a.start()]):
+            home = f.block_of(m.start())
+            if home is not None:
+                limit = f.braces[home]  # a local binding ends with its block
         limit, other = f.tracked_until(var, f.block_of(m.start()), f.stmt_end(call_end), limit)
         for c in re.compile(r"\b(?:if|while)\s*\(").finditer(code, f.stmt_end(call_end), limit):
             if any(lo <= c.start() < hi for lo, hi in other):
                 continue  # tests a value other than the wait result
             o = c.end() - 1
             text = code[o + 1:f.parens[o]]
-            if not expiry_test(m.group(0), re.escape(var), text):
+            if not expiry_test(m.group(0), var, text):
                 continue  # not the expiry test (e.g. `ret < 0` first): keep looking
             if not REPORT_RE.search(f.branch_region(o)):
                 branches.append((o, f.branch_end(o)))
                 findings.append((f.line(c.start()), "R1",
                                  f"'{var}' from {m.group(0).rstrip('( ')} tested for expiry without a report"))
-            break
+            if not _bypassable(text):
+                break
 
     findings += [fd for pos, fd in timeout_sites if not any(a < pos < b for a, b in branches)]
 
@@ -489,7 +601,7 @@ def _scan_c(f):
         if not nm or nm.group(1) in ("if", "while", "for", "switch"):
             continue
         body = code[o + 1:f.braces[o]]
-        w = re.fullmatch(r"\s*\(\s*void\s*\)\s*([A-Za-z_]\w*)\s*\([^;{}]*\)\s*;\s*", body)
+        w = re.fullmatch(r"\s*\(\s*void\s*\)\s*\(*\s*([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\)*\s*;\s*", body)
         if w:
             wrapper_bodies.append((o, f.braces[o]))
             findings.append((f.line(max(0, po - 256) + nm.start(1)), "R3",
@@ -520,7 +632,7 @@ def scan_rust(path, src):
         if not tail:
             continue
         body_open = tail.end() - 1
-        for n in NEG_LITERAL_RE.finditer(code, body_open + 1, braces[body_open]):
+        for n in NEG_LITERAL_RE.finditer(code, body_open, braces[body_open]):
             ln = code.count("\n", 0, n.end()) + 1
             # A block or match result passed to ffi_status is routed; an early return in it is not.
             across = (None, -1) if n.group(0).startswith("return") else (brace_back, body_open)
@@ -573,7 +685,7 @@ def scan(paths):
         ok = silent_ok_lines(src, path.endswith(".rs"))
         lines = src.split("\n")
         for ln, rule, msg in sorted(found):
-            hit = next((k for k in (ln, ln - 1) if ok[k] > 0), None)
+            hit = next((k for k in (ln - 1, ln) if ok[k] > 0), None)
             if hit is not None:
                 ok[hit] -= 1
                 continue

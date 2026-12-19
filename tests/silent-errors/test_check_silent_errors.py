@@ -74,13 +74,16 @@ class CliTests(unittest.TestCase):
         r = run(str(FIXTURES / "r2_fail.c"))
         self.assertEqual(r.returncode, 1)
         self.assertRegex(r.stdout, r"r2_fail\.c:3: R2 ")
-        self.assertIn("R1=0, R2=5, R3=0, R4=0; 5 fatal", r.stdout)
+        self.assertIn("R1=0, R2=6, R3=0, R4=0; 6 fatal", r.stdout)
 
     def test_r4_is_warning_unless_strict(self):
         rs = str(FIXTURES / "r4.rs")
         self.assertEqual(run(rs).returncode, 0)
         self.assertIn("R4 (warning)", run(rs).stdout)
         self.assertEqual(run("--strict", rs).returncode, 1)
+
+    def test_complementary_split_headers_parse(self):
+        self.assertEqual(run(str(FIXTURES / "r1_pass.c")).returncode, 0)
 
     def test_unbalanced_is_parse_error(self):
         with tempfile.TemporaryDirectory() as d:

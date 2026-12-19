@@ -70,3 +70,6 @@ pub extern "C" fn nv_rs_demo_wrapped_return(x: i32) -> i32 {
 fn helper() -> i32 {
     -12
 }
+
+#[no_mangle]
+pub extern "C" fn nv_rs_bad() -> i32 { -22 } // expect R4
