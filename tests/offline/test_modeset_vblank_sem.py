@@ -47,7 +47,10 @@ class ModesetVblankSemTests(unittest.TestCase):
         fns = "\n\n".join(
             extract_function(source, name)
             for name in (
+                "kms_head_vblank_count",
                 "kms_vblank_sem_write",
+                "kms_vblank_sem_revoke_bar1",
+                "kms_vblank_sem_detach_bar1_revoker",
                 "kms_vblank_sem_free",
                 "nv_rs_modeset_find_device_locked",
                 "kms_vblank_sem_disp_locked",
@@ -94,6 +97,10 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
+static inline void list_del_init(struct list_head *e) {
+    list_del(e);
+    INIT_LIST_HEAD(e);
+}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_for_each_entry(pos, head, member) \
@@ -129,13 +136,35 @@ static unsigned long copy_to_user(void *to, const void *from, unsigned long n)
 
 struct file { int dummy; };
 struct nv_rs_kms_ioctl_params { u32 cmd; u32 size; u64 address; };
-struct nv_rs_kms_memory { void *kmap_addr; u64 size; };
-struct nv_rs_kms_head_state { u32 vblank_seq; u8 active; int vblank_work; };
+struct nv_rs_kms_bar1_revoker {
+    struct list_head link;
+    void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+};
+struct nv_rs_kms_memory {
+    void *kmap_addr;
+    u64 size;
+    u8 is_vidmem;
+    bool bar1_revoked;
+    struct mutex bar1_lock;
+    struct mutex bar1_revoke_lock;
+    struct list_head bar1_revokers;
+};
+typedef struct { long long v; } atomic64_t;
+static inline long long atomic64_read(const atomic64_t *a) { return a->v; }
+struct nv_rs_kms_head_state {
+    struct nv_rs_kms_device *dev;
+    u32 vblank_seq;
+    u64 virt_vblank_seq;
+    u8 active;
+    int vblank_work;
+    atomic64_t hw_vblank_seq;
+};
 struct nv_rs_kms_device {
     struct list_head vblank_sem_list;
     atomic_t vblank_sem_count;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     u32 num_heads;
+    bool has_physical_connectors;
 };
 struct nv_rs_kms_device_slot {
     bool in_use;
@@ -170,6 +199,8 @@ struct nv_rs_kms_vblank_sem {
     u32 handle;
     u32 prev_request[NV_RS_KMS_MAX_HEADS];
     u64 prev_vblank[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_bar1_revoker bar1_revoker;
+    bool bar1_revoker_attached;
 };
 
 static void *nv_rs_kms_wq;
@@ -230,6 +261,7 @@ static struct nv_rs_kms_memory *kms_vblank_sem_map(struct nv_rs_kms_device *dev,
         return NULL;
     mem->kmap_addr = map_buf;
     mem->size = size;
+    INIT_LIST_HEAD(&mem->bar1_revokers);
     return mem;
 }
 

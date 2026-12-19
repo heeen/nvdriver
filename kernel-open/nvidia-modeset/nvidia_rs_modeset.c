@@ -18,7 +18,6 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
-#include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
@@ -87,6 +86,8 @@ extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
+extern int nv_rs_modeset_import_rm_file(u32 h_client, struct file *filp, u32 h_parent,
+					u32 *h_object);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
 						 struct page ***out_pages,
 						 u32 *out_page_count,
@@ -895,6 +896,8 @@ struct nv_rs_kms_head_state {
 	atomic_t hw_vblank_seen;
 	u32 dpy_id;
 	u32 vblank_seq;
+	u64 virt_vblank_seq;	/* 64-bit semaphore count on virtual heads */
+	u64 sem_hw_seq;		/* last hw_vblank_seq processed for semaphore controls */
 	u32 flip_seq;
 	u32 lut_seq;
 	u32 cursor_surface_handle;
@@ -1475,7 +1478,18 @@ struct nv_rs_kms_vblank_sem {
 	u32 handle;
 	u32 prev_request[NV_RS_KMS_MAX_HEADS];
 	u64 prev_vblank[NV_RS_KMS_MAX_HEADS];
+	struct nv_rs_kms_bar1_revoker bar1_revoker;
+	bool bar1_revoker_attached;
 };
+
+/* Stock vblankCount is NvU64 (`nvkms-types.h`). Physical heads follow the hardware
+ * IRQ sequence; virtual heads use a dedicated 64-bit timer count. */
+static u64 kms_head_vblank_count(const struct nv_rs_kms_head_state *hs)
+{
+	if (hs->dev && hs->dev->has_physical_connectors)
+		return (u64)atomic64_read(&hs->hw_vblank_seq);
+	return hs->virt_vblank_seq;
+}
 
 #define NV_RS_KMS_VBLANK_SEM_UPDATE_COUNT 0u
 #define NV_RS_KMS_VBLANK_SEM_RELEASE      2u
@@ -1489,8 +1503,13 @@ static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs)
 static void kms_vblank_sem_write(struct nv_rs_kms_vblank_sem *s, u32 head, u64 vblank_count,
 				 bool accel)
 {
-	volatile struct nv_rs_kms_vblank_sem_data_one_head *d = &s->data[head];
-	u32 req = accel ? d->request_counter_accel : d->request_counter;
+	volatile struct nv_rs_kms_vblank_sem_data_one_head *d;
+	u32 req;
+
+	if (!s->data)
+		return;
+	d = &s->data[head];
+	req = accel ? d->request_counter_accel : d->request_counter;
 
 	d->vblank_count = vblank_count;
 	mb();
@@ -1506,10 +1525,14 @@ static void kms_vblank_sem_process_locked(struct nv_rs_kms_device *dev, u32 head
 	struct nv_rs_kms_vblank_sem *s;
 
 	list_for_each_entry(s, &dev->vblank_sem_list, dev_link) {
-		volatile struct nv_rs_kms_vblank_sem_data_one_head *d = &s->data[head];
-		u32 req = d->request_counter;
+		volatile struct nv_rs_kms_vblank_sem_data_one_head *d;
+		u32 req;
 		u32 action;
 
+		if (!s->data)
+			continue;
+		d = &s->data[head];
+		req = d->request_counter;
 		mb();
 		action = nv_rs_nvkms_vblank_sem_action(req, s->prev_request[head], d->flags,
 						       vblank_count, s->prev_vblank[head]);
@@ -1565,9 +1588,20 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		return;
 	}
 	hs->vblank_seq++;
-	/* stock runs vblank sem controls before NotifyVblank callbacks */
-	if (sem_active)
-		kms_vblank_sem_process_locked(dev, hs->head, hs->vblank_seq);
+	if (!dev->has_physical_connectors)
+		hs->virt_vblank_seq++;
+	/* stock runs vblank sem controls before NotifyVblank callbacks.
+	 * Physical heads advance only when a hardware IRQ raised hw_vblank_seq;
+	 * ENABLE's immediate work pass and the watchdog must not release a
+	 * swapInterval request. Virtual heads keep timer-driven progress. */
+	if (sem_active) {
+		if (!dev->has_physical_connectors || hs->sem_hw_seq != cur_hw_seq) {
+			kms_vblank_sem_process_locked(dev, hs->head,
+						      kms_head_vblank_count(hs));
+			if (dev->has_physical_connectors)
+				hs->sem_hw_seq = cur_hw_seq;
+		}
+	}
 	mutex_unlock(&nv_rs_kms_lock);
 
 	list_for_each_entry_safe(w, tmp, &pending, link) {
@@ -2823,6 +2857,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
 		atomic_set(&dev->heads[i].vblank_waiters_count, 0);
 		atomic64_set(&dev->heads[i].hw_vblank_seq, 0);
+		dev->heads[i].virt_vblank_seq = 0;
+		dev->heads[i].sem_hw_seq = 0;
 		spin_lock_init(&dev->heads[i].vblank_work_lock);
 		mutex_init(&dev->heads[i].vblank_deliver_lock);
 		dev->heads[i].vblank_irq_slot = -1;
@@ -4486,8 +4522,9 @@ static struct nv_rs_kms_memory *kms_import_memory(struct nv_rs_kms_device *dev,
 /* allow_uncached: also take sysmem whose kernel linear map is uncached (mem->kernel_uncached);
  * its pages must then only be mapped uncached. */
 static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device *dev,
-							u32 fd, u64 size, u8 is_vidmem,
-							bool allow_uncached)
+							u32 fd, struct file *rm_filp, u64 size,
+							u8 is_vidmem, bool allow_uncached,
+							bool map_bar1)
 {
 	struct nv_rs_kms_mem_entry *entry;
 	u64 hid, aligned_size;
@@ -4512,16 +4549,23 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 	h_dev = NV_KMS_H_DEVICE;
 	type_rm = 1U;
 
-	memset(p, 0, sizeof(p));
-	memcpy(p + 0x00, &fd, 4);
-	memcpy(p + 0x04, &type_rm, 4);
-	memcpy(p + 0x08, &h_dev, 4);
-	memcpy(p + 0x0c, &h_dev, 4);
-	memcpy(p + 0x10, &h_mem, 4);
-	st = kms_rm_control(dev->h_client, dev->h_client, 0x00003d06U, p, sizeof(p));
-	if (st != 0) {
-		ida_free(&dev->fb_slot_ida, slot);
-		return NULL;
+	if (rm_filp) {
+		if (nv_rs_modeset_import_rm_file(dev->h_client, rm_filp, h_dev, &h_mem) != 0) {
+			ida_free(&dev->fb_slot_ida, slot);
+			return NULL;
+		}
+	} else {
+		memset(p, 0, sizeof(p));
+		memcpy(p + 0x00, &fd, 4);
+		memcpy(p + 0x04, &type_rm, 4);
+		memcpy(p + 0x08, &h_dev, 4);
+		memcpy(p + 0x0c, &h_dev, 4);
+		memcpy(p + 0x10, &h_mem, 4);
+		st = kms_rm_control(dev->h_client, dev->h_client, 0x00003d06U, p, sizeof(p));
+		if (st != 0) {
+			ida_free(&dev->fb_slot_ida, slot);
+			return NULL;
+		}
 	}
 
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
@@ -4559,7 +4603,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 					ida_free(&dev->fb_slot_ida, slot);
 				return NULL;
 			}
-			if (va.bar1_phys == 0) {
+			if (va.bar1_phys == 0 && map_bar1) {
 				u64 dyn_phys = 0;
 
 				if (nv_rs_modeset_bar1_map(dev->gpu_id, va.vram_offset, va.size,
@@ -4648,7 +4692,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *dev,
 						     u32 fd, u64 size, u8 is_vidmem)
 {
-	return kms_import_memory_fd_ex(dev, fd, size, is_vidmem, false);
+	return kms_import_memory_fd_ex(dev, fd, NULL, size, is_vidmem, false, true);
 }
 
 static int kms_export_memory(struct nv_rs_kms_device *dev,
@@ -9315,8 +9359,10 @@ struct nv_rs_modeset_file {
 	wait_queue_head_t event_wq;
 	atomic_t fd_role;
 	u32 next_handle;
-	/* Client speaks the 620.73.04 NVKMS ABI; fixed by its first ALLOC_DEVICE. */
+	/* Client speaks the 620.73.04 NVKMS ABI; fixed by its first successful ALLOC_DEVICE
+	 * and kept until fd close, even after the last FREE_DEVICE. */
 	bool abi_620;
+	bool abi_latched;
 	u32 event_interest_mask;
 	bool unicast_event_pending;
 	u32 ev_head;
@@ -9392,6 +9438,26 @@ static void nv_rs_modeset_drain_reaped_backings_locked(void)
 	}
 }
 
+static void kms_vblank_sem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
+{
+	struct nv_rs_kms_vblank_sem *s =
+		container_of(rev, struct nv_rs_kms_vblank_sem, bar1_revoker);
+
+	mutex_lock(&nv_rs_kms_lock);
+	s->data = NULL;
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
+static void kms_vblank_sem_detach_bar1_revoker(struct nv_rs_kms_vblank_sem *s)
+{
+	if (!s->bar1_revoker_attached || !s->mem)
+		return;
+	mutex_lock(&s->mem->bar1_revoke_lock);
+	list_del_init(&s->bar1_revoker.link);
+	s->bar1_revoker_attached = false;
+	mutex_unlock(&s->mem->bar1_revoke_lock);
+}
+
 /* Stock nvEvoDisableVblankSemControl; caller holds f->lock. */
 static void kms_vblank_sem_free(struct nv_rs_kms_vblank_sem *s)
 {
@@ -9399,13 +9465,14 @@ static void kms_vblank_sem_free(struct nv_rs_kms_vblank_sem *s)
 	u32 h;
 
 	mutex_lock(&nv_rs_kms_lock);
-	/* accelerate pending releases before disabling */
+	/* accelerate pending releases before disabling, if the mapping is still valid */
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
-		kms_vblank_sem_write(s, h, dev->heads[h].vblank_seq, true);
+		kms_vblank_sem_write(s, h, kms_head_vblank_count(&dev->heads[h]), true);
 	list_del(&s->dev_link);
 	atomic_dec(&dev->vblank_sem_count);
 	mutex_unlock(&nv_rs_kms_lock);
 	list_del(&s->file_link);
+	kms_vblank_sem_detach_bar1_revoker(s);
 	kms_free_memory(dev, s->mem);
 	kfree(s);
 }
@@ -9634,6 +9701,21 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 	return rc;
 }
 
+/* First ALLOC_DEVICE latches the ABI; a failed first allocation must not leave it set. */
+static void kms_unlatch_abi_if_empty_locked(struct nv_rs_modeset_file *f)
+{
+	u32 i;
+
+	if (!f->abi_latched)
+		return;
+	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
+		if (f->devices[i].in_use)
+			return;
+	}
+	f->abi_latched = false;
+	WRITE_ONCE(f->abi_620, false);
+}
+
 static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 				       const struct nv_rs_kms_ioctl_params *p)
 {
@@ -9698,6 +9780,8 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		else if (!slot)
 			slot = &f->devices[i];
 	}
+	if (f->abi_latched)
+		mixed_abi |= f->abi_620 != abi_620;
 	if (!slot || mixed_abi) {
 		mutex_unlock(&f->lock);
 		kfree(conns);
@@ -9721,6 +9805,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		}
 	}
 	WRITE_ONCE(f->abi_620, abi_620);
+	f->abi_latched = true;
 
 	handle = f->next_handle++;
 	if (handle == 0)
@@ -9788,6 +9873,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
 			nv_rs_modeset_release_owner_locked(f, handle, false);
 		}
+		kms_unlatch_abi_if_empty_locked(f);
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		if (drop_dev)
@@ -9817,6 +9903,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
 			nv_rs_modeset_release_owner_locked(f, handle, false);
 		}
+		kms_unlatch_abi_if_empty_locked(f);
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		if (drop_dev) {
@@ -13358,20 +13445,16 @@ static long kms_vblank_sem_request(const struct nv_rs_kms_ioctl_params *p, u32 c
 
 /*
  * shortcut: stock imports a useFd surface's RM object at REGISTER_SURFACE
- * (`nvkms-surface.c:506-526`); here the retained export fd is imported (0x3d06)
- * through a temporary fd at ENABLE time (stock divergence SD-26).
+ * (`nvkms-surface.c:506-526`); here the retained export file is imported at
+ * ENABLE time (stock divergence SD-26). Vidmem uses an existing BAR1 mapping
+ * only; ENABLE does not create a new one.
  */
 static struct nv_rs_kms_memory *kms_vblank_sem_map(struct nv_rs_kms_device *dev,
 						   struct file *rm_filp, u64 size)
 {
 	struct nv_rs_kms_memory *mem;
-	int fd = get_unused_fd_flags(O_CLOEXEC);
 
-	if (fd < 0)
-		return NULL;
-	fd_install(fd, get_file(rm_filp));
-	mem = kms_import_memory_fd_ex(dev, (u32)fd, size, 0, true);
-	close_fd(fd);
+	mem = kms_import_memory_fd_ex(dev, 0, rm_filp, size, 0, true, false);
 	if (!mem) {
 		pr_warn_ratelimited("nvidia_rs_modeset: vblank sem surface import (0x3d06) failed\n");
 		return NULL;
@@ -13439,7 +13522,28 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 	s->mem = kms_vblank_sem_map(kdev, b->rm_filp, b->size);
 	if (!s->mem)
 		goto out_unlock;
-	s->data = (void *)((u8 *)s->mem->kmap_addr + req.surface_offset);
+	if (s->mem->is_vidmem) {
+		mutex_lock(&s->mem->bar1_lock);
+		if (s->mem->bar1_revoked || !s->mem->kmap_addr) {
+			mutex_unlock(&s->mem->bar1_lock);
+			kms_free_memory(kdev, s->mem);
+			s->mem = NULL;
+			goto out_unlock;
+		}
+		mutex_unlock(&s->mem->bar1_lock);
+		INIT_LIST_HEAD(&s->bar1_revoker.link);
+		s->bar1_revoker.revoke = kms_vblank_sem_revoke_bar1;
+		mutex_lock(&s->mem->bar1_revoke_lock);
+		if (s->mem->bar1_revoked) {
+			mutex_unlock(&s->mem->bar1_revoke_lock);
+			kms_free_memory(kdev, s->mem);
+			s->mem = NULL;
+			goto out_unlock;
+		}
+		list_add_tail(&s->bar1_revoker.link, &s->mem->bar1_revokers);
+		s->bar1_revoker_attached = true;
+		mutex_unlock(&s->mem->bar1_revoke_lock);
+	}
 	s->kms_dev = kdev;
 	s->device_handle = req.device_handle;
 	s->disp_handle = req.disp_handle;
@@ -13459,15 +13563,33 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 	}
 	s->handle = handle;
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &handle, sizeof(handle))) {
+		kms_vblank_sem_detach_bar1_revoker(s);
 		kms_free_memory(kdev, s->mem);
 		rc = -EFAULT;
 		why = "reply";
 		goto out_unlock;
 	}
 
+	/* Publish s->data under nv_rs_kms_lock so BAR1 revocation cannot unmap
+	 * the surface between the mapping check and the first semaphore write. */
 	mutex_lock(&nv_rs_kms_lock);
+	if (s->mem->is_vidmem) {
+		mutex_lock(&s->mem->bar1_lock);
+		if (s->mem->bar1_revoked || !s->mem->kmap_addr) {
+			mutex_unlock(&s->mem->bar1_lock);
+			mutex_unlock(&nv_rs_kms_lock);
+			kms_vblank_sem_detach_bar1_revoker(s);
+			kms_free_memory(kdev, s->mem);
+			s->mem = NULL;
+			goto out_unlock;
+		}
+		s->data = (void *)((u8 *)s->mem->kmap_addr + req.surface_offset);
+		mutex_unlock(&s->mem->bar1_lock);
+	} else {
+		s->data = (void *)((u8 *)s->mem->kmap_addr + req.surface_offset);
+	}
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
-		s->prev_vblank[h] = kdev->heads[h].vblank_seq;
+		s->prev_vblank[h] = kms_head_vblank_count(&kdev->heads[h]);
 	list_add(&s->dev_link, &kdev->vblank_sem_list);
 	atomic_inc(&kdev->vblank_sem_count);
 	mutex_unlock(&nv_rs_kms_lock);
@@ -13543,7 +13665,7 @@ static long nv_rs_modeset_accel_vblank_sem_controls(struct nv_rs_modeset_file *f
 			if (!(req[2] & (1u << h)))
 				continue;
 			list_for_each_entry(s, &kdev->vblank_sem_list, dev_link)
-				kms_vblank_sem_write(s, h, kdev->heads[h].vblank_seq, true);
+				kms_vblank_sem_write(s, h, kms_head_vblank_count(&kdev->heads[h]), true);
 		}
 		mutex_unlock(&nv_rs_kms_lock);
 		rc = 0;
@@ -13600,9 +13722,16 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 			/* Once per command: the list of what 620 clients still need ported. */
 			static DECLARE_BITMAP(refused_620, 128);
 
-			if (p.cmd >= 128 || !test_and_set_bit(p.cmd, refused_620))
+			if (p.cmd >= 128) {
+				static atomic_t refused_620_oor = ATOMIC_INIT(0);
+
+				if (atomic_cmpxchg(&refused_620_oor, 0, 1) == 0)
+					pr_warn("nvidia_rs_modeset: 620 NVKMS cmd %u (size %u) by %s[%d] not ported: %d (out of range)\n",
+						p.cmd, p.size, current->comm, task_pid_nr(current), cmd580);
+			} else if (!test_and_set_bit(p.cmd, refused_620)) {
 				pr_warn("nvidia_rs_modeset: 620 NVKMS cmd %u (size %u) by %s[%d] not ported: %d (first time)\n",
 					p.cmd, p.size, current->comm, task_pid_nr(current), cmd580);
+			}
 			return cmd580;
 		}
 		p.cmd = cmd580;

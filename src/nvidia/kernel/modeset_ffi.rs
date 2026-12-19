@@ -1656,6 +1656,39 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
     let _ = (gpu_id, cookie);
 }
 
+/// Imports a retained RM export `struct file *` into modeset client `h_client` without
+/// installing a temporary userspace descriptor. `h_object` is updated on success.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_import_rm_file(
+    h_client: u32,
+    filp: *mut core::ffi::c_void,
+    h_parent: u32,
+    h_object: *mut u32,
+) -> i32 {
+    // SAFETY: C callers pass a live retained `struct file *` and a writable `h_object`,
+    // or we return -EINVAL; the RM API and node locks serialize the import.
+    unsafe {
+        if h_object.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::import_modeset_rm_file(h_client, filp, h_parent, &mut *h_object)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, filp, h_parent);
+            *h_object = 0;
+            -19
+        }
+    }
+}
+
 /// Queries backing VRAM/BAR1/pte_kind metadata for an RM memory handle owned by `h_client`
 /// (e.g. imported via `0x00003d06` or allocated via `0x0040`) so `nvidia_rs_modeset.ko` can
 /// bind host-side `NV01_CONTEXT_DMA` descriptors on Ada/Ampere display channels.
