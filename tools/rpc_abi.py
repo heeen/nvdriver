@@ -998,6 +998,38 @@ def render_all(facts: dict) -> dict:
     }
 
 
+def versions_for_extract(extra: str | None = None) -> list:
+    versions = releases()
+    if extra and extra not in versions:
+        versions = [*versions, extra]
+    return versions
+
+
+def unextractable(versions: list) -> list:
+    """Releases in `versions` that have neither an OGKM tree nor a recorded RPC extract."""
+    missing = [v for v in versions if ogkm_root(v) is None]
+    if not missing:
+        return []
+    if not FACTS_PATH.is_file():
+        return missing
+    recorded = json.loads(FACTS_PATH.read_text())
+    return [v for v in missing if v not in recorded.get("releases", {})]
+
+
+def require_extractable(extra: str | None = None) -> None:
+    """Die when a release cannot be extracted and is not in the recorded facts. `extra` is a release `add` is
+    about to publish, which `releases()` does not list yet."""
+    versions = versions_for_extract(extra)
+    missing = [v for v in versions if ogkm_root(v) is None]
+    bad = unextractable(versions)
+    if not bad:
+        return
+    rel = FACTS_PATH.relative_to(ROOT)
+    if not FACTS_PATH.is_file():
+        die(f"no OGKM tree for {', '.join(missing)} and no recorded {rel}")
+    die(f"{', '.join(bad)} is not in {rel}; extracting it needs its OGKM tree")
+
+
 def facts_for_run() -> dict:
     """A fresh extract when every release's OGKM tree is present, else recorded facts for the rest.
 
@@ -1010,13 +1042,9 @@ def facts_for_run() -> dict:
     missing = [v for v in versions if v not in extractable]
     if not missing:
         return collect()
+    require_extractable()
     rel = FACTS_PATH.relative_to(ROOT)
-    if not FACTS_PATH.is_file():
-        die(f"no OGKM tree for {', '.join(missing)} and no recorded {rel}")
     recorded = json.loads(FACTS_PATH.read_text())
-    unrecorded = [v for v in missing if v not in recorded["releases"]]
-    if unrecorded:
-        die(f"{', '.join(unrecorded)} is not in {rel}; extracting it needs its OGKM tree")
     if not extractable:
         print(f"rpc abi: no OGKM tree for {', '.join(missing)}: using the recorded {rel}, not re-extracted")
         return recorded
@@ -1034,10 +1062,24 @@ def facts_for_run() -> dict:
     return finish_facts(merged)
 
 
-def sync(check: bool) -> int:
+def extract_gate() -> tuple:
+    """Facts and gate errors for the current releases, without writing."""
     facts = facts_for_run()
-    reviewed = load_reviewed()
-    errors = gate(facts, reviewed)
+    return facts, gate(facts, load_reviewed())
+
+
+def write_rendered(facts: dict, outputs: dict) -> int:
+    for path, text in outputs.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.is_file() or path.read_text() != text:
+            path.write_text(text)
+            print(f"  wrote {path.relative_to(ROOT)}")
+    print(f"rpc abi: {', '.join(facts['releases'])}")
+    return 0
+
+
+def sync(check: bool) -> int:
+    facts, errors = extract_gate()
     outputs = render_all(facts)
     stale = []
     for path, text in outputs.items():
@@ -1055,13 +1097,7 @@ def sync(check: bool) -> int:
             print(f"rpc abi: {err}")
         print("rpc abi: nothing written")
         return 1
-    for path, text in outputs.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.is_file() or path.read_text() != text:
-            path.write_text(text)
-            print(f"  wrote {path.relative_to(ROOT)}")
-    print(f"rpc abi: {', '.join(facts['releases'])}")
-    return 0
+    return write_rendered(facts, outputs)
 
 
 def main() -> int:

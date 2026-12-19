@@ -73,6 +73,15 @@ class RpcAbiTests(unittest.TestCase):
         self.assertIn("580.178.04", got["releases"])
         self.assertIn("extracting 622.00.00", out.getvalue())
 
+    def test_require_extractable_names_a_new_release_without_a_tree_or_facts(self) -> None:
+        recorded = json.loads(rpc_abi.FACTS_PATH.read_text())
+        new = "622.00.00"
+        with mock.patch.object(rpc_abi, "releases", return_value=list(recorded["releases"])), \
+                mock.patch.object(rpc_abi, "ogkm_root", return_value=None):
+            with self.assertRaises(SystemExit) as raised:
+                rpc_abi.require_extractable(new)
+        self.assertIn(new, str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

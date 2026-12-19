@@ -14,7 +14,7 @@
 # - 620.x: Stage 2 only (nvidia_rs_modeset.ko speaks 620's NVKMS ABI per client, picked at ALLOC_DEVICE), no stock
 #   module. nvidia_rs boots GSP-RM of the release itself (ga10x_gsp=1 ga10x_gsp_rm=<release> driver_version=<release>,
 #   as the 620.73.04 trial on the RTX 2080 ran it through nv620-spike/flr-cycle.sh NV_RS_EXTRA), from
-#   nvidia/<release>/gsp_*.bin, which the 620 driver package installs. The module must carry that release's driver
+#   nvidia/<release>/gsp_*.bin and ucodes_*.bin, which the 620 driver package installs. The module must carry that release's driver
 #   profile (src/nvidia/src/profile/). No Stage 1: the bridge cannot serve stock 620 nvidia-modeset.ko
 #   (nvidia_get_rm_ops has another CRC).
 
@@ -340,11 +340,11 @@ sys.exit(0 if ok.get(family) else 1)' "$1/analysis/driver-profiles/$2" "$3"
 }
 
 # Prints the firmware files of the release that are missing (empty for 580: its files are checked per chip by
-# the callers). 615 form: GSP-RM and its ucodes of PCI_BDF's container (ga10x when the device is not known), both
-# required (src/nvidia/kernel/ga10x_gsp.rs, RmFetchGspRmImages), installed by the release's driver itself.
+# the callers). 615 and 620: GSP-RM and its ucodes of PCI_BDF's container (ga10x when the device is not known), both
+# required (src/nvidia/kernel/ga10x_gsp.rs, gsprm_load_gmc / RmFetchGspRmImages), installed by the release's driver itself.
 nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE PCI_BDF
     local fw container
-    [ "$2" = 615 ] || return 0
+    [ "$2" = 615 ] || [ "$2" = 620 ] || return 0
     container="$(nv_rs_fw_container "$4")"
     for fw in "gsp_${container:-ga10x}.bin" "ucodes_${container:-ga10x}.bin"; do
         nv_rs_fw_problem "$1" "nvidia/$3/${fw}" "nvidia/$3/${fw}"
@@ -468,15 +468,16 @@ nv_rs_desktop_lock() {
 }
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
-# Prints the form the installed boot hook loads and, for 615, its release ("580 " or "615 615.71.09"); nothing
-# without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes with printf %q (FORM=
-# and, for 615, DRIVER_VER=); the hook is never executed. A hook without FORM= was written by the 580-only scripts.
+# Prints the form the installed boot hook loads and, for 615 and 620, its release ("580 ", "615 615.71.09" or
+# "620 620.73.04"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
+# with printf %q (FORM= and, for 615 and 620, DRIVER_VER=); the hook is never executed. A hook without FORM= was
+# written by the 580-only scripts.
 nv_rs_hook_release() {
     local form ver=""
     [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
     form="$(sed -n 's/^FORM=\([0-9][0-9]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
     form="${form:-580}"
-    if [ "${form}" = 615 ]; then
+    if [ "${form}" = 615 ] || [ "${form}" = 620 ]; then
         ver="$(sed -n 's/^DRIVER_VER=\([0-9][0-9.]*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1)"
     fi
     printf '%s %s\n' "${form}" "${ver}"
@@ -494,12 +495,18 @@ nv_rs_hook_target() {
     sed -n 's/^PCI_BDF=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
 }
 
-# 0 when an installed boot hook loads another form than FORM, or for 615 another release than RELEASE: it would
-# refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
+# 0 when an installed boot hook loads another form than FORM, or for 615 or 620 another release than RELEASE: it
+# would refuse a bridge of FORM/RELEASE, or a 620 Stage 2 boot would keep the hook's pinned ga10x_gsp_rm. Sets
+# HOOK_FORM and HOOK_VER (empty without a hook).
 nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
     [ -n "${HOOK_FORM}" ] || return 1
-    [ "${HOOK_FORM}" != "$1" ] || { [ "$1" = 615 ] && [ "${HOOK_VER}" != "$2" ]; }
+    [ "${HOOK_FORM}" != "$1" ] && return 0
+    if [ "$1" = 615 ] || [ "$1" = 620 ]; then
+        [ "${HOOK_VER}" != "$2" ]
+        return
+    fi
+    return 1
 }
 
 # 0 when an installed 580 boot hook does not know how to resolve stock modules under STOCK_DIR
@@ -555,20 +562,15 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
     return 1
 }
 
-# 620: Stage 2 boots the release's own GSP-RM (nv_rs_release_args), so its image for PCI_BDF's chip must be loadable
-# (nv_rs_gsp_image_present) before anything is withdrawn or torn down. Prints why not and fails, unless
-# NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next.
+# 620: Stage 2 boots the release's own GSP-RM (nv_rs_release_args), so its GSP image and ucodes for PCI_BDF's chip
+# must be loadable (nv_rs_release_fw_missing) before anything is withdrawn or torn down. Prints why not and fails,
+# unless NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next.
 nv_rs_620_gsp_ok() { # nv_rs_620_gsp_ok KVER RELEASE PCI_BDF WHAT
-    local rc=0
-    nv_rs_gsp_image_present "$1" "$2" "$3" || rc=$?
-    [ "${rc}" -ne 0 ] || return 0
-    if [ "${rc}" -eq 2 ]; then
-        echo "error: GSP-RM $2 firmware for $3 is only compressed, and whether kernel $1 decompresses it is unknown;" \
-            "refusing ${4} (state it with NV_RS_FW_COMPRESSION)" >&2
-    else
-        echo "error: GSP-RM $2 firmware for $3 not found (nvidia/$2/gsp_tu10x.bin or gsp_ga10x.bin, installed by the" \
-            "$2 driver package); refusing ${4}" >&2
-    fi
+    local missing
+    missing="$(nv_rs_release_fw_missing "$1" 620 "$2" "$3")"
+    [ -n "${missing}" ] || return 0
+    echo "error: GSP-RM $2 firmware for $3 not usable under /lib/firmware:${missing} (installed by the $2 driver" \
+        "package); refusing ${4}" >&2
     if [ "${NV_RS_ALLOW_MISSING_FW:-0}" = 1 ]; then
         echo "       NV_RS_ALLOW_MISSING_FW=1: going on without it" >&2
         return 0

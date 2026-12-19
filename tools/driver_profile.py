@@ -593,6 +593,9 @@ def cmd_add(args) -> int:
         # place. A publication that fails part way puts the previous generation back (each replaced file from its
         # saved copy, each new one removed); one that is killed, or overlaps another, leaves files that do not match
         # the facts.json record, which releases() refuses
+        # generate() after this publishes the Rust; refuse now if RPC cannot be extracted for this release or
+        # for an older one that is neither on disk nor in the recorded facts
+        rpc_abi.require_extractable(version)
         vectors = PROFILE_DIR / module(version) / "vectors"
         vectors.mkdir(parents=True, exist_ok=True)
         final.mkdir(parents=True, exist_ok=True)
@@ -1265,6 +1268,15 @@ def generate_locked(check: bool) -> int:
         print(f"driver profiles: {len(versions)} ({', '.join(versions)}), " + ("up to date" if not stale else "STALE"))
         rpc_rc = rpc_abi.sync(True)
         return 1 if stale or rpc_rc else 0
+    # Gate and render the RPC ABI before replacing any profile Rust: a layout the gate refuses must not leave
+    # the registry naming a static that was not written.
+    rpc_facts, rpc_errors = rpc_abi.extract_gate()
+    if rpc_errors:
+        for err in rpc_errors:
+            print(f"rpc abi: {err}")
+        print("rpc abi: nothing written")
+        return 1
+    rpc_rendered = rpc_abi.render_all(rpc_facts)
     for p in stale:
         if p not in rendered:
             saved_base = json.loads((REPORTS / f"{p.stem}.json").read_text())["base"]
@@ -1275,7 +1287,7 @@ def generate_locked(check: bool) -> int:
         p.write_text(rendered[p])
         print(f"  wrote {p.relative_to(ROOT)}")
     print(f"driver profiles: {', '.join(versions)}")
-    return rpc_abi.sync(False)
+    return rpc_abi.write_rendered(rpc_facts, rpc_rendered)
 
 
 # ------------------------------------------------------------------------------------------------ report
