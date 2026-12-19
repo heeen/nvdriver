@@ -2225,6 +2225,14 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     }
     return 1;
 }
+struct file { int dummy; };
+static int nv_rs_modeset_import_rm_file(u32 h_client, struct file *filp, u32 h_parent,
+                                        u32 *h_object) {
+    (void)h_client; (void)filp; (void)h_parent; (void)h_object;
+    if (fail_import_ctrl) return -22;
+    live_mem_handles++;
+    return 0;
+}
 static int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out) {
     (void)h_client; (void)h_memory;
