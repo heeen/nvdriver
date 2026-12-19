@@ -66,6 +66,23 @@ def rings(data):
 # 0x5d93000); string and code pointers passed as arguments fall below it.
 META_LO, META_HI = 0x5c0_0000, 0x680_0000
 MAX_ARGS = 20  # LIBOS_LOG_MAX_ARGS
+# Live DMA rings debugfs serves when there is no mirror (GMC, or the mirror allocation failed; SD-13).
+# The host mirror is 128 copies of a 64 KiB LibOS ring (`LOG_MIRROR_BYTES` in ga10x_gsp.rs).
+LIVE_RING_BYTES = frozenset((0x1_0000, 0x1000))
+RECORD_MAX_QWORDS = MAX_ARGS + 2  # kernel `log_intact_from`: one in-flight record
+
+
+def ring_is_live(size):
+    """True when the header's byte size is a live DMA ring rather than the host mirror."""
+    return size in LIVE_RING_BYTES
+
+
+def log_intact_from(frm, put, put_after, cap):
+    """Oldest qword of `[frm, put)` a live-ring reader may trust after re-reading `put_after`.
+    Matches the kernel: slots below `put_after - cap`, plus one maximum-size record that firmware may
+    write before it publishes `put`, can already hold a newer record."""
+    lapped = 0 if put_after + RECORD_MAX_QWORDS < cap else put_after + RECORD_MAX_QWORDS - cap
+    return max(frm, min(put, lapped))
 
 
 def slot(i, cap):
