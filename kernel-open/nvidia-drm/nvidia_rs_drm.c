@@ -3616,6 +3616,16 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 			       NV_RS_KMS_LUT_SIZE);
 		return -EINVAL;
 	}
+	if (crtc_state->color_mgmt_changed) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+
+		if (!nv_dev->caps.color_ready &&
+		    (crtc_state->degamma_lut || crtc_state->gamma_lut || crtc_state->ctm)) {
+			drm_dbg_atomic(crtc->dev, "[CRTC:%d] colour transforms unavailable\n",
+				       crtc->base.id);
+			return -EINVAL;
+		}
+	}
 	if (!crtc_state->enable)
 		return 0;
 	if (crtc_state->active &&
@@ -4251,12 +4261,15 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
-		/* Stock nv_drm_crtc_create: DEGAMMA_LUT, CTM and GAMMA_LUT of NVKMS_LUT_ARRAY_SIZE. */
-		drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE, true,
-					   NV_RS_KMS_LUT_SIZE);
-		ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE);
-		if (ret)
-			goto err_cleanup;
+		/* Stock nv_drm_crtc_create: DEGAMMA_LUT, CTM and GAMMA_LUT of NVKMS_LUT_ARRAY_SIZE.
+		 * Advertise them only when modeset allocated the LUT backing that applies them. */
+		if (nv_dev->caps.color_ready) {
+			drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE, true,
+						   NV_RS_KMS_LUT_SIZE);
+			ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE);
+			if (ret)
+				goto err_cleanup;
+		}
 	}
 
 	ret = drm_vblank_init(dev, nv_dev->num_heads);

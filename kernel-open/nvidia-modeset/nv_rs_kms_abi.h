@@ -64,6 +64,8 @@ struct nv_rs_kms_gpu_caps {
 	u64 bar1_phys;
 	u64 bar1_size;
 	void *os_device_ptr;
+	/* Modeset overlay, not from RM: LUT backing can apply DRM colour state. */
+	u8  color_ready;
 };
 
 /* Must match nv_gpu_info_t / NvGpuInfo in src/nvidia/src/gpu/display.rs. */
