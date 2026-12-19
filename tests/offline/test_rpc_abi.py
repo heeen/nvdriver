@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for tools/rpc_abi.py: the recorded-facts check and the per-encoder layout gate."""
+"""Offline tests for tools/rpc_abi.py: recorded facts, layout gates, and add --ogkm extraction."""
 
 from __future__ import annotations
 
@@ -36,6 +36,42 @@ class RpcAbiTests(unittest.TestCase):
         layout["fields"][field] += 4
         errors = rpc_abi.gate(moved, reviewed)
         self.assertTrue(any("more than one layout" in e for e in errors), errors)
+
+    def test_fixed_header_layout_change_needs_a_review(self) -> None:
+        facts = json.loads(rpc_abi.FACTS_PATH.read_text())
+        reviewed = rpc_abi.load_reviewed()
+        self.assertEqual(rpc_abi.gate(facts, reviewed), [])
+        moved = copy.deepcopy(facts)
+        rel = moved["releases"][list(moved["releases"])[-1]]
+        rel["layouts"]["rpc_gsp_rm_control_v03_00"]["fields"]["cmd"] += 4
+        errors = rpc_abi.gate(moved, reviewed)
+        self.assertTrue(any("rpc_gsp_rm_control_v03_00" in e for e in errors), errors)
+        reviewed = dict(reviewed)
+        reviewed["rpc_gsp_rm_control_v03_00"] = {"note": "test"}
+        self.assertEqual(rpc_abi.gate(moved, reviewed), [])
+
+    def test_add_checkout_extracts_the_new_release_without_older_trees(self) -> None:
+        recorded = json.loads(rpc_abi.FACTS_PATH.read_text())
+        new = "622.00.00"
+        versions = list(recorded["releases"]) + [new]
+        extracted = {new: copy.deepcopy(recorded["releases"][list(recorded["releases"])[-1]])}
+
+        def fake_collect(want, recorded_releases=None):
+            self.assertEqual(want, [new])
+            self.assertIsNotNone(recorded_releases)
+            return extracted
+
+        out = io.StringIO()
+        with mock.patch.object(rpc_abi, "OGKM", Path("/nonexistent")), \
+                mock.patch.object(rpc_abi, "releases", return_value=versions), \
+                mock.patch.object(rpc_abi, "ogkm_root", side_effect=lambda v: Path("/supplied") if v == new else None), \
+                mock.patch.object(rpc_abi, "collect_releases", side_effect=fake_collect), \
+                mock.patch.object(rpc_abi, "finish_facts", side_effect=lambda merged: {"releases": merged}), \
+                redirect_stdout(out):
+            got = rpc_abi.facts_for_run()
+        self.assertIn(new, got["releases"])
+        self.assertIn("580.178.04", got["releases"])
+        self.assertIn("extracting 622.00.00", out.getvalue())
 
 
 if __name__ == "__main__":

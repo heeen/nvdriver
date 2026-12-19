@@ -472,6 +472,7 @@ def cmd_add(args) -> int:
     if not (tree / "version.mk").is_file():
         die(f"{tree} is not an open-gpu-kernel-modules checkout")
     version = gmc_facts.tree_version(tree)
+    rpc_abi.use_ogkm(tree)
     if args.base:
         check_base(version, args.base)  # before anything is extracted or published
     final = DATA / version

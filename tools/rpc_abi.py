@@ -14,9 +14,16 @@ Writes `analysis/rpc-abi/facts.json`, `src/nvidia/src/gpu/rpc_abi_gen.rs` and
 extract, or when a message this tree sends changes layout across the releases
 it is sent on and that layout has no encoder in `rpc_layout.rs` and no
 `analysis/rpc-abi/reviewed.json` entry. A HAL slot this tree does not send,
-whose selected function still changes, needs a reviewed entry too.
-Nothing is written when the gate fails. Without every release's OGKM tree
-both modes use the recorded facts.json instead of a fresh extract, and say so.
+whose selected function still changes, needs a reviewed entry too. The fixed
+GSP wire headers (`rpc_gsp_rm_control_v03_00`, `rpc_gsp_rm_alloc_v03_00`) are
+gated the same way: a size or field-offset change, or a layout the encoder
+does not write, needs a matching encoder or a reviewed entry.
+Nothing is written when the gate fails. When every release's OGKM tree is
+present both modes re-extract. When some trees are absent, those releases
+reuse the recorded facts.json and the rest are extracted. When no tree is
+present both modes use the recorded facts.json, and say so. `add --ogkm`
+registers that checkout so a new release is measured from it while older
+releases reuse recorded facts when their trees are absent.
 `tools/driver_profile.py generate` calls this.
 """
 import json
@@ -97,6 +104,24 @@ CLASSIFY = {
 
 # Wire structs that are not HAL-selected. Bare metal always uses these.
 FIXED_STRUCTS = ("rpc_gsp_rm_control_v03_00", "rpc_gsp_rm_alloc_v03_00")
+# Offsets `RmControlHeader` / `RmAllocHeader` write (`gsp_rpc.rs`). `rpc_layout.rs`
+# reads the generated RpcAbi fields, which `render_rust` fills from the same
+# measurements. A mismatch needs an encoder update or a reviewed.json entry.
+FIXED_ENCODER = {
+    "rpc_gsp_rm_control_v03_00": {
+        "sizeof": 40,
+        "fields": {"hClient": 0, "hObject": 4, "cmd": 8, "status": 12, "paramsSize": 16, "params": 40},
+    },
+    "rpc_gsp_rm_alloc_v03_00": {
+        "sizeof": 32,
+        "fields": {
+            "hClient": 0, "hParent": 4, "hObject": 8, "hClass": 12,
+            "status": 16, "paramsSize": 20, "params": 32,
+        },
+    },
+}
+# version -> OGKM checkout, filled by `use_ogkm` (`add --ogkm`).
+OGKM_TREES = {}
 
 # Closed-driver controls we build ourselves. Confirmed against the 580 method table.
 CLOSED_CONTROLS = (
@@ -127,10 +152,29 @@ def releases() -> list:
     return found
 
 
-def ogkm(version: str) -> Path:
-    root = OGKM / f"ogkm-{version}"
+def use_ogkm(path) -> str:
+    """Record `path` as the OGKM tree for the release its version.mk names."""
+    root = Path(path).resolve()
     if not (root / "version.mk").is_file():
         die(f"{root} is not an open-gpu-kernel-modules tree")
+    version = gmc_facts.tree_version(root)
+    OGKM_TREES[version] = root
+    return version
+
+
+def ogkm_root(version: str):
+    if version in OGKM_TREES:
+        return OGKM_TREES[version]
+    root = OGKM / f"ogkm-{version}"
+    if (root / "version.mk").is_file():
+        return root
+    return None
+
+
+def ogkm(version: str) -> Path:
+    root = ogkm_root(version)
+    if root is None or not (root / "version.mk").is_file():
+        die(f"{root or OGKM / f'ogkm-{version}'} is not an open-gpu-kernel-modules tree")
     got = gmc_facts.tree_version(root)
     if got != version:
         die(f"{root} is NVIDIA_VERSION {got}, expected {version}")
@@ -515,6 +559,20 @@ def fingerprint(rel: dict, slot: str):
     return (fn, layout["sizeof"], fields)
 
 
+def fixed_fingerprint(rel: dict, name: str):
+    layout = rel["layouts"].get(name)
+    if layout is None:
+        return None
+    return (layout["sizeof"], tuple(sorted(layout["fields"].items())))
+
+
+def encoder_matches_fixed(name: str, layout: dict) -> bool:
+    want = FIXED_ENCODER[name]
+    if layout["sizeof"] != want["sizeof"]:
+        return False
+    return all(layout["fields"].get(field) == off for field, off in want["fields"].items())
+
+
 def gate(facts: dict, reviewed: dict) -> list:
     errors = []
     versions = list(facts["releases"])
@@ -538,6 +596,21 @@ def gate(facts: dict, reviewed: dict) -> list:
             errors.append(f"{slot}: {', '.join(moved)} has more than one layout across {which} and no reviewed entry")
         if any(fp[0] == "unassigned" for fp in fps) and slot not in reviewed and "unassigned" not in impl:
             errors.append(f"{slot} is unassigned on a release we still send it on")
+    for name in FIXED_STRUCTS:
+        fps = []
+        for version in versions:
+            layout = facts["releases"][version]["layouts"].get(name)
+            fp = fixed_fingerprint(facts["releases"][version], name)
+            if fp is None:
+                errors.append(f"{name} is not measured on {version}")
+                continue
+            fps.append(fp)
+            if not encoder_matches_fixed(name, layout) and name not in reviewed:
+                errors.append(
+                    f"{name} on {version} does not match the GSP header encoder and has no reviewed.json entry"
+                )
+        if len(set(fps)) > 1 and name not in reviewed:
+            errors.append(f"{name} size or field offsets change across releases and has no reviewed.json entry")
     for item in facts["changed_slots"]:
         slot = item["slot"]
         if slot in SEND_ON:
@@ -848,13 +921,17 @@ def structs_to_measure(hals: list) -> dict:
     return need
 
 
-def collect() -> dict:
-    versions = releases()
+def collect_releases(versions: list, recorded: dict | None = None) -> dict:
     hals = []
     for version in versions:
         print(f"  rpc abi hal {version}")
         hals.append(read_hal(version))
-    measure_sets = structs_to_measure(hals)
+    slot_hals = list(hals)
+    if recorded:
+        for version, rel in recorded.items():
+            if version not in versions:
+                slot_hals.append({"version": version, "slots": rel["slots"]})
+    measure_sets = structs_to_measure(slot_hals)
     extracted = {}
     for hal in hals:
         print(f"  rpc abi layout {hal['version']} ({len(measure_sets[hal['version']])} structs)")
@@ -869,6 +946,11 @@ def collect() -> dict:
             "slots": hal["slots"],
             "layouts": probed["layouts"],
         }
+    return extracted
+
+
+def finish_facts(extracted: dict) -> dict:
+    versions = list(extracted)
     methods = {R580: parse_580_methods()}
     classes = {}
     for version in versions:
@@ -878,7 +960,7 @@ def collect() -> dict:
         classes[version] = parse_profile_classes(version)
     # JSON object keys are strings. Keep methods_580 as a string map for the closed-control check.
     methods_580 = {str(k): sorted(v) for k, v in methods[R580].items()}
-    facts = {
+    return {
         "releases": extracted,
         "changed_slots": changed_slots(extracted),
         "control_diffs": size_diffs(methods),
@@ -886,7 +968,10 @@ def collect() -> dict:
         "layout_diffs": layout_key_diffs(versions),
         "methods_580": methods_580,
     }
-    return facts
+
+
+def collect() -> dict:
+    return finish_facts(collect_releases(releases()))
 
 
 def rustfmt(text: str) -> str:
@@ -914,20 +999,39 @@ def render_all(facts: dict) -> dict:
 
 
 def facts_for_run() -> dict:
-    """A fresh extract when every release's OGKM tree is present, else the recorded facts.json."""
+    """A fresh extract when every release's OGKM tree is present, else recorded facts for the rest.
+
+    A tree registered with `use_ogkm` (the checkout `add --ogkm` was given) counts as present.
+    Releases whose trees are absent reuse `analysis/rpc-abi/facts.json`. A release that is
+    neither extractable nor recorded is an error.
+    """
     versions = releases()
-    missing = [v for v in versions if not (OGKM / f"ogkm-{v}" / "version.mk").is_file()]
+    extractable = [v for v in versions if ogkm_root(v) is not None]
+    missing = [v for v in versions if v not in extractable]
     if not missing:
         return collect()
     rel = FACTS_PATH.relative_to(ROOT)
     if not FACTS_PATH.is_file():
         die(f"no OGKM tree for {', '.join(missing)} and no recorded {rel}")
-    facts = json.loads(FACTS_PATH.read_text())
-    unrecorded = [v for v in versions if v not in facts["releases"]]
+    recorded = json.loads(FACTS_PATH.read_text())
+    unrecorded = [v for v in missing if v not in recorded["releases"]]
     if unrecorded:
         die(f"{', '.join(unrecorded)} is not in {rel}; extracting it needs its OGKM tree")
-    print(f"rpc abi: no OGKM tree for {', '.join(missing)}: using the recorded {rel}, not re-extracted")
-    return facts
+    if not extractable:
+        print(f"rpc abi: no OGKM tree for {', '.join(missing)}: using the recorded {rel}, not re-extracted")
+        return recorded
+    print(
+        f"rpc abi: extracting {', '.join(extractable)}; "
+        f"no OGKM tree for {', '.join(missing)}: using the recorded {rel} for those"
+    )
+    extracted = collect_releases(extractable, recorded["releases"])
+    merged = {}
+    for version in versions:
+        if version in extracted:
+            merged[version] = extracted[version]
+        else:
+            merged[version] = recorded["releases"][version]
+    return finish_facts(merged)
 
 
 def sync(check: bool) -> int:
