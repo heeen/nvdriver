@@ -996,6 +996,7 @@ struct nv_rs_kms_head_state {
 	 * CTM is the window's CSC (S15.16, stock NvKmsCscMatrix). */
 	u8   lut_slot;
 	u8   lut_next;          /* which of the head's three LUT buffers is filled next */
+	bool lut_pending;       /* lut_next holds a filled buffer this commit has not published */
 	bool ilut_custom;
 	bool olut_custom;
 	bool olut_dirty;        /* the head's OLUT methods still have to go out in a core update */
@@ -1066,7 +1067,7 @@ struct nv_rs_kms_device {
 	/* LUT surfaces (kms_alloc_luts); on mem_list, NULL once that is drained.  Slot 0 is the
 	 * identity LUT C57E+ windows need to leave composition bypass, which the cursor needs. */
 	struct nv_rs_kms_memory *lut_mem[NVDISP_LUT_SLOTS];
-	bool color_ready;	/* every per-head LUT buffer exists: DRM colour state is applied */
+	bool color_ready;	/* LUT backing can apply DRM colour state (C57E+ also needs the default LUT) */
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	u32 win_put[NV_RS_KMS_MAX_HEADS];
 	bool win_ready[NV_RS_KMS_MAX_HEADS];
@@ -1865,6 +1866,11 @@ static void kms_alloc_luts(struct nv_rs_kms_device *dev);
 struct nv_rs_kms_head_state;
 static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
 			       const struct nv_rs_kms_head_commit *commit);
+static bool kms_head_lut_retired(struct nv_rs_kms_device *dev, u32 head);
+static int kms_prepare_head_color(struct nv_rs_kms_device *dev, u32 head,
+				  struct nv_rs_kms_head_state *hs,
+				  const struct nv_rs_kms_head_commit *commit);
+static u8 kms_head_program_lut_slot(const struct nv_rs_kms_head_state *hs);
 static void kms_push_head_olut(struct nv_rs_kms_device *dev, u32 hbase,
 			       struct nv_rs_kms_head_state *hs);
 static void kms_push_window_color(struct nv_rs_kms_device *dev, u32 head,
@@ -3228,10 +3234,26 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
+/* LUT surfaces stay mapped until heads and channels are torn down: the engine may
+ * still scan the default ILUT/OLUT.  Stock nvFreeLutSurfacesEvo (nvkms-lut.c:368-406)
+ * likewise waits for core idle first. */
+static void kms_release_device_mem_list(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+
+	mutex_lock(&nv_rs_kms_lock);
+	memset(dev->lut_mem, 0, sizeof(dev->lut_mem));
+	dev->color_ready = false;
+	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+		list_del(&entry->link);
+		kms_free_memory_entry(dev, entry);
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 /* Called with nv_rs_kms_open_lock held throughout close or open rollback. */
 static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 {
-	struct nv_rs_kms_mem_entry *entry, *tmp;
 	bool client_freed = true;
 	u32 client_h = 0;
 	int i;
@@ -3269,15 +3291,6 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
-
-	mutex_lock(&nv_rs_kms_lock);
-	memset(dev->lut_mem, 0, sizeof(dev->lut_mem));
-	dev->color_ready = false;
-	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
-		list_del(&entry->link);
-		kms_free_memory_entry(dev, entry);
-	}
-	mutex_unlock(&nv_rs_kms_lock);
 
 	/* Quiesce the display engine before the DMA-backed push buffers are
 	 * freed.  A ring left with in-flight methods keeps the display PBDMA
@@ -3509,6 +3522,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					pwr_off_mask &= ~dpy_bit;
 				}
 			}
+			kms_release_device_mem_list(dev);
 			{
 				u32 root_st = 0xffffU;
 				u32 tries = 0;
@@ -3534,9 +3548,12 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 				client_h = h_client;
 			}
 			dev->h_client = 0;
-		} else if (dev->disp_bar0) {
-			iounmap(dev->disp_bar0);
-			dev->disp_bar0 = NULL;
+		} else {
+			if (dev->disp_bar0) {
+				iounmap(dev->disp_bar0);
+				dev->disp_bar0 = NULL;
+			}
+			kms_release_device_mem_list(dev);
 		}
 		/* Already-quiesced displays remain eligible for successor adoption; any
 		 * displays still unquiesced after a failed root FREE stay gated until RM
@@ -3672,6 +3689,7 @@ static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
 		return -EINVAL;
 	*out_caps = dev->caps;
 	out_caps->max_heads = (u8)dev->num_heads;
+	out_caps->color_ready = dev->color_ready ? 1U : 0U;
 	return 0;
 }
 
@@ -7734,9 +7752,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *core_ctrl = dev->disp_bar0;
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
-	u64 cur_handle_id;
+	u64 cur_handle_id, scanout_addr = 0ULL;
 	u32 crop_xy = 0U, crop_wh = 0U;
-	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface, core_interlocked = false;
+	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface, scanout_vid = false;
+	bool core_interlocked = false;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -7863,8 +7882,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	will_flip = win_usable && have_surface;
 	/* Only once: a later commit without a surface, such as a cursor change, does not need the window. */
 	win_off = win_usable && !have_surface && !hs->hw_win_off;
-	if (commit->color_changed && dev->color_ready)
-		kms_set_head_color(dev, hs, commit);
 	/* A commit that carries a scanout surface has to go through the head's
 	 * Window channel.  When that channel is not there nothing below submits
 	 * the surface, and a zero return would have kms_commit_head() report the
@@ -7877,6 +7894,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				    "window channel not allocated");
 		return -EIO;
 	}
+	if (have_surface) {
+		scanout_vid = commit->primary_mem && commit->primary_mem->is_vidmem;
+		scanout_addr = scanout_vid ?
+			       (commit->primary_mem->vram_offset + commit->fb_offset) :
+			       (commit->primary_dma_addr + commit->fb_offset);
+	}
+	/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0.
+	 * Reject before any Core interlock so Core cannot wait on a Window update this
+	 * commit will not submit. */
+	if (will_flip && dev->caps.window_channel_class >= 0xc97eU && scanout_addr == 0ULL)
+		return -EINVAL;
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window update that times out with -EBUSY. */
@@ -8077,6 +8105,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 			return -EBUSY;
 		}
+		if (kms_prepare_head_color(dev, head, hs, commit) != 0) {
+			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
+			hs->hw_active = false;
+			hs->hw_dsc_enabled = false;
+			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
+			return -EBUSY;
+		}
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 		if (secondary_tile > 0) {
 			u32 tile = (u32)secondary_tile;
@@ -8247,14 +8282,20 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_cursor_w = commit->cursor_w;
 		kms_audio_enable_head(dev, head, hs, commit);
 	} else {
+		bool color_update = commit->color_changed && dev->color_ready;
+
+		if (cursor_changed || hs->olut_dirty || color_update) {
+			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 216U))
+				return -EBUSY;
+		}
+		if (kms_prepare_head_color(dev, head, hs, commit) != 0)
+			return -EBUSY;
 		if (cursor_changed || hs->olut_dirty) {
 			/* Fast Core update for a cursor or OLUT change without modeset or link retrain.  An
 			 * OLUT change interlocks with this commit's window flip, which carries the matching
 			 * ILUT and CSC11 (stock nvEvoUpdateC3). */
 			bool olut = hs->olut_dirty;
 
-			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 216U))
-				return -EBUSY;
 			if (cursor_changed)
 				kms_hw_push_cursor_core(dev, hbase, commit);
 			if (olut)
@@ -8295,14 +8336,16 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			     (((commit->fb_modifier >> 56) == 0x03ULL) ?
 			      ((commit->fb_modifier & 0x10ULL) != 0ULL) :
 			      (commit->primary_mem ? (commit->primary_mem->block_linear != 0) : false));
-		bool is_vid = commit->primary_mem ? (commit->primary_mem->is_vidmem != 0) : false;
+		bool is_vid = scanout_vid;
 		u32 storage;
-		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
-				  : (commit->primary_dma_addr + commit->fb_offset);
+		u64 addr = scanout_addr;
 
-		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0. */
-		if (dev->caps.window_channel_class >= 0xc97eU && addr == 0ULL)
-			goto out_cursor_imm;
+		/* C97E+ VALID=1 with DMA 0x0 is rejected before Core interlock; keep the
+		 * Window batch from succeeding if that address still appears here. */
+		if (dev->caps.window_channel_class >= 0xc97eU && addr == 0ULL) {
+			hs->lut_pending = false;
+			return -EINVAL;
+		}
 
 		if (is_bl) {
 			u32 log2_gobs = 4U;
@@ -8417,10 +8460,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
-out_cursor_imm:
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
 	    dev->caps.cursor_channel_class != 0)
 		kms_hw_cursor_imm_move(dev, head, commit->cursor_x, commit->cursor_y);
+	if (hs->lut_pending) {
+		hs->lut_slot = (u8)(1U + hs->head * 3U + hs->lut_next);
+		hs->lut_next = (u8)((hs->lut_next + 1U) % 3U);
+		hs->lut_pending = false;
+	}
 	return 0;
 }
 
@@ -13394,6 +13441,9 @@ static void kms_alloc_luts(struct nv_rs_kms_device *dev)
 			return;
 		}
 	}
+	/* C57E+ window/head programming skips LUTs without the default surface. */
+	if (kms_lut_family(dev) != KMS_LUT_C37 && !dev->lut_mem[0])
+		return;
 	dev->color_ready = true;
 }
 
@@ -13414,6 +13464,8 @@ static const s32 kms_identity_csc[12] = {
  * A NULL LUT selects the default (C57E+) or no LUT (C37E), as stock's input.end == 0 /
  * output.enabled == FALSE do.  Stock divergence SD-17: no LUT notifier wait; the next buffer is
  * never the one scanned out or armed because commits on a head go out one per vblank.
+ * The filled buffer is hs->lut_next; hs->lut_slot and lut_next publish only after the commit
+ * succeeds, so a failed commit leaves the previously scanned-out buffer untouched.
  */
 static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
 			       const struct nv_rs_kms_head_commit *commit)
@@ -13423,14 +13475,15 @@ static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_he
 	u32 hdr = c37 ? 0U : 4U;
 	struct nv_rs_kms_memory *mem;
 	u32 i;
+	u8 slot;
 
 	hs->ilut_custom = de != NULL;
 	hs->olut_custom = ga != NULL;
 	hs->olut_dirty = true;
 	if (de || ga) {
-		hs->lut_slot = (u8)(1U + hs->head * 3U + hs->lut_next);
-		hs->lut_next = (u8)((hs->lut_next + 1U) % 3U);
-		mem = dev->lut_mem[hs->lut_slot];
+		slot = (u8)(1U + hs->head * 3U + hs->lut_next);
+		mem = dev->lut_mem[slot];
+		hs->lut_pending = true;
 		for (i = 0; i < NVDISP_LUT_ENTRIES; i++) {
 			u64 b = 0, o = 0;
 
@@ -13475,6 +13528,43 @@ static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_he
 		hs->csc_custom |= hs->csc[i] != kms_identity_csc[i];
 }
 
+/* Wait until Core and this head's Window channel have retired the previous update, so a
+ * reused LUT buffer is not rewritten while it is still scanned.  Stock waits on the LUT
+ * notifier (nvEvoSetLut, nvkms-evo.c:8574-8581); SD-17 skips that notifier. */
+static bool kms_head_lut_retired(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *win_ctrl;
+
+	if (!dev->disp_bar0)
+		return true;
+	if (!nvdisp_pb_wait_idle(dev->disp_bar0, dev->core_put))
+		return false;
+	if (!dev->win_ready[head])
+		return true;
+	win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	return nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
+}
+
+static int kms_prepare_head_color(struct nv_rs_kms_device *dev, u32 head,
+				  struct nv_rs_kms_head_state *hs,
+				  const struct nv_rs_kms_head_commit *commit)
+{
+	if (!commit->color_changed || !dev->color_ready)
+		return 0;
+	if ((commit->degamma || commit->gamma) && !kms_head_lut_retired(dev, head))
+		return -EBUSY;
+	kms_set_head_color(dev, hs, commit);
+	return 0;
+}
+
+/* Slot the current commit programs: the pending fill buffer, else the last published one. */
+static u8 kms_head_program_lut_slot(const struct nv_rs_kms_head_state *hs)
+{
+	if (hs->lut_pending)
+		return (u8)(1U + hs->head * 3U + hs->lut_next);
+	return hs->lut_slot;
+}
+
 /*
  * The head's output LUT, as stock's SetOutputLut HAL does it on every modeset and LUT change:
  * - C37D (EvoSetOutputLutC3): SIZE_1025, RANGE_UNITY, OUTPUT_MODE_INTERPOLATE, the offset of
@@ -13493,7 +13583,7 @@ static void kms_push_head_olut(struct nv_rs_kms_device *dev, u32 hbase,
 		0x10000U, 0U, 0U, 0x20U, 0U, 0x10000U, 0U, 0x20U, 0U, 0U, 0x10000U, 0x20U,
 	};
 	const struct nv_rs_kms_memory *mem =
-		dev->lut_mem[hs->olut_custom ? hs->lut_slot : 0U];
+		dev->lut_mem[hs->olut_custom ? kms_head_program_lut_slot(hs) : 0U];
 	enum kms_lut_family fam = kms_lut_family(dev);
 	u32 k;
 
@@ -13543,7 +13633,8 @@ static void kms_push_window_color(struct nv_rs_kms_device *dev, u32 head,
 {
 	struct nv_rs_modeset_dma_buf *pb = &dev->win_pb[head];
 	u32 *put = &dev->win_put[head];
-	const struct nv_rs_kms_memory *mem = dev->lut_mem[hs->ilut_custom ? hs->lut_slot : 0U];
+	const struct nv_rs_kms_memory *mem =
+		dev->lut_mem[hs->ilut_custom ? kms_head_program_lut_slot(hs) : 0U];
 	enum kms_lut_family fam = kms_lut_family(dev);
 	u32 k;
 
