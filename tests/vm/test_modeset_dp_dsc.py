@@ -82,6 +82,8 @@ struct nv_rs_kms_device {
         u32 rm_abi_flags;
     } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
+    u32 dp_sink_gen[32];
+    int conn_probe_lock;
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
     u32 dsc_teardown_sink_mask;
@@ -142,6 +144,7 @@ static u8   mock_dpcd_coding = 0x01; /* 0x2206 / 0x0006; bit 1 = 128b/132b */
 static u8   mock_dpcd_uhbr_rates = 0x00;
 static u8   mock_lttpr_byte = 0x00;
 static u32  mock_manual_dp_st = 0;
+static u32  mock_dfp_phy = 0;
 static bool mock_dp_manual_enabled = false;
 static bool mock_config_stream_fail = false;
 static bool mock_fec_cfg_fail = false;
@@ -200,6 +203,7 @@ static void reset_mock(void) {
     mock_dpcd_uhbr_rates = 0x00;
     mock_lttpr_byte = 0x00;
     mock_manual_dp_st = 0;
+    mock_dfp_phy = 0;
     mock_dp_manual_enabled = false;
     mock_config_stream_fail = false;
     mock_fec_cfg_fail = false;
@@ -438,6 +442,12 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         memcpy(&ev->arg3, p + 0x1c, 4); /* vBlankSym */
         return mock_config_stream_fail ? 0x1fU : 0U;
     }
+    if (cmd == 0x00731140U) { /* DFP_GET_INFO */
+        u32 flags = (mock_dfp_phy & 0xfU) << 26;
+
+        memcpy(p + 0x08, &flags, 4);
+        return 0U;
+    }
     if (cmd == 0x00731383U) { /* DP2X_LINK_TRAINING_CTRL */
         u32 lt_cmd = 0U, lt_data = 0U;
         assert(size == 24U);
@@ -570,7 +580,9 @@ static void clear_rm_log(void) {
 
 /* Probe/hotplug fill the cache. Training and atomic_check only read it. */
 static void seed_dp_sink(struct nv_rs_kms_device *dev, u32 dpy) {
-    kms_dp_refresh_sink_caps_gsp(dev, dpy, true);
+    u32 gen = kms_dp_sink_begin_obs(dev, dpy);
+
+    kms_dp_refresh_sink_caps_gsp(dev, dpy, true, gen);
     clear_rm_log();
 }
 
@@ -647,7 +659,11 @@ int c_test_main(void) {
     mock_aux_retry_st = NV_ERR_BUSY_RETRY;
     mock_aux_retry_ms = 7U;
     mock_plan_calls = 0;
-    kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true);
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
     assert(sleep_calls == 1U && last_sleep_ms == 7U);
     clear_rm_log();
     assert(kms_train_dp_link_gsp(&dev, 0x2000U, 1U, 1U, NVDISP_SOR_PROTO_DP_B,
@@ -880,7 +896,11 @@ int c_test_main(void) {
     mock_dpcd_2201[0] = 0x1eU;    /* Extended block: HBR3 */
     mock_dpcd_2201[1] = 0x84U;
     mock_plan_calls = 0;
-    kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true);
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
     {
         bool saw_ext = false;
         for (u32 i = 0U; i < log_n; i++) {
@@ -888,6 +908,12 @@ int c_test_main(void) {
                 saw_ext = true;
         }
         assert(saw_ext);
+        for (u32 i = 0U; i < log_n; i++) {
+            if (log_ev[i].cmd != NV0073_CMD_DP_AUXCH_CTRL)
+                continue;
+            assert(log_ev[i].arg1 != 0x00000U && log_ev[i].arg1 != 0x00001U);
+            assert(log_ev[i].arg1 != 0x02201U);
+        }
         assert(dev.dp_sink[13].state == KMS_DP_SINK_LIVE);
         assert(dev.dp_sink[13].bw == 0x1eU && dev.dp_sink[13].lanes == 4U);
     }
@@ -971,7 +997,11 @@ int c_test_main(void) {
     mock_dpcd_2201[0] = 0x1eU;
     mock_dpcd_2201[1] = 0x84U;
     mock_aux_0e_fail = true;
-    kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true);
+    {
+        u32 gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+
+        kms_dp_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen);
+    }
     assert(dev.dp_sink[13].state == KMS_DP_SINK_FAKE);
     assert(log_n == 2U && log_ev[0].arg1 == 0x0eU);
     assert(log_ev[1].cmd == NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
@@ -1614,6 +1644,35 @@ int c_test_main(void) {
     assert(log_ev[2].cmd == NV0073_CMD_DP_CTRL && log_ev[2].arg0 == 0x2083U &&
            (log_ev[2].arg1 & 0x00780000U) == 0U && log_ev[2].arg1 == 0x1404U);
 
+    /* 23b. One repeater: a successful FALLBACK_CONFIG at target 1 continues to target 0. */
+    reset_mock();
+    reset_dev_masks(&dev);
+    mock_phy_repeater = 1U;
+    mock_lttpr_byte = 0x80U;
+    mock_dfp_phy = 1U;
+    seed_dp_sink(&dev, 0x0800U);
+    assert(dev.dp_sink[11].phy_dpcd == 1U && dev.dp_sink[11].phy_rm == 1U);
+    mock_dp_ctrl_fail_n = 1U;
+    mock_dp_ctrl_retry_ms = 0U;
+    assert(kms_train_dp_link_gsp(&dev, 0x0800U, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                 &m_27gl850, 568720000ULL, false, false, &plan));
+    {
+        u32 ctrl_n = 0U;
+        bool saw_fb_t1 = false, saw_t0 = false;
+        for (u32 i = 0U; i < log_n; i++) {
+            if (log_ev[i].cmd != NV0073_CMD_DP_CTRL)
+                continue;
+            ctrl_n++;
+            if ((log_ev[i].arg0 & NV0073_DP_CMD_FALLBACK_CONFIG) != 0U &&
+                (log_ev[i].arg1 & 0x00780000U) == 0x00080000U)
+                saw_fb_t1 = true;
+            if ((log_ev[i].arg0 & NV0073_DP_CMD_FALLBACK_CONFIG) == 0U &&
+                (log_ev[i].arg1 & 0x00780000U) == 0U)
+                saw_t0 = true;
+        }
+        assert(ctrl_n == 3U && saw_fb_t1 && saw_t0);
+    }
+
     /* 24. retryTimeMs: two refused DP_CTRL calls, two sleeps, then success. No fallback. */
     reset_mock();
     reset_dev_masks(&dev);
@@ -2226,6 +2285,8 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
             extract_function(source, "static void kms_dp_sink_make_fake("),
+            extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
+            extract_function(source, "static u32 kms_dp_sink_begin_obs("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
@@ -3045,6 +3106,9 @@ int main(void) {{
             or line.startswith("#define NV0073_CMD_SPECIFIC_GET_")
             or line.startswith("#define NV_KMS_H_DISP_COMMON ")
         )
+        bump_fn = extract_function(
+            source, "static u32 kms_dp_sink_bump_obs_locked("
+        )
         mark_fn = extract_function(
             source, "static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,\n\t\t\t\t    u32 fec_bits, u32 fec_ready_bits)\n{"
         )
@@ -3073,6 +3137,8 @@ typedef uint64_t u64;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define msleep(ms) ((void)(ms))
+#define NV_RS_KMS_MAX_HEADS 4U
+#define pr_warn(...) ((void)0)
 
 {nv0073_macros}
 #define NV_RS_KMS_CONN_DP                   1U
@@ -3105,7 +3171,14 @@ struct nv_rs_kms_device {{
     u32 dp_dpy_mask;
     u32 dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
+    u32 dp_sink_gen[32];
     pthread_mutex_t conn_probe_lock;
+    pthread_mutex_t commit_lock;
+    struct {{
+        bool hw_active;
+        bool hw_detach_pending;
+        bool hw_disable_cleanup_pending;
+    }} heads[4];
 }};
 
 static pthread_mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3136,6 +3209,7 @@ static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
 }}
 
+{bump_fn}
 {mark_fn}
 {pending_locked_fn}
 {pending_fn}
@@ -3150,11 +3224,12 @@ static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev)
     return true;
 }}
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-					 bool connected)
+					 bool connected, u32 gen)
 {{
     (void)dev;
     (void)dpy_id;
     (void)connected;
+    (void)gen;
 }}
 
 static struct nv_rs_kms_device *active_dev;
@@ -3230,6 +3305,7 @@ int main(void) {{
 
     memset(&dev, 0, sizeof(dev));
     pthread_mutex_init(&dev.conn_probe_lock, NULL);
+    pthread_mutex_init(&dev.commit_lock, NULL);
     dev.h_client = 0xc1d00000U;
     dev.rm_disp_ready = true;
     dev.num_heads = 4U;
@@ -3484,6 +3560,7 @@ struct nv_rs_kms_device {{
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, dsc_pending_power_off_mask;
+    u32 dp_dpy_mask;
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;
@@ -3840,6 +3917,17 @@ int main(void) {{
             assert(pwr_set_calls == 3U && pwr_set_last_dpy == 0x0800U && pwr_set_last_on);
             assert(live30->dsc_pending_power_off_mask == 0U);
             assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0U); /* Cleared when DSC == 0! */
+
+            /* Explicit DPMS on a DP sink is unsupported and must not cancel pending OFF. */
+            live30->dp_dpy_mask = 0x0800U;
+            live30->dsc_pending_power_off_mask = 0x0800U;
+            live30->heads[0].hw_pending_cleanup_dpy_mask = 0x0800U;
+            pwr_set_calls = 0U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EOPNOTSUPP);
+            assert(pwr_set_calls == 0U);
+            assert(live30->dsc_pending_power_off_mask == 0x0800U);
+            assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
+            live30->dp_dpy_mask = 0U;
         }}
 
         mock_pause_free_client = 0U;
@@ -4013,12 +4101,20 @@ static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr
 static u32 pwr_off_dpy_log[16];
 static u32 pwr_off_log_n = 0;
 
+struct nv_rs_kms_dp_sink {{ u32 unused; }};
+static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
+                             struct nv_rs_kms_dp_sink *out) {{
+    (void)dev; (void)dpy_id;
+    if (out)
+        memset(out, 0, sizeof(*out));
+}}
 static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
                                     u32 connector_type, u32 sor_index,
                                         const struct nv_rs_kms_mode_timings *mode,
+                                        const struct nv_rs_kms_dp_sink *sink,
                                         bool is_10bpc) {{
         u64 pclk_hz;
-        (void)dpy_id; (void)connector_type; (void)sor_index; (void)is_10bpc;
+        (void)dpy_id; (void)connector_type; (void)sor_index; (void)sink; (void)is_10bpc;
     if (!dev || !mode || mode->pixel_clock_khz == 0U ||
         mode->hdisplay == 0U || mode->vdisplay == 0U)
         return -EINVAL;
@@ -4440,6 +4536,8 @@ int main(void) {{
             extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
             extract_function(source, "static void kms_dp_sink_make_fake("),
+            extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
+            extract_function(source, "static u32 kms_dp_sink_begin_obs("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
@@ -4496,6 +4594,8 @@ struct nv_rs_kms_device {{
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
+    u32 dp_sink_gen[32];
+    int conn_probe_lock;
 }};
 
 static u32 mock_cap_rate = 4U; /* HBR3 */
@@ -4622,12 +4722,18 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 size) {{
 {funcs_code}
 
 static void seed_sink(struct nv_rs_kms_device *dev) {{
-    kms_dp_refresh_sink_caps_gsp(dev, 0x2000U, true);
+    u32 gen = kms_dp_sink_begin_obs(dev, 0x2000U);
+
+    kms_dp_refresh_sink_caps_gsp(dev, 0x2000U, true, gen);
 }}
 static int validate_cached(struct nv_rs_kms_device *dev, u32 dpy, u32 ct, u32 sor,
                            const struct nv_rs_kms_mode_timings *mode, bool bpc) {{
+    struct nv_rs_kms_dp_sink sink;
     u32 before = mock_aux_calls;
-    int rc = kms_validate_mode_locked(dev, dpy, ct, sor, mode, bpc);
+    int rc;
+
+    kms_dp_sink_load(dev, dpy, &sink);
+    rc = kms_validate_mode_locked(dev, dpy, ct, sor, mode, &sink, bpc);
     assert(mock_aux_calls == before);
     return rc;
 }}

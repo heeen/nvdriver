@@ -940,6 +940,9 @@ struct nv_rs_kms_device {
 	/* Per-display sink caps. Refreshed on probe and hotplug; atomic_check
 	 * and link training read this and do not issue AUX. */
 	struct nv_rs_kms_dp_sink dp_sink[32];
+	/* Observation generation from the connection sample. A later sample
+	 * bumps this under conn_probe_lock; a store with an older gen is dropped. */
+	u32 dp_sink_gen[32];
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
@@ -1271,7 +1274,9 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask);
 
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-					   bool connected);
+					   bool connected, u32 gen);
+static u32 kms_dp_sink_bump_obs_locked(struct nv_rs_kms_device *dev, u32 bit);
+static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id);
 static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev);
 
 static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
@@ -1292,12 +1297,14 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 		mutex_unlock(&dev->conn_probe_lock);
 		for (bit = 0; bit < 32U; bit++) {
 			u32 id = 1U << bit;
+			u32 gen;
 
 			if ((dpy_mask & id) == 0U)
 				continue;
 			if (dp_mask != 0U && (dp_mask & id) == 0U)
 				continue;
-			kms_dp_refresh_sink_caps_gsp(dev, id, true);
+			gen = kms_dp_sink_begin_obs(dev, id);
+			kms_dp_refresh_sink_caps_gsp(dev, id, true, gen);
 		}
 	}
 	nv_rs_modeset_broadcast_hotplug_event(dev->gpu_id, dpy_mask);
@@ -3086,7 +3093,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	u32 count = 0;
 	u32 head_mask;
 	u32 bit, dp_mask = 0;
+	u32 sink_obs_gen[32];
 	bool probe_ok = false;
+
+	memset(sink_obs_gen, 0, sizeof(sink_obs_gen));
 
 	if (!dev || !out_conns || !out_count || max_conns == 0)
 		return -EINVAL;
@@ -3164,6 +3174,17 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 						}
 					}
 					mutex_unlock(&nv_rs_kms_lock);
+					/* Generation follows sample order so a later refresh
+					 * cannot publish an older connected_mask. The lock is
+					 * already held, so this cannot call begin_obs. */
+					for (bit = 0; bit < 32U; bit++) {
+						u32 id = 1U << bit;
+
+						if ((supported_mask & id) == 0U)
+							continue;
+						sink_obs_gen[bit] =
+							kms_dp_sink_bump_obs_locked(dev, bit);
+					}
 					mutex_unlock(&dev->conn_probe_lock);
 					break;
 				}
@@ -3238,13 +3259,34 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	if (probe_ok && dev->rm_disp_ready && dp_mask != 0U) {
 		u32 id;
 
-		if (dp_manual_at_init)
-			kms_enable_dp_manual_mode_gsp(dev);
+		if (dp_manual_at_init) {
+			u32 h;
+			bool heads_busy = false;
+
+			/* Latch under commit_lock so an SST commit cannot skip
+			 * DP_CONFIG_STREAM and then lose RM auto-watermarks.
+			 * Heads already attached in automatic mode keep that mode. */
+			mutex_lock(&dev->commit_lock);
+			for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
+				if (dev->heads[h].hw_active ||
+				    dev->heads[h].hw_detach_pending ||
+				    dev->heads[h].hw_disable_cleanup_pending) {
+					heads_busy = true;
+					break;
+				}
+			}
+			if (!heads_busy)
+				(void)kms_enable_dp_manual_mode_gsp(dev);
+			else
+				pr_warn("nvidia_rs_modeset: skip SET_MANUAL_DISPLAYPORT at probe; a head is already attached in automatic DP\n");
+			mutex_unlock(&dev->commit_lock);
+		}
 		for (bit = 0; bit < 32U; bit++) {
 			id = 1U << bit;
 			if (dp_mask & id)
 				kms_dp_refresh_sink_caps_gsp(dev, id,
-							     (connected_mask & id) != 0U);
+							     (connected_mask & id) != 0U,
+							     sink_obs_gen[bit]);
 		}
 	}
 
@@ -4992,8 +5034,8 @@ static void kms_dp_log_caps(u32 dpy_id, u8 aux_rd, bool ext_block,
 	last_ns = now ? now : 1ULL;
 	pr_info("nvidia_rs_modeset: dpy 0x%x DPCD caps: 0x000e=0x%02x ext_block=%s base 0x%02x/0x%02x%s ext 0x%02x/0x%02x%s -> bw 0x%02x lanes %u %s\n",
 		dpy_id, aux_rd, ext_block ? "read" : "skipped",
-		base_bw, base_lanes, base_ok ? "" : " (read failed)",
-		ext_bw, ext_lanes, ext_ok ? "" : " (read failed)",
+		base_bw, base_lanes, base_ok ? "" : (ext_block ? " (skipped)" : " (read failed)"),
+		ext_bw, ext_lanes, ext_ok ? "" : (ext_block ? " (read failed)" : " (skipped)"),
 		bw, lanes, live ? "live" : "fake");
 }
 
@@ -5018,16 +5060,47 @@ static void kms_dp_sink_make_fake(struct nv_rs_kms_dp_sink *slot)
 	slot->lanes = KMS_DP_FAKE_LANES;
 }
 
+/* Caller holds conn_probe_lock. Generation 0 is reserved so a store can reject
+ * an unset observation. */
+static u32 kms_dp_sink_bump_obs_locked(struct nv_rs_kms_device *dev, u32 bit)
+{
+	dev->dp_sink_gen[bit]++;
+	if (dev->dp_sink_gen[bit] == 0U)
+		dev->dp_sink_gen[bit] = 1U;
+	return dev->dp_sink_gen[bit];
+}
+
+/* Bump the observation generation under conn_probe_lock. Callers that already
+ * sampled connection state under that lock copy the generation out instead. */
+static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+	u32 gen = 0U;
+
+	if (!dev || idx < 0)
+		return 0U;
+	mutex_lock(&dev->conn_probe_lock);
+	gen = kms_dp_sink_bump_obs_locked(dev, (u32)idx);
+	mutex_unlock(&dev->conn_probe_lock);
+	return gen;
+}
+
 static void kms_dp_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
-			      const struct nv_rs_kms_dp_sink *slot)
+			      const struct nv_rs_kms_dp_sink *slot, u32 gen)
 {
 	int idx = kms_dp_sink_index(dpy_id);
 
-	if (!dev || !slot || idx < 0)
+	if (!dev || !slot || idx < 0 || gen == 0U)
 		return;
+	mutex_lock(&dev->conn_probe_lock);
+	if (dev->dp_sink_gen[idx] != gen) {
+		mutex_unlock(&dev->conn_probe_lock);
+		return;
+	}
 	mutex_lock(&nv_rs_dp_sink_lock);
 	dev->dp_sink[idx] = *slot;
 	mutex_unlock(&nv_rs_dp_sink_lock);
+	mutex_unlock(&dev->conn_probe_lock);
 }
 
 static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -5553,10 +5626,10 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 		u32 attempt;
 		u32 data = (bw << 8) | (lanes & 0x1fU) | ((target & 0xfU) << 19);
 		u32 try_cmd = cmd & ~NV0073_DP_CMD_FALLBACK_CONFIG;
+		bool fec_bad = false;
 
 		for (attempt = 0U; attempt < 3U; attempt++) {
 			u32 retry_ms = 0U;
-			bool fec_bad;
 
 			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data,
 					     out_data, err, &retry_ms);
@@ -5569,22 +5642,21 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 				break;
 			msleep(retry_ms);
 		}
-		{
-			bool fec_bad = (try_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
-				       err && (*err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
-
-			if (st == 0U && !fec_bad) {
-				if (!phy || target == 0U)
-					break;
-				target--;
-				continue;
-			}
+		if (st != 0U || fec_bad) {
+			kms_fail(0, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u refused st=0x%x err=0x%x; retrying with fallback",
+				 dpy_id, bw, lanes, st, err ? *err : 0U);
+			try_cmd |= NV0073_DP_CMD_FALLBACK_CONFIG;
+			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data, out_data, err, NULL);
+			fec_bad = (try_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
+				  err && (*err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
+			if (st == 0U && fec_bad)
+				st = 0xffffffffU;
 		}
-		kms_fail(0, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u refused st=0x%x err=0x%x; retrying with fallback",
-			 dpy_id, bw, lanes, st, err ? *err : 0U);
-		try_cmd |= NV0073_DP_CMD_FALLBACK_CONFIG;
-		st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data, out_data, err, NULL);
-		break;
+		if (st != 0U || fec_bad)
+			break;
+		if (!phy || target == 0U)
+			break;
+		target--;
 	}
 	if (notified && !kms_dp_notify_lt_send(dev, dpy_id, false))
 		notified = false;
@@ -5977,6 +6049,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 	 * shortcut: no DPCD 0x600 D0/D3 (DPLib setPanelPowerParams) and no link
 	 * power-down (powerdownLink): in RM's automatic DP mode GSP-RM refuses the
 	 * 0-lane DP_CTRL of powerdownLink (NV_ERR_GENERIC, tried 2026-12-16). */
+	/* Head detach / pending power-off keep this shortcut so a refused
+	 * SET_MONITOR_POWER cannot leave disable at -EBUSY. Explicit DPMS
+	 * does not call this helper for a DP sink. */
 	if (dev->dp_dpy_mask & dpy_id)
 		return 0;
 	memset(params, 0, sizeof(params));
@@ -6357,18 +6432,21 @@ static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *dev, u32 dpy_id
 }
 
 /* Probe and hotplug. Reads 0x000e, then the 16-byte block at 0x2200 when bit 7
- * is set and at 0x0000 otherwise (parseAndReadCaps). A failed read installs
- * populateFakeDpcd's HBR3 x4 and does not keep a previous sink. DSC, FEC, UHBR
- * and LTTPR land in the same slot so atomic_check and training issue no AUX.
- * A failed LTTPR read leaves the DPCD count at 0. A failed DFP_GET_INFO leaves
- * the RM count unknown, so training will not set TRAIN_PHY_REPEATER.
+ * is set and at 0x0000 otherwise (parseAndReadCaps). Diagnostic rate/lane bytes
+ * come from that same block; the unused side is not read on this path.
+ * A failed read installs populateFakeDpcd's HBR3 x4 and does not keep a previous
+ * sink. DSC, FEC, UHBR and LTTPR land in the same slot so atomic_check and
+ * training issue no AUX. A failed LTTPR read leaves the DPCD count at 0. A
+ * failed DFP_GET_INFO leaves the RM count unknown, so training will not set
+ * TRAIN_PHY_REPEATER. A store whose generation is older than the latest
+ * connection observation is dropped.
  * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
  * dpcdOffline, and notifyHPD(false) reads REV before faking. */
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-					 bool connected)
+					 bool connected, u32 gen)
 {
 	struct nv_rs_kms_dp_sink slot;
-	u8 aux_rd = 0U, base[2] = { 0U, 0U }, ext[2] = { 0U, 0U }, block[16];
+	u8 aux_rd = 0U, block[16];
 	u8 lttpr[3];
 	bool base_ok = false, ext_ok = false, block_ok = false, ext_block = false;
 	u32 bw, lanes;
@@ -6377,7 +6455,7 @@ static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_i
 	if (!dev || !dev->h_client || dpy_id == 0U || !connected) {
 		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
-		kms_dp_sink_store(dev, dpy_id, &slot);
+		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
 
@@ -6385,40 +6463,35 @@ static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_i
 				     &aux_rd, 1U, false)) {
 		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
-		kms_dp_sink_store(dev, dpy_id, &slot);
+		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
 	slot.aux_rd = aux_rd;
 	ext_block = kms_dp_ext_block_present(aux_rd);
-	base_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAX_LINK_RATE,
-					  base, 2U, false);
-	ext_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_EXTENDED_MAX_LINK_RATE,
-					 ext, 2U, false);
 	memset(block, 0, sizeof(block));
 	block_ok = kms_dp_aux_transfer_gsp(dev, dpy_id,
 					   ext_block ? NV_DPCD14_EXTENDED_REV : NV_DPCD_REV,
 					   block, sizeof(block), false);
-	slot.base_bw = base[0];
-	slot.base_lanes = base[1];
-	slot.base_ok = base_ok ? 1U : 0U;
-	slot.ext_bw = ext[0];
-	slot.ext_lanes = ext[1];
-	slot.ext_ok = ext_ok ? 1U : 0U;
+	if (block_ok && ext_block) {
+		slot.ext_bw = block[1];
+		slot.ext_lanes = block[2];
+		slot.ext_ok = 1U;
+		ext_ok = true;
+	} else if (block_ok) {
+		slot.base_bw = block[1];
+		slot.base_lanes = block[2];
+		slot.base_ok = 1U;
+		base_ok = true;
+	}
 	slot.ext_block = ext_block ? 1U : 0U;
 	if (!block_ok) {
-		kms_dp_log_caps(dpy_id, aux_rd, ext_block, base[0], base[1], base_ok,
-				ext[0], ext[1], ext_ok,
+		kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
+				base_ok, slot.ext_bw, slot.ext_lanes, ext_ok,
 				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
 		kms_dp_sink_make_fake(&slot);
 		slot.aux_rd = aux_rd;
-		slot.base_bw = base[0];
-		slot.base_lanes = base[1];
-		slot.base_ok = base_ok ? 1U : 0U;
-		slot.ext_bw = ext[0];
-		slot.ext_lanes = ext[1];
-		slot.ext_ok = ext_ok ? 1U : 0U;
 		slot.ext_block = ext_block ? 1U : 0U;
-		kms_dp_sink_store(dev, dpy_id, &slot);
+		kms_dp_sink_store(dev, dpy_id, &slot, gen);
 		return;
 	}
 
@@ -6468,9 +6541,9 @@ static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_i
 			slot.phy_rm_ok = 1U;
 		}
 	}
-	kms_dp_log_caps(dpy_id, aux_rd, ext_block, base[0], base[1], base_ok,
-			ext[0], ext[1], ext_ok, bw, lanes, true);
-	kms_dp_sink_store(dev, dpy_id, &slot);
+	kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
+			base_ok, slot.ext_bw, slot.ext_lanes, ext_ok, bw, lanes, true);
+	kms_dp_sink_store(dev, dpy_id, &slot, gen);
 }
 
 /* Side-effect-free mode validation shared between DRM mode_valid / atomic_check
@@ -6483,6 +6556,7 @@ static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_i
 static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 connector_type, u32 sor_index,
 				    const struct nv_rs_kms_mode_timings *mode,
+				    const struct nv_rs_kms_dp_sink *sink,
 				    bool is_10bpc)
 {
 	u64 pclk_hz, tmds_hz, req_bps, req_mbps;
@@ -6492,7 +6566,6 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	bool sor_caps_ok[4];
 	u32 sor_max_bw[4], sor_dp_vers[4], sor_uhbr_mask[4];
 	u32 sink_max_bw = 0U, sink_max_lanes = 0U, eff_max_lanes = 4U;
-	struct nv_rs_kms_dp_sink sink;
 	bool legacy_fallback;
 	u8 dpcd_60[NV_DPCD14_DSC_CAPS_LEN];
 	u8 fec_cap = 0U;
@@ -6520,10 +6593,12 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (sor_proto != NVDISP_SOR_PROTO_DP_A && sor_proto != NVDISP_SOR_PROTO_DP_B)
 		return 0;
 
-	/* No AUX. Probe and hotplug filled the slot; empty is the fake ceiling. */
-	kms_dp_sink_load(dev, dpy_id, &sink);
-	sink_max_bw = sink.bw;
-	sink_max_lanes = sink.lanes;
+	/* No AUX. Probe and hotplug filled the slot; empty is the fake ceiling.
+	 * The caller supplies one snapshot so a 10-to-8 bpc retry cannot mix slots. */
+	if (!sink)
+		return -EINVAL;
+	sink_max_bw = sink->bw;
+	sink_max_lanes = sink->lanes;
 	eff_max_lanes = sink_max_lanes;
 	legacy_fallback = false;
 	req_bps = pclk_hz * (is_10bpc ? 30ULL : 24ULL);
@@ -6595,8 +6670,8 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			kms_dp14_uncomp_cap_mbps(eff_max_bw, eff_max_lanes) * 1000000ULL;
 
 		if (!dev->dp_manual_enabled && dev->dp_uhbr_capable) {
-			u32 sink_uhbr = (sink.state == KMS_DP_SINK_LIVE && sink.uhbr_known) ?
-				sink.uhbr_mask : 0U;
+			u32 sink_uhbr = (sink->state == KMS_DP_SINK_LIVE && sink->uhbr_known) ?
+				sink->uhbr_mask : 0U;
 			u32 eff_uhbr_mask = sor_uhbr_mask[sor] & sink_uhbr;
 
 			if (((sor_dp_vers[sor] & 0x4U) &&
@@ -6618,13 +6693,13 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			continue;
 		}
 
-		if (sink.state == KMS_DP_SINK_LIVE && sink.dsc_ok) {
-			memcpy(dpcd_60, sink.dsc, sizeof(dpcd_60));
-			fec_cap = sink.fec_cap;
+		if (sink->state == KMS_DP_SINK_LIVE && sink->dsc_ok) {
+			memcpy(dpcd_60, sink->dsc, sizeof(dpcd_60));
+			fec_cap = sink->fec_cap;
 		} else {
 			fec_cap = 0U;
 		}
-		if (sink.state != KMS_DP_SINK_LIVE || !sink.dsc_ok) {
+		if (sink->state != KMS_DP_SINK_LIVE || !sink->dsc_ok) {
 			if (!dev->dp_manual_enabled && req_bps <= nominal_uncomp_bps) {
 				rc = 0;
 				break;
@@ -6670,7 +6745,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (rc == -EINVAL && !is_10bpc)
 		kms_fail(0, "dpy 0x%x: no SOR carries %ux%u pclk %llu at 8 bpc (%llu Mbps, sink bw 0x%x lanes %u, state %u, manual %d)",
 			 dpy_id, mode->hdisplay, mode->vdisplay, pclk_hz,
-			 req_mbps, sink_max_bw, sink_max_lanes, sink.state,
+			 req_mbps, sink_max_bw, sink_max_lanes, sink ? sink->state : 0U,
 			 dev->dp_manual_enabled);
 	return rc;
 }
@@ -6684,11 +6759,17 @@ static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *dev, u32 dpy_
 					  u32 fb_format, bool *out_10bpc)
 {
 	bool is_10bpc = nvdisp_fourcc_is_10bpc(fb_format);
-	int rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode, is_10bpc);
+	struct nv_rs_kms_dp_sink sink;
+	int rc;
+
+	kms_dp_sink_load(dev, dpy_id, &sink);
+	rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode,
+				      &sink, is_10bpc);
 
 	if (rc == -EINVAL && is_10bpc) {
 		is_10bpc = false;
-		rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode, false);
+		rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode,
+					      &sink, false);
 	}
 	if (rc == 0 && out_10bpc)
 		*out_10bpc = is_10bpc;
@@ -11150,11 +11231,19 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 		/* Serialize DPMS ON/OFF + cancellation with kms_hw_commit_head()
 		 * pending power-off cleanups (lock order: owner -> f->lock -> commit_lock -> kms_lock). */
 		mutex_lock(&kms_dev->commit_lock);
-		rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
-		if (rc == 0 && req.value == 0) {
-			mutex_lock(&nv_rs_kms_lock);
-			kms_dp_cancel_pending_power_off_locked(kms_dev, req.dpy_id);
-			mutex_unlock(&nv_rs_kms_lock);
+		/* Explicit DPMS on a DP sink is not SET_MONITOR_POWER and this
+		 * driver does not yet apply DPLib D0/D3. Leave the attribute and
+		 * any pending OFF work unchanged. Head detach still uses the
+		 * shortcut inside kms_set_monitor_power_gsp. */
+		if (kms_dev->dp_dpy_mask & req.dpy_id)
+			rc = -EOPNOTSUPP;
+		else {
+			rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
+			if (rc == 0 && req.value == 0) {
+				mutex_lock(&nv_rs_kms_lock);
+				kms_dp_cancel_pending_power_off_locked(kms_dev, req.dpy_id);
+				mutex_unlock(&nv_rs_kms_lock);
+			}
 		}
 		mutex_unlock(&kms_dev->commit_lock);
 		mutex_unlock(&f->lock);
