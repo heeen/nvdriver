@@ -1832,6 +1832,7 @@ struct drm_crtc_state {
     bool color_mgmt_changed;
     struct drm_property_blob *degamma_lut;
     struct drm_property_blob *gamma_lut;
+    struct drm_property_blob *ctm;
     struct drm_display_mode adjusted_mode;
 };
 static int drm_color_lut_size(const struct drm_property_blob *blob) {
@@ -1851,6 +1852,7 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_kms_gpu_caps {
     u8  display_present;
     u32 core_channel_class;
+    u8  color_ready;
 };
 struct nv_rs_kms_connector_info {
     u32 dpy_id, type, sor_index;
@@ -2741,6 +2743,7 @@ int main(void) {{
         retain_masks_fn = extract_function(source, "static void kms_dp_retain_masks_locked(")
         retain_fn = extract_function(source, "static void kms_dp_retain_pending_cleanups(")
         close_fn = close_device(source)
+        release_fn = extract_function(source, "static void kms_release_device_mem_list(")
         harness = f"""
 #include <assert.h>
 #include <stdbool.h>
@@ -2794,6 +2797,7 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
 struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_memory {{ int dummy; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
@@ -2958,6 +2962,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_masks_fn}
 {retain_fn}
 {close_dependencies(source)}
+{release_fn}
 {close_fn}
 
 static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
@@ -3434,6 +3439,7 @@ int main(void) {{
         has_closing_fn = extract_function(source, "static bool kms_has_closing_device(")
         open_fn = extract_function(source, "static int kms_open_device(")
         close_fn = close_device(source)
+        release_fn = extract_function(source, "static void kms_release_device_mem_list(")
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them), up to
         # kms_gpu_removing_locked: kms_dev_removing_locked after it has no caller here (-Wunused-function)
@@ -3540,6 +3546,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_mem_list;
 }};
+struct nv_rs_kms_memory {{ int dummy; }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
     u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class;
@@ -3778,6 +3785,7 @@ static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu, u32 client, u32 cls, u32 he
         assert(cls == 0xc67dU);
     return 0;
 }}
+{release_fn}
 {close_fn}
 {open_fn}
 {set_dpy_attr_fn}
@@ -4238,6 +4246,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_kms_head_state {{
     u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_off_unconfirmed;
+    u32 head;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
@@ -4245,7 +4254,8 @@ struct nv_rs_kms_head_state {{
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings mode, hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
-    bool olut_dirty, csc_custom;
+    u8 lut_slot, lut_next;
+    bool lut_pending, olut_dirty, csc_custom;
 }};
 struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
@@ -4405,9 +4415,9 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
     return true;
 }}
-static void kms_set_head_color(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs,
-                               const struct nv_rs_kms_head_commit *c) {{
-    (void)d; (void)hs; (void)c;
+static int kms_prepare_head_color(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs,
+                                 const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)h; (void)hs; (void)c; return 0;
 }}
 static int kms_lut_family(const struct nv_rs_kms_device *d) {{
     return d->caps.window_channel_class >= 0xc57eU ? 1 : 0;

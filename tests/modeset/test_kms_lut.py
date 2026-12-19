@@ -3,18 +3,17 @@
 
 - nv_rs_lut_unorm16_to_fp16(c) must equal softfloat f32_to_f16(f32_div(c, 65535.0f)) with
   round-to-nearest-even (stock nvUnormToFp16, used by nvEvoFillLUTSurfaceC5 for DEGAMMA_LUT).
-  numpy's float32 division and float32 -> float16 cast are IEEE round-to-nearest-even, so they
-  are the oracle, for all 65536 inputs.
+  The oracle is IEEE float32 division followed by a float16 cast, for all 65536 inputs.
 - nv_rs_lut_unorm10_to_fp16(i) must equal float16(i / 1024) for i < 1024 (nvUnorm10ToFp16).
 - nv_rs_lut_unorm16_to_evo14(v) must equal stock ColorToLUTEntry / GammaToEvo (written out below).
 - nv_rs_lut_ctm_to_csc(v) must equal stock nvidia-drm ctm_val_to_csc_val (written out below).
 """
+import array
+import struct
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-
-import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = ROOT / "kernel-open/nvidia-modeset/nv_rs_kms_lut.h"
@@ -48,6 +47,14 @@ int main(void) {
 """
 
 
+def f32(x):
+    return array.array("f", [x])[0]
+
+
+def fp16_bits(x):
+    return struct.unpack("<H", struct.pack("<e", f32(x)))[0]
+
+
 def stock_ctm_val_to_csc_val(v):
     sign = v & (1 << 63)
     magnitude = v & ~(1 << 63)
@@ -71,14 +78,13 @@ class KmsLut(unittest.TestCase):
         cls.ctm = vals[2 * 65536 + 1024:]
 
     def test_unorm16_to_fp16_matches_ieee(self):
-        c = np.arange(65536, dtype=np.float32)
-        want = (c / np.float32(65535.0)).astype(np.float16).view(np.uint16)
-        bad = [i for i in range(65536) if self.u16[i] != int(want[i])]
+        denom = f32(65535.0)
+        bad = [i for i in range(65536) if self.u16[i] != fp16_bits(f32(i) / denom)]
         self.assertEqual(bad[:10], [], f"{len(bad)} mismatches")
 
     def test_unorm10_to_fp16_matches_ieee(self):
-        want = (np.arange(1024, dtype=np.float32) / np.float32(1024.0)).astype(np.float16).view(np.uint16)
-        self.assertEqual(self.u10, [int(x) for x in want])
+        denom = f32(1024.0)
+        self.assertEqual(self.u10, [fp16_bits(f32(i) / denom) for i in range(1024)])
 
     def test_unorm16_to_evo14_matches_stock(self):
         # stock: NvU16 val14bit = val >> 2; return (val14bit & ~7) + 24576;

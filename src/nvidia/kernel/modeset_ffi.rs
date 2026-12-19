@@ -1163,6 +1163,8 @@ pub struct NvRsKmsGpuCaps {
     pub bar1_phys: u64,
     pub bar1_size: u64,
     pub os_device_ptr: usize,
+    /// Modeset overlay: LUT backing can apply DRM colour state. RM query leaves this 0.
+    pub color_ready: u8,
 }
 
 #[inline(always)]
@@ -1185,6 +1187,8 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
     gpu_id: u32,
     out: *mut NvRsKmsGpuCaps,
 ) -> i32 {
+    // SAFETY: `out` is a live `NvRsKmsGpuCaps` from the modeset ioctl path; the registry
+    // lock serializes the GPU lookup and the struct write.
     unsafe {
         if out.is_null() {
             return -22;
@@ -1252,6 +1256,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
             bar1_phys: bar1,
             bar1_size,
             os_device_ptr: info.os_device_ptr,
+            color_ready: 0,
         };
         0
     }
