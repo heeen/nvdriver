@@ -33,7 +33,12 @@ typedef int64_t s64;
 #define pr_info(...) ((void)0)
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
-#define kms_fail(rc, fmt, ...) ({ (void)(fmt); (rc); })
+static inline int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
+{
+    (void)fmt;
+    return rc;
+}
+#define kms_fail(rc, fmt, ...) nv_rs_test_kms_fail((rc), (fmt), ##__VA_ARGS__)
 #define msleep(ms) (sleep_calls++, last_sleep_ms = (ms))
 
 extern int nv_rs_modeset_calc_dp_sst_watermark(const u8 *dp_caps_raw, u32 dp_caps_len,
@@ -3614,7 +3619,11 @@ typedef int32_t s32;
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
 #define pr_info(...) ((void)0)
-#define kms_fail(rc, fmt, ...) ({{ (void)(fmt); (rc); }})
+static inline int nv_rs_test_kms_fail(int rc, const char *fmt, ...) {{
+    (void)fmt;
+    return rc;
+}}
+#define kms_fail(rc, fmt, ...) nv_rs_test_kms_fail((rc), (fmt), ##__VA_ARGS__)
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
@@ -4110,7 +4119,11 @@ typedef uint64_t u64;
 #define U32_MAX 0xffffffffU
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
-#define kms_fail(rc, fmt, ...) ({{ (void)(fmt); (rc); }})
+static inline int nv_rs_test_kms_fail(int rc, const char *fmt, ...) {{
+    (void)fmt;
+    return rc;
+}}
+#define kms_fail(rc, fmt, ...) nv_rs_test_kms_fail((rc), (fmt), ##__VA_ARGS__)
 #define GFP_KERNEL 0
 /* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U
