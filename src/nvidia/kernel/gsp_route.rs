@@ -136,8 +136,8 @@ fn post_os_file_data(
 /// `_kgspRpcRCTriggered`: from 615.71.09 CPU-RM writes the error notifier of each queued RC's channel and wakes the
 /// events of its error context DMA, oldest first. Then, in every release, `krcErrorSendEventNotificationsCtxDma`
 /// wakes those events (again, from 615.71.09); from 615.71.09 a channel without an error context DMA gets its own RC
-/// event instead (`kchannelNotifyEvent(rcNotifierIndex)`). After the last record the `ECC_NOTIFIER_WRITE_ACK`s owed
-/// are sent.
+/// event instead (`kchannelNotifyEvent(rcNotifierIndex)`). An `ECC_NOTIFIER_WRITE_ACK` GSP-RM asked for is sent
+/// once the records before the request are done.
 /// A record whose write found the notifier memory busy stays at the
 /// head for a later pass, with the TSG members it finished (they are not written or notified again) and a listener
 /// failure of theirs; any other status completes it (traced: the record names no channel nvidia_rs holds, or a
@@ -154,6 +154,10 @@ fn deliver_rcs<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
 ) -> bool {
     while let Some(mut rc) = g.peek_rc_notify() {
+        if rc.ack {
+            g.pop_rc_notify();
+            continue;
+        }
         let cpu_writes = rc.cpu_writes;
         let st = objs::rc_notify_channels(
             g,
@@ -182,6 +186,7 @@ fn deliver_rcs<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
                 );
             }
             g.keep_rc_notify(rc);
+            g.flush_ecc_ack();
             schedule_events_later();
             return !hold;
         }
@@ -17341,12 +17346,20 @@ mod tests {
     }
 
     /// Channels A (ChID 7) and B (ChID 8) of one TSG with error context DMAs, C (ChID 9) of the same TSG with a memory
-    /// notifier only; a wake-only event on each context DMA and on channel C. The files posted for each `(chid, scope)`
-    /// record and the notifier words written, then the acks sent for two fast-path requests raised after the records.
-    fn deliver_test_rcs(cpu_writes: bool, records: &[(u32, u32)]) -> (std::vec::Vec<u64>, u32, u32) {
+    /// notifier only; a wake-only event on each context DMA and on channel C. Delivers `(chid, scope)` records, or
+    /// [`ACK`] for a fast-path request. With `busy` = `(n, chid)` the `n`th notifier write finds its memory busy, and
+    /// channel `chid` is retired before the retry. The files posted and the acks sent in each pass, then the notifiers
+    /// written.
+    #[allow(clippy::type_complexity)]
+    fn deliver_test_rcs(
+        cpu_writes: bool,
+        records: &[(u32, u32)],
+        busy: Option<(u32, u32)>,
+    ) -> (std::vec::Vec<(std::vec::Vec<u64>, u32)>, u32) {
         use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT, FLAG_WITHOUT_EVENT_DATA};
         unsafe extern "C" {
             fn nv_rs_test_take_kernel_writes(last_info32: *mut u32) -> u32;
+            fn nv_rs_test_kernel_write_busy(nth: u32);
         }
         let (gpu, client) = (1u32, 0xc1d0_0001u32);
         let mut node = Node::new();
@@ -17375,48 +17388,78 @@ mod tests {
         let _ = take_posted_files();
         let mut info32 = 0u32;
         unsafe { nv_rs_test_take_kernel_writes(&mut info32) };
-        let mut posted = std::vec::Vec::new();
-        let acks = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
-            let before = gsp.test_cmdq_writes();
+        unsafe { nv_rs_test_kernel_write_busy(busy.map_or(0, |b| b.0)) };
+        let mut passes = std::vec::Vec::new();
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
             for &(chid, scope) in records {
-                gsp.test_push_rc(chid, scope, cpu_writes);
+                if (chid, scope) == ACK {
+                    gsp.test_owe_acks(1);
+                } else {
+                    gsp.test_push_rc(chid, scope, cpu_writes);
+                }
             }
-            gsp.test_owe_acks(2);
+            let mut sent = gsp.test_cmdq_writes();
             // the RCs before the requests are not delivered yet
             gsp.flush_async();
-            assert_eq!(gsp.test_cmdq_writes(), before);
-            ga10x::with_test_control_gpu(gpu, gsp, || {
-                let g = ga10x::get(gpu).unwrap();
-                g.test_report_engine(1);
-                for (slot, chid) in [(0usize, 7u32), (1, 8), (2, 9)] {
-                    let ctxdma = ctxdmas.get(slot).copied().unwrap_or(0);
-                    g.objs.test_add_chan(slot, client, chid, ctxdma, ids.get(slot).copied().unwrap_or(0));
-                }
-                assert!(deliver_rcs(g, gpu, &node.classes));
-                assert!(!g.has_rc_notify());
-                posted = take_posted_files();
-            });
-            gsp.test_cmdq_writes() - before
+            assert_eq!(gsp.test_cmdq_writes(), sent);
+            for pass in 0..1 + u32::from(busy.is_some()) {
+                let mut posted = std::vec::Vec::new();
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.test_report_engine(1);
+                    for (slot, chid) in [(0usize, 7u32), (1, 8), (2, 9)] {
+                        let ctxdma = ctxdmas.get(slot).copied().unwrap_or(0);
+                        g.objs.test_add_chan(slot, client, chid, ctxdma, ids.get(slot).copied().unwrap_or(0));
+                    }
+                    if let (1, Some((_, gone))) = (pass, busy) {
+                        objs::retire_channels_host(g, client, Some(0xc36f_0000 + gone));
+                    }
+                    let last = pass == u32::from(busy.is_some());
+                    assert_eq!(deliver_rcs(g, gpu, &node.classes), last);
+                    assert_eq!(g.has_rc_notify(), !last);
+                    posted = take_posted_files();
+                });
+                passes.push((posted, gsp.test_cmdq_writes() - sent));
+                sent = gsp.test_cmdq_writes();
+            }
         });
         let writes = unsafe { nv_rs_test_take_kernel_writes(&mut info32) };
         assert!(writes == 0 || info32 == 31);
-        (posted, writes, acks)
+        (passes, writes)
     }
+
+    /// A fast-path request in the records of [`deliver_test_rcs`].
+    const ACK: (u32, u32) = (u32::MAX, u32::MAX);
 
     #[test]
     fn a_580_rc_wakes_the_error_ctxdma_listeners_and_writes_nothing() {
         // ChID 7 alone; the TSG of ChID 8 in list order; ChID 9 has no context DMA and 580 no fallback; no ChID 99
-        let got = deliver_test_rcs(false, &[(7, 0), (8, 1), (9, 0), (99, 0)]);
-        assert_eq!(got, (std::vec![1, 1, 2], 0, 2));
+        let got = deliver_test_rcs(false, &[(7, 0), (8, 1), (9, 0), (99, 0), ACK, ACK], None);
+        assert_eq!(got, (std::vec![(std::vec![1, 1, 2], 2)], 0));
     }
 
     #[test]
     fn a_615_rc_writes_the_notifiers_then_notifies_the_clients() {
+        let one = |rc| deliver_test_rcs(true, &[rc], None);
         // the write wakes the context DMA's listeners, krcErrorNotifyClients wakes them again
-        assert_eq!(deliver_test_rcs(true, &[(7, 0)]), (std::vec![1, 1], 1, 2));
+        assert_eq!(one((7, 0)), (std::vec![(std::vec![1, 1], 0)], 1));
         // a channel without a context DMA gets its own RC event, once
-        assert_eq!(deliver_test_rcs(true, &[(9, 0)]), (std::vec![3], 1, 2));
-        assert_eq!(deliver_test_rcs(true, &[(8, 1)]), (std::vec![1, 2, 1, 2, 3], 3, 2));
+        assert_eq!(one((9, 0)), (std::vec![(std::vec![3], 0)], 1));
+        assert_eq!(one((8, 1)), (std::vec![(std::vec![1, 2, 1, 2, 3], 0)], 3));
+    }
+
+    #[test]
+    fn a_tsg_rc_outlives_its_channel_and_does_not_hold_back_earlier_acks() {
+        // ChID 7's TSG record writes 7, finds 8 busy; 7 is retired; the retry goes on with 8 and 9 and does not reach 7
+        // again. The request before the record is acked in the first pass, the one after it in the second.
+        let got = deliver_test_rcs(true, &[(9, 0), ACK, (7, 1), ACK], Some((3, 7)));
+        assert_eq!(
+            got,
+            (std::vec![(std::vec![3, 1], 1), (std::vec![2, 2, 3], 1)], 4)
+        );
+        // a channel-scope record goes with its channel
+        let got = deliver_test_rcs(true, &[(7, 0), ACK], Some((1, 7)));
+        assert_eq!(got, (std::vec![(std::vec![], 0), (std::vec![], 1)], 0));
     }
 
     #[test]

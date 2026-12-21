@@ -137,12 +137,16 @@ u32 nv_rs_test_last_xid_line(uint8_t *out, u32 len)
 {
     return take_line(last_xid_line, &last_xid_len, out, len);
 }
-/* Error-notifier writes: each succeeds; the test reads back how many words carried info32 (+8) and the last one. */
+/* Error-notifier writes: each succeeds unless nv_rs_test_kernel_write_busy says otherwise; the test reads back how many words carried info32 (+8) and the last one. */
 static u32 kernel_write_info32_count;
 static u32 kernel_write_info32;
+static u32 kernel_write_busy_in; /* the nth such write from now fails with NV_ERR_BUSY_RETRY */
+void nv_rs_test_kernel_write_busy(u32 nth) { kernel_write_busy_in = nth; }
 u32 nv_rs_rmapi_os_kernel_write(u32, u64, u64 offset, const uint8_t *src, size_t len)
 {
     if ((offset & 0xf) == 0 && len >= 12) {
+        if (kernel_write_busy_in && --kernel_write_busy_in == 0)
+            return 3;
         kernel_write_info32 = (u32)src[8] | (u32)src[9] << 8 | (u32)src[10] << 16 | (u32)src[11] << 24;
         kernel_write_info32_count++;
     }

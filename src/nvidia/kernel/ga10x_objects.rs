@@ -1367,14 +1367,34 @@ pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 }
 
 // ---- channel groups, context shares, channels ----
+/// Channel slot `i` is freed or retired: an RC still queued for it must not reach the next channel with its ChID or
+/// instance block. One of TSG scope still reaches the live members of its TSG ([`Ga10xGpu::purge_rc_notify`]).
+fn rc_channel_gone(g: &mut Ga10xGpu, i: usize) {
+    if !g.has_rc_notify() {
+        return;
+    }
+    let c = g.objs.chan[i];
+    let mut sibling = None;
+    let mut prev_seq = 0;
+    while c.tsg != 0
+        && sibling.is_none()
+        && let Some((seq, idx)) = g.objs.next_tsg_member(c.client, c.tsg, prev_seq, u64::MAX)
+    {
+        if idx != i {
+            sibling = Some(g.objs.chan[idx].chid);
+        }
+        prev_seq = seq;
+    }
+    g.purge_rc_notify(c.chid, c.inst, sibling);
+}
+
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let c = g.objs.chan[i];
     // out of UVM's instance table before the instance block can be another channel's
     crate::uvm_r620::channel_gone(g, (u64::from(c.client) << 32) | u64::from(c.handle));
     g.xid_channel_freed(c.chid, c.process);
-    // an RC still queued for this channel names no channel of it any more, and must not reach the next one
-    g.purge_rc_notify(c.chid, c.inst);
+    rc_channel_gone(g, i);
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -1961,7 +1981,7 @@ pub(crate) fn channel_alloc(
     record_channel(g, false);
     // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
     g.xid_channel_allocated(chid);
-    g.purge_rc_notify(chid, inst);
+    g.purge_rc_notify(chid, inst, None);
     // the RCs queued before this channel existed reach no TSG it joins (`alloc_seq` only grows)
     g.limit_rc_notify_members(g.objs.next_chan_seq.saturating_sub(1));
     if user.len() >= l.cid + 4 {
@@ -2863,9 +2883,11 @@ pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Opti
 /// firmware-owned backing resources until `client_free`/`release_all`.
 #[inline(never)]
 pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option<u32>) {
-    for c in &mut g.objs.chan[..g.objs.chan_end] {
+    for i in 0..g.objs.chan_end {
+        let c = &mut g.objs.chan[i];
         if c.handle != 0 && c.client == client && object.is_none_or(|h| c.handle == h) {
             c.host_retired = true;
+            rc_channel_gone(g, i);
         }
     }
 }
@@ -3135,8 +3157,6 @@ pub(crate) fn rc_notify_channels(
     mut on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
     mut on_notify: impl FnMut(&Ga10xGpu, u32, u32, u32, u64) -> u32,
 ) -> u32 {
-    /// `RC_NOTIFIER_SCOPE_TSG` (`RC_NOTIFIER_SCOPE_CHANNEL` is 0).
-    const RC_NOTIFIER_SCOPE_TSG: u32 = 1;
     if rc.gfid != 0 {
         return 0;
     }
@@ -3150,7 +3170,7 @@ pub(crate) fn rc_notify_channels(
     };
     // every channel `write_error_notifiers` writes is of this one's client (a TSG's members are)
     let client = g.objs.chan[c].client;
-    let each_in_tsg = rc.scope == RC_NOTIFIER_SCOPE_TSG;
+    let each_in_tsg = rc.each_in_tsg();
     let mut st = 0;
     if rc.cpu_writes {
         let mut write_err = 0;
@@ -3178,6 +3198,9 @@ pub(crate) fn rc_notify_channels(
         if write_err == ST_BUSY_RETRY {
             return ST_BUSY_RETRY;
         }
+        // Also for a channel without any error notifier, whose own RC event is then not posted either: stock's
+        // krcErrorWriteNotifier_CPU returns memGetByHandleAndDevice's failure for hErrorContext 0, and
+        // _kgspRpcRCTriggered returns on it before krcErrorNotifyClients (615.71.09 kernel_gsp.c:826).
         if write_err != 0 {
             return st;
         }
