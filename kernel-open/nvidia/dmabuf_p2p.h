@@ -28,9 +28,17 @@ struct nv_rs_p2p_page_table {
     struct nv_rs_p2p_page **pages;
 };
 
-/* One physically contiguous piece of exported video memory, as a BAR1 bus address. */
+/* One physically contiguous piece of exported video memory. `bar1_phys` is a BAR1 bus
+ * address for a static export, or the VRAM physical offset while a deferred export is
+ * waiting for its first map. */
 struct nv_rs_dmabuf_extent {
     phys_addr_t bar1_phys;
+    u64 size;
+};
+
+/* Matches the Rust DmabufRange: a BAR1 offset, or a VRAM offset while placement is deferred. */
+struct nv_rs_dmabuf_range {
+    u64 bar1_offset;
     u64 size;
 };
 
@@ -43,6 +51,7 @@ struct nv_rs_dmabuf_pin {
     u64 offset;
     u64 bytes;
     u64 dyn_bar1_cookie;
+    u32 bar1_deferred;
 };
 
 /* Export a single GPU BAR1/VRAM window as a mainline Linux dma-buf for P2PDMA
