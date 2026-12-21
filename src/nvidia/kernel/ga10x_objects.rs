@@ -434,6 +434,25 @@ impl Objects {
         self.chan(client, handle).map(|i| self.chan[i].tsg)
     }
 
+    /// The live TSG member of `(client, tsg)` allocated next after `prev_seq` and at most `limit` (`alloc_seq`), as
+    /// `(alloc_seq, slot)`: from `0` the members come in stock's `pChanList` order (`kfifoChannelListAppend`).
+    fn next_tsg_member(&self, client: u32, tsg: u32, prev_seq: u64, limit: u64) -> Option<(u64, usize)> {
+        let mut next: Option<(u64, usize)> = None;
+        for (i, member) in self.chan[..self.chan_end].iter().enumerate() {
+            if member.handle != 0
+                && !member.host_retired
+                && member.client == client
+                && member.tsg == tsg
+                && member.alloc_seq > prev_seq
+                && member.alloc_seq <= limit
+                && next.is_none_or(|(best_seq, _)| member.alloc_seq < best_seq)
+            {
+                next = Some((member.alloc_seq, i));
+            }
+        }
+        next
+    }
+
     /// The live channel an `RC_TRIGGERED` names: by `chid` (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`,
     /// `kfifoChidMgrGetKernelChannel`), else by its instance block (`kfifoConvertInstToKernelChannel_GM107`: aperture
     /// `INST_BLOCK_APERTURE_VIDEO_MEMORY`, 0 like `NV_MMU_PTE_APERTURE_VIDEO_MEMORY`, where nvidia_rs puts every
@@ -452,6 +471,19 @@ impl Objects {
             .iter()
             .find(|c| c.handle != 0 && c.chid == chid)
             .map(|c| c.process)
+    }
+
+    /// A live channel with a system-memory error notifier in `slot`, in TSG `0xa06c_0001`, for host tests outside this
+    /// module.
+    #[cfg(test)]
+    pub(crate) fn test_add_chan(&mut self, slot: usize, client: u32, chid: u32, err_ctxdma: u32, err_ctxdma_id: u64) {
+        let c = &mut self.chan[slot];
+        (c.client, c.handle, c.chid) = (client, 0xc36f_0000 + chid, chid);
+        (c.parent, c.tsg) = (0xa06c_0001, 0xa06c_0001);
+        (c.err, c.err_mem, c.err_size) = (1, 0x3000 + chid, 64);
+        (c.err_ctxdma, c.err_ctxdma_id) = (err_ctxdma, err_ctxdma_id);
+        c.alloc_seq = 1 + slot as u64;
+        self.note_chan_used(slot);
     }
 
     pub(crate) fn chid_used(&self, i: usize) -> bool {
@@ -3029,25 +3061,7 @@ fn write_error_notifiers(
     if each_in_tsg && ch_tsg != 0 {
         // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
         // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
-        loop {
-            let prev_seq = members.done;
-            let mut next: Option<(u64, usize)> = None;
-            for i in 0..g.objs.chan_end {
-                let member = &g.objs.chan[i];
-                if member.handle != 0
-                    && !member.host_retired
-                    && member.client == ch_client
-                    && member.tsg == ch_tsg
-                    && member.alloc_seq > prev_seq
-                    && member.alloc_seq <= members.limit
-                    && next.is_none_or(|(best_seq, _)| member.alloc_seq < best_seq)
-                {
-                    next = Some((member.alloc_seq, i));
-                }
-            }
-            let Some((seq, idx)) = next else {
-                break;
-            };
+        while let Some((seq, idx)) = g.objs.next_tsg_member(ch_client, ch_tsg, members.done, members.limit) {
             let member = &g.objs.chan[idx];
             // Stock `krcErrorSetNotifier_IMPL` invokes the notifier writer per TSG member,
             // sampling PTIMER independently inside each member's write (`method_notification.c`).
@@ -3101,21 +3115,25 @@ pub(crate) fn set_error_notifier(
     )
 }
 
-/// The CPU-RM half of an `RC_TRIGGERED` (`_kgspRpcRCTriggered`, 615.71.09 and later): for a PF record
+/// The CPU-RM half of an `RC_TRIGGERED` (`_kgspRpcRCTriggered`): for a PF record
 /// (`gfid` 0) whose engine has a CHID manager, the channel is found by `chid` (`RC_CHANNEL_INFO_TYPE_CHANNEL_INFO`) or by its instance block
 /// (`kfifoConvertInstToKernelChannel_GM107`: video-memory aperture, the same `gfid`, the instance block address),
-/// and its error notifier is written (`krcErrorSetNotifier`, scope as the record says). A channel nvidia_rs does not
+/// and from 615.71.09 its error notifier is written (`krcErrorSetNotifier`, scope as the record says); a failed write
+/// ends the record. Then each of the same channels goes to `on_notify` with its client, handle and error context DMA
+/// (`krcErrorSendEventNotificationsCtxDma_FWCLIENT`; 580.178.04, where GSP-RM wrote the notifiers, starts here). The
+/// subdevice event `NV2080_NOTIFIERS_RC_ERROR` that stock posts last is not posted yet. A channel nvidia_rs does not
 /// hold is `NV_ERR_INVALID_CHANNEL`, as stock, and nothing is written. A VF record is not CPU-RM's. `on_write` gets
 /// the channel's client with the error context DMA it wakes. `ST_BUSY_RETRY` when a notifier write found the memory
 /// busy (an overlapping DMA unmap, `nv_rs_rmapi_os_kernel_write`), whatever else failed: the caller applies the
-/// record again later. For a TSG-scope record, `rc.tsg_done` then names the members already written and notified,
-/// and the retry resumes after them, so no listener is notified twice for one RC; `rc.tsg_limit` keeps out members
+/// record again later, and `on_notify` runs only in the pass that finishes the writes. For a TSG-scope record,
+/// `rc.tsg_done` then names the members already written and notified, and the retry resumes after them, so no listener is notified twice for one RC; `rc.tsg_limit` keeps out members
 /// allocated after the record was queued; `rc.notify_err` keeps a listener failure of a finished member, which the
 /// record returns once its writes are done.
-pub(crate) fn rc_set_error_notifier(
+pub(crate) fn rc_notify_channels(
     g: &mut Ga10xGpu,
     rc: &mut crate::ga10x_gsp::RcNotify,
     mut on_write: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
+    mut on_notify: impl FnMut(&Ga10xGpu, u32, u32, u32, u64) -> u32,
 ) -> u32 {
     /// `RC_NOTIFIER_SCOPE_TSG` (`RC_NOTIFIER_SCOPE_CHANNEL` is 0).
     const RC_NOTIFIER_SCOPE_TSG: u32 = 1;
@@ -3132,30 +3150,55 @@ pub(crate) fn rc_set_error_notifier(
     };
     // every channel `write_error_notifiers` writes is of this one's client (a TSG's members are)
     let client = g.objs.chan[c].client;
-    let mut busy = false;
-    let mut members = TsgMembers {
-        done: rc.tsg_done,
-        limit: rc.tsg_limit,
-        notify_err: rc.notify_err,
+    let each_in_tsg = rc.scope == RC_NOTIFIER_SCOPE_TSG;
+    let mut st = 0;
+    if rc.cpu_writes {
+        let mut write_err = 0;
+        let mut members = TsgMembers {
+            done: rc.tsg_done,
+            limit: rc.tsg_limit,
+            notify_err: rc.notify_err,
+        };
+        st = write_error_notifiers(
+            g,
+            c,
+            each_in_tsg,
+            rc.except_type,
+            rc.engine,
+            &mut members,
+            ptimer,
+            |g, ch, rec| {
+                write_err = write_error_notifier_slot0(g, ch, rec);
+                write_err
+            },
+            |g, err_ctxdma, err_ctxdma_id| on_write(g, client, err_ctxdma, err_ctxdma_id),
+        );
+        rc.tsg_done = members.done;
+        rc.notify_err = members.notify_err;
+        if write_err == ST_BUSY_RETRY {
+            return ST_BUSY_RETRY;
+        }
+        if write_err != 0 {
+            return st;
+        }
+    }
+    let mut notify = |ch: &Chan| {
+        let notify_st = on_notify(g, client, ch.handle, ch.err_ctxdma, ch.err_ctxdma_id);
+        if st == 0 {
+            st = notify_st;
+        }
     };
-    let st = write_error_notifiers(
-        g,
-        c,
-        rc.scope == RC_NOTIFIER_SCOPE_TSG,
-        rc.except_type,
-        rc.engine,
-        &mut members,
-        ptimer,
-        |g, ch, rec| {
-            let st = write_error_notifier_slot0(g, ch, rec);
-            busy |= st == ST_BUSY_RETRY;
-            st
-        },
-        |g, err_ctxdma, err_ctxdma_id| on_write(g, client, err_ctxdma, err_ctxdma_id),
-    );
-    rc.tsg_done = members.done;
-    rc.notify_err = members.notify_err;
-    if busy { ST_BUSY_RETRY } else { st }
+    let tsg = g.objs.chan[c].tsg;
+    if each_in_tsg && tsg != 0 {
+        let mut prev_seq = 0;
+        while let Some((seq, idx)) = g.objs.next_tsg_member(client, tsg, prev_seq, rc.tsg_limit) {
+            notify(&g.objs.chan[idx]);
+            prev_seq = seq;
+        }
+    } else {
+        notify(&g.objs.chan[c]);
+    }
+    st
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID

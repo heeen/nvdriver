@@ -137,6 +137,24 @@ u32 nv_rs_test_last_xid_line(uint8_t *out, u32 len)
 {
     return take_line(last_xid_line, &last_xid_len, out, len);
 }
+/* Error-notifier writes: each succeeds; the test reads back how many words carried info32 (+8) and the last one. */
+static u32 kernel_write_info32_count;
+static u32 kernel_write_info32;
+u32 nv_rs_rmapi_os_kernel_write(u32, u64, u64 offset, const uint8_t *src, size_t len)
+{
+    if ((offset & 0xf) == 0 && len >= 12) {
+        kernel_write_info32 = (u32)src[8] | (u32)src[9] << 8 | (u32)src[10] << 16 | (u32)src[11] << 24;
+        kernel_write_info32_count++;
+    }
+    return 0;
+}
+u32 nv_rs_test_take_kernel_writes(u32 *last_info32)
+{
+    u32 n = kernel_write_info32_count;
+    *last_info32 = kernel_write_info32;
+    kernel_write_info32_count = 0;
+    return n;
+}
 u32 nv_rs_pci_gpu_id(void *) { return UINT32_MAX; }
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
@@ -544,7 +562,6 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_io, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_kernel_unmap_video, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_video_phys, u32, u64, u64, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_write, u32, u64, u64, const uint8_t *, size_t)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_lock_user_pages, u64, u64, bool, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_doorbell, u32, u64, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_pascal_userd, u32, u64, u64, int, u64, u32, u64 *, u64 *)

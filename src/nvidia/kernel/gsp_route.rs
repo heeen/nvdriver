@@ -133,8 +133,12 @@ fn post_os_file_data(
     unsafe { nv_rs_rmapi_file_post_data(owner, h_object, notify_index, info32, info16) }
 }
 
-/// `_kgspRpcRCTriggered` (615.71.09+): CPU-RM writes the error notifier of each queued RC's channel and wakes the
-/// events of its error context DMA, oldest first. A record whose write found the notifier memory busy stays at the
+/// `_kgspRpcRCTriggered`: from 615.71.09 CPU-RM writes the error notifier of each queued RC's channel and wakes the
+/// events of its error context DMA, oldest first. Then, in every release, `krcErrorSendEventNotificationsCtxDma`
+/// wakes those events (again, from 615.71.09); from 615.71.09 a channel without an error context DMA gets its own RC
+/// event instead (`kchannelNotifyEvent(rcNotifierIndex)`). After the last record the `ECC_NOTIFIER_WRITE_ACK`s owed
+/// are sent.
+/// A record whose write found the notifier memory busy stays at the
 /// head for a later pass, with the TSG members it finished (they are not written or notified again) and a listener
 /// failure of theirs; any other status completes it (traced: the record names no channel nvidia_rs holds, or a
 /// listener could not be woken after the write). Records stay in order: a later RC of the same channel must not be
@@ -144,15 +148,28 @@ fn post_os_file_data(
 /// while the head record is busy, for a bounded time counted from the first busy pass whichever records are busy in
 /// turn ([`crate::ga10x_gsp::RcXidHold::busy`]); a pass that writes every record ends the wait.
 #[must_use]
-fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+fn deliver_rcs<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
     gpu: u32,
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
 ) -> bool {
     while let Some(mut rc) = g.peek_rc_notify() {
-        let st = objs::rc_set_error_notifier(g, &mut rc, |g, client, err_ctxdma, err_ctxdma_id| {
-            notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
-        });
+        let cpu_writes = rc.cpu_writes;
+        let st = objs::rc_notify_channels(
+            g,
+            &mut rc,
+            |g, client, err_ctxdma, err_ctxdma_id| {
+                notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
+            },
+            |g, client, channel, err_ctxdma, err_ctxdma_id| {
+                if cpu_writes && !error_ctxdma_live(classes, client, err_ctxdma, err_ctxdma_id) {
+                    // `NV*6F_NOTIFIERS_RC` is 0 for every channel class
+                    post_index0_listeners(g, gpu, classes, client, channel, 0)
+                } else {
+                    notify_error_notifier_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma_id)
+                }
+            },
+        );
         if st == ST_BUSY_RETRY {
             let hold = g.rc_busy_holds_xids(crate::ga10x_gsp::now_ns());
             if !hold {
@@ -171,7 +188,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         g.pop_rc_notify();
         if st != 0 {
             trace(
-                b"RC: error notifier not fully applied (chid, type, status)\0",
+                b"RC: clients not fully notified (chid, type, status)\0",
                 rc.chid,
                 rc.except_type,
                 st,
@@ -180,6 +197,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         }
     }
     g.rc_not_busy();
+    g.flush_ecc_ack();
     true
 }
 
@@ -244,18 +262,41 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
     err_ctxdma: u32,
     err_ctxdma_id: u64,
 ) -> u32 {
-    if err_ctxdma == 0 || err_ctxdma_id == 0 {
+    if !error_ctxdma_live(classes, client, err_ctxdma, err_ctxdma_id) {
         return 0;
     }
-    if classes.context_dma_object_id(client, err_ctxdma) != Some(err_ctxdma_id) {
-        return 0;
-    }
+    post_index0_listeners(g, gpu, classes, client, err_ctxdma, err_ctxdma)
+}
+
+/// The channel's error context DMA is still the object it was bound to (`ctxdmaGetByHandle(hErrorContext)` succeeds).
+fn error_ctxdma_live<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    client: u32,
+    err_ctxdma: u32,
+    err_ctxdma_id: u64,
+) -> bool {
+    err_ctxdma != 0
+        && err_ctxdma_id != 0
+        && classes.context_dma_object_id(client, err_ctxdma) == Some(err_ctxdma_id)
+}
+
+/// Posts the events of `client` registered on `source` with notify index 0, a kernel callback getting `data`
+/// (`notifyEvents`). `ST_NO_MEMORY` when one could not be queued.
+#[inline(never)]
+fn post_index0_listeners<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    client: u32,
+    source: u32,
+    data: u32,
+) -> u32 {
     let events = &classes.events;
     let mut kcb_ring_full = false;
     let mut queued_kcb = false;
     let mut all_delivered = true;
     for e in events.events.iter().flatten() {
-        if e.client != client || e.source != err_ctxdma {
+        if e.client != client || e.source != source {
             continue;
         }
         if (e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK) != 0 {
@@ -266,7 +307,7 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
             gpu,
             events,
             e,
-            err_ctxdma,
+            data,
             &mut kcb_ring_full,
             &mut queued_kcb,
         ) {
@@ -11570,7 +11611,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         let classes = unsafe { &(*(node as *mut Node)).classes };
         ga10x::each_active(|g| {
             let gpu = g.gpu_id;
-            if write_rc_notifiers(g, gpu, classes) {
+            if deliver_rcs(g, gpu, classes) {
                 g.log_gsp_xids(gpu);
             }
         });
@@ -11712,7 +11753,7 @@ unsafe fn gpu_events(
                     }
                 }
             }
-            if write_rc_notifiers(g, gpu, &node.classes) {
+            if deliver_rcs(g, gpu, &node.classes) {
                 g.log_gsp_xids(gpu);
             }
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
@@ -17297,6 +17338,85 @@ mod tests {
             })
             .unwrap();
         classes.context_dma_object_id(client, handle).unwrap()
+    }
+
+    /// Channels A (ChID 7) and B (ChID 8) of one TSG with error context DMAs, C (ChID 9) of the same TSG with a memory
+    /// notifier only; a wake-only event on each context DMA and on channel C. The files posted for each `(chid, scope)`
+    /// record and the notifier words written, then the acks sent for two fast-path requests raised after the records.
+    fn deliver_test_rcs(cpu_writes: bool, records: &[(u32, u32)]) -> (std::vec::Vec<u64>, u32, u32) {
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT, FLAG_WITHOUT_EVENT_DATA};
+        unsafe extern "C" {
+            fn nv_rs_test_take_kernel_writes(last_info32: *mut u32) -> u32;
+        }
+        let (gpu, client) = (1u32, 0xc1d0_0001u32);
+        let mut node = Node::new();
+        let ctxdmas = [0x2000_0001u32, 0x2000_0002];
+        let ids = ctxdmas.map(|h| insert_test_ctxdma(&mut node.classes, client, gpu, h));
+        for (fd, source) in [(1u32, ctxdmas[0]), (2, ctxdmas[1]), (3, 0xc36f_0009)] {
+            let mut esc = [0u8; 16];
+            wr(&mut esc, 0, client);
+            wr(&mut esc, 4, 0x0080_0001);
+            wr(&mut esc, 8, fd);
+            node.classes.events.alloc_os_event(u64::from(fd), &mut esc).unwrap();
+            let mut p = [0u8; 24];
+            for (off, v) in [(0, client), (4, source), (8, CLASS_OS_EVENT), (12, FLAG_WITHOUT_EVENT_DATA), (16, fd)] {
+                wr(&mut p, off, v);
+            }
+            let req = &mut Request {
+                client,
+                handle: 0xe000_0000 + fd,
+                class: CLASS_OS_EVENT,
+                kernel: false,
+                kernel_cb_ex: None,
+                params: &mut p,
+            };
+            assert_eq!(node.classes.events.construct(req, &|_: u32| Some((Source::Notifier, gpu))).0, 0);
+        }
+        let _ = take_posted_files();
+        let mut info32 = 0u32;
+        unsafe { nv_rs_test_take_kernel_writes(&mut info32) };
+        let mut posted = std::vec::Vec::new();
+        let acks = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let before = gsp.test_cmdq_writes();
+            for &(chid, scope) in records {
+                gsp.test_push_rc(chid, scope, cpu_writes);
+            }
+            gsp.test_owe_acks(2);
+            // the RCs before the requests are not delivered yet
+            gsp.flush_async();
+            assert_eq!(gsp.test_cmdq_writes(), before);
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.test_report_engine(1);
+                for (slot, chid) in [(0usize, 7u32), (1, 8), (2, 9)] {
+                    let ctxdma = ctxdmas.get(slot).copied().unwrap_or(0);
+                    g.objs.test_add_chan(slot, client, chid, ctxdma, ids.get(slot).copied().unwrap_or(0));
+                }
+                assert!(deliver_rcs(g, gpu, &node.classes));
+                assert!(!g.has_rc_notify());
+                posted = take_posted_files();
+            });
+            gsp.test_cmdq_writes() - before
+        });
+        let writes = unsafe { nv_rs_test_take_kernel_writes(&mut info32) };
+        assert!(writes == 0 || info32 == 31);
+        (posted, writes, acks)
+    }
+
+    #[test]
+    fn a_580_rc_wakes_the_error_ctxdma_listeners_and_writes_nothing() {
+        // ChID 7 alone; the TSG of ChID 8 in list order; ChID 9 has no context DMA and 580 no fallback; no ChID 99
+        let got = deliver_test_rcs(false, &[(7, 0), (8, 1), (9, 0), (99, 0)]);
+        assert_eq!(got, (std::vec![1, 1, 2], 0, 2));
+    }
+
+    #[test]
+    fn a_615_rc_writes_the_notifiers_then_notifies_the_clients() {
+        // the write wakes the context DMA's listeners, krcErrorNotifyClients wakes them again
+        assert_eq!(deliver_test_rcs(true, &[(7, 0)]), (std::vec![1, 1], 1, 2));
+        // a channel without a context DMA gets its own RC event, once
+        assert_eq!(deliver_test_rcs(true, &[(9, 0)]), (std::vec![3], 1, 2));
+        assert_eq!(deliver_test_rcs(true, &[(8, 1)]), (std::vec![1, 2, 1, 2, 3], 3, 2));
     }
 
     #[test]

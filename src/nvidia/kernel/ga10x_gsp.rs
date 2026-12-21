@@ -740,8 +740,8 @@ pub(crate) struct PostedEvent {
 
 const POSTED_EVENT_RING: usize = 256;
 
-/// An `RC_TRIGGERED` whose PF channel CPU-RM notifies (615.71.09 and later, `_kgspRpcRCTriggered`): taken by the GPU
-/// level ([`crate::ga10x_objects::rc_set_error_notifier`]) in the event pass. Plain fields: lives in zero-initialised
+/// An `RC_TRIGGERED` whose PF channel CPU-RM notifies (`_kgspRpcRCTriggered`): taken by the GPU level
+/// ([`crate::ga10x_objects::rc_notify_channels`]) in the event pass. Plain fields: lives in zero-initialised
 /// memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RcNotify {
@@ -757,6 +757,9 @@ pub(crate) struct RcNotify {
     pub info_type: u32,
     pub instblk: u64,
     pub instblk_aperture: u32,
+    /// CPU-RM writes the error notifiers (615.71.09 and later); before that GSP-RM wrote them and CPU-RM only wakes
+    /// the listeners.
+    pub cpu_writes: bool,
     /// TSG scope: the members up to this `alloc_seq` are written and notified (an earlier pass that a busy write
     /// stopped); the next pass resumes after them.
     pub tsg_done: u64,
@@ -954,9 +957,10 @@ pub(crate) struct Ga10xGsp {
     /// for this id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
     pub scrub_watch_chid: u32,
     pub scrub_rc: bool,
-    /// `ECC_NOTIFIER_WRITE_ACK` is due (`_kgspRpcEccPossibleErrFastPath`; 580.178.04: `_kgspRpcRCTriggered` on
-    /// `ROBUST_CHANNEL_FAST_PATH_ERROR`); sent by [`Self::flush_async`] once the message being read is done.
-    ecc_ack_pending: bool,
+    /// `ECC_NOTIFIER_WRITE_ACK`s due, one per request (`_kgspRpcEccPossibleErrFastPath`; 580.178.04:
+    /// `_kgspRpcRCTriggered` on `ROBUST_CHANNEL_FAST_PATH_ERROR`); sent by [`Self::flush_async`] once the message
+    /// being read is done and no RC waits in `rc_notify`.
+    ecc_acks_owed: u32,
     /// Sends of the owed `ECC_NOTIFIER_WRITE_ACK` that published nothing, in a row: deferred event passes retry it
     /// until [`ECC_ACK_RETRIES`], then it is dropped and logged.
     ecc_ack_tries: u8,
@@ -969,7 +973,7 @@ pub(crate) struct Ga10xGsp {
     pub recovery: RecoveryState,
     /// Events whose subsystem nvidia_rs does not construct, by `NV_VGPU_MSG_EVENT_*` - 0x1000: logged once each.
     absent_seen: u64,
-    /// `RC_TRIGGERED` records whose channel's error notifier CPU-RM writes, oldest at `rc_notify_head` (the records
+    /// `RC_TRIGGERED` records whose channel CPU-RM notifies, oldest at `rc_notify_head` (the records
     /// before it are taken). It grows rather than drop one: stock writes each notifier as it reads the record
     /// (`_kgspRpcRCTriggered`), and MSGQ has already moved past it. The records already taken are dropped from the
     /// front before it grows.
@@ -2773,7 +2777,7 @@ impl Ga10xGsp {
                 // 580.178.04 (no `ECC_POSSIBLE_ERR_FAST_PATH` event): `_kgspRpcRCTriggered` answers a
                 // `ROBUST_CHANNEL_FAST_PATH_ERROR` record with `ECC_NOTIFIER_WRITE_ACK` and stops there
                 if abi.event("ECC_POSSIBLE_ERR_FAST_PATH").is_none() && rc.except_type == gsp_xid::XID_FAST_PATH {
-                    self.ecc_ack_pending = true;
+                    self.ecc_acks_owed = self.ecc_acks_owed.saturating_add(1);
                     // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's)
                     if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
                         self.scrub_rc = true;
@@ -2797,22 +2801,23 @@ impl Ga10xGsp {
                 // 615.71.09 and later: CPU-RM writes the error notifier of a PF channel itself, since GSP-RM may skip it
                 // (`_kgspRpcRCTriggered`). Those releases' record names how the channel is found
                 // (`rcChannelInfoType`); 580.178.04's has no such field, and there GSP-RM writes the notifier (CPU-RM only
-                // with Confidential Computing, which nvidia_rs does not run).
-                if let Some(info_type) = rc.channel_info_type {
-                    self.push_rc_notify(RcNotify {
-                        engine: rc.nv2080_engine,
-                        chid: rc.chid,
-                        gfid: rc.gfid,
-                        except_type: rc.except_type,
-                        scope: rc.scope,
-                        info_type,
-                        instblk: rc.instblk_addr.unwrap_or(0),
-                        instblk_aperture: rc.instblk_aperture.unwrap_or(0),
-                        tsg_done: 0,
-                        tsg_limit: u64::MAX,
-                        notify_err: 0,
-                    });
-                }
+                // with Confidential Computing, which nvidia_rs does not run). CPU-RM wakes the listeners in every release.
+                self.push_rc_notify(RcNotify {
+                    engine: rc.nv2080_engine,
+                    chid: rc.chid,
+                    gfid: rc.gfid,
+                    except_type: rc.except_type,
+                    scope: rc.scope,
+                    info_type: rc
+                        .channel_info_type
+                        .unwrap_or(nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO),
+                    instblk: rc.instblk_addr.unwrap_or(0),
+                    instblk_aperture: rc.instblk_aperture.unwrap_or(0),
+                    cpu_writes: rc.channel_info_type.is_some(),
+                    tsg_done: 0,
+                    tsg_limit: u64::MAX,
+                    notify_err: 0,
+                });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
             Event::PostEvent(pe) => {
@@ -2860,7 +2865,7 @@ impl Ga10xGsp {
             }
             Event::EccPossibleErrFastPath => {
                 // `_kgspRpcEccPossibleErrFastPath` (615.71.09+): NV_RM_RPC_ECC_NOTIFIER_WRITE_ACK
-                self.ecc_ack_pending = true;
+                self.ecc_acks_owed = self.ecc_acks_owed.saturating_add(1);
             }
             Event::PmuHalted => {
                 // `_kgspRpcGspEventPmuHalted`: bFatalError, no further RPC
@@ -2969,7 +2974,7 @@ impl Ga10xGsp {
         }
     }
 
-    /// Queues an RC for [`crate::ga10x_objects::rc_set_error_notifier`] and asks for an event pass. Only a failed
+    /// Queues an RC for [`crate::ga10x_objects::rc_notify_channels`] and asks for an event pass. Only a failed
     /// allocation loses the record.
     fn push_rc_notify(&mut self, rc: RcNotify) {
         let q = &mut self.rc_notify.0;
@@ -2978,7 +2983,7 @@ impl Ga10xGsp {
         }
         if !q.reserve_one() || q.push(rc).is_none() {
             self.error(
-                b"GSP-RM: RC not queued (no memory), error notifier not written (engine, chid, type)\0",
+                b"GSP-RM: RC not queued (no memory), clients not notified (engine, chid, type)\0",
                 u64::from(rc.engine),
                 u64::from(rc.chid),
                 u64::from(rc.except_type),
@@ -3070,16 +3075,16 @@ impl Ga10xGsp {
     /// Requests owed to GSP-RM that were raised while one of its messages was being read: sent now, without waiting
     /// (`_issueRpcAsync`). Called once the message has been handled (the element scratch is free again).
     pub(crate) fn flush_async(&mut self) {
-        if !self.ecc_ack_pending || !self.running || self.fatal {
+        if !self.ecc_ack_owed() {
             return;
         }
-        self.ecc_ack_pending = false;
         let Some(f) = nv_rs_core::gpu::gsp_event::active().function("ECC_NOTIFIER_WRITE_ACK") else {
+            self.ecc_acks_owed = 0;
             return;
         };
-        match self.send_async(f, &[]) {
-            Ok(()) => self.ecc_ack_tries = 0,
-            Err((e, published)) => {
+        while self.ecc_ack_owed() {
+            self.ecc_acks_owed -= 1;
+            if let Err((e, published)) = self.send_async(f, &[]) {
                 self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(1);
                 self.error(
                     b"ECC_NOTIFIER_WRITE_ACK not sent (errno, published, tries)\0",
@@ -3091,21 +3096,22 @@ impl Ga10xGsp {
                 // A send that published nothing leaves the ack owed: a deferred event pass sends it again
                 // (ga10x_events::retry sees [`Self::ecc_ack_owed`]), up to ECC_ACK_RETRIES passes.
                 if !published && self.running && !self.fatal && self.ecc_ack_tries < ECC_ACK_RETRIES {
-                    self.ecc_ack_pending = true;
+                    self.ecc_acks_owed += 1;
                     // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
                     // delayed event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any
                     // context.
                     unsafe { nv_rs_rmapi_engine_events_later() };
-                } else {
-                    self.ecc_ack_tries = 0;
+                    return;
                 }
             }
+            self.ecc_ack_tries = 0;
         }
     }
 
-    /// Whether an `ECC_NOTIFIER_WRITE_ACK` is still owed and can be sent ([`Self::flush_async`]).
+    /// Whether an `ECC_NOTIFIER_WRITE_ACK` is still owed and can be sent ([`Self::flush_async`]). It tells GSP-RM that
+    /// the notifiers of the RCs before it are written, so it waits for the queued ones.
     pub(crate) fn ecc_ack_owed(&self) -> bool {
-        self.ecc_ack_pending && self.running && !self.fatal
+        self.ecc_acks_owed != 0 && !self.has_rc_notify() && self.running && !self.fatal
     }
 
     /// A request whose reply is not waited for, on either framing (`_issueRpcAsync`; the reply is dropped when it
@@ -3162,10 +3168,10 @@ impl Ga10xGsp {
 
     /// A queued Xid is printed by the deferred event retry (`nv_rs_gpu_events_retry`) even when an RPC wait read it
     /// from MSGQ, with or without the GPU's event IRQs (`ga10x_events=0`). Called again once the GPU is published, for
-    /// the Xids its boot queued while the retry skipped it. The reports are already decoded, so the retry prints them
-    /// whether or not the transport still runs (a failed optional control can stop it without failing the boot).
+    /// the Xids and RCs its boot queued while the retry skipped it. The reports are already decoded, so the retry prints
+    /// them whether or not the transport still runs (a failed optional control can stop it without failing the boot).
     pub(crate) fn xids_later(&self) {
-        if self.xid.front().is_some() {
+        if self.xid.front().is_some() || self.has_rc_notify() {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
     }
@@ -6670,6 +6676,23 @@ impl Ga10xGsp {
         let mut b = std::vec![0u8; off + len];
         self.shm_read(self.queues.cmdq_entry(page), &mut b).unwrap();
         b.split_off(off)
+    }
+
+    /// Queues an MMU-fault RC of `chid` on engine 1, as reading its record does.
+    pub(crate) fn test_push_rc(&mut self, chid: u32, scope: u32, cpu_writes: bool) {
+        self.push_rc_notify(RcNotify {
+            engine: 1,
+            chid,
+            except_type: gsp_xid::XID_MMU_FAULT,
+            scope,
+            cpu_writes,
+            tsg_limit: u64::MAX,
+            ..RcNotify::default()
+        });
+    }
+
+    pub(crate) fn test_owe_acks(&mut self, n: u32) {
+        self.ecc_acks_owed += n;
     }
 
     /// Queues an `EVENT_POST_EVENT` record for `(client, event)` as a drain or an RPC `wait()` does.
