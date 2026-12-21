@@ -48,15 +48,20 @@ class ModesetVblankSemTests(unittest.TestCase):
             extract_function(source, name)
             for name in (
                 "kms_head_vblank_count",
+                "kms_vblank_sem_active",
+                "kms_vblank_sem_start",
                 "kms_vblank_sem_write",
                 "kms_vblank_sem_revoke_bar1",
                 "kms_vblank_sem_detach_bar1_revoker",
                 "kms_vblank_sem_free",
                 "nv_rs_modeset_find_device_locked",
                 "kms_vblank_sem_disp_locked",
+                "kms_vblank_sem_physical_irq_ok",
+                "kms_vblank_sem_find_locked",
                 "kms_vblank_sem_request",
                 "nv_rs_modeset_enable_vblank_sem_control",
                 "nv_rs_modeset_disable_vblank_sem_control",
+                "kms_commit_head",
             )
         )
 
@@ -97,6 +102,7 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
+static inline int list_empty(const struct list_head *h) { return h->next == h; }
 static inline void list_del_init(struct list_head *e) {
     list_del(e);
     INIT_LIST_HEAD(e);
@@ -128,8 +134,17 @@ static unsigned long copy_from_user(void *to, const void *from, unsigned long n)
     memcpy(to, from, n);
     return 0;
 }
+static int fail_copy_to_user;
+static void (*during_copy_to_user)(void);
 static unsigned long copy_to_user(void *to, const void *from, unsigned long n)
 {
+    void (*hook)(void) = during_copy_to_user;
+
+    during_copy_to_user = NULL;
+    if (hook)
+        hook();
+    if (fail_copy_to_user)
+        return n;
     memcpy(to, from, n);
     return 0;
 }
@@ -152,19 +167,26 @@ struct nv_rs_kms_memory {
 typedef struct { long long v; } atomic64_t;
 static inline long long atomic64_read(const atomic64_t *a) { return a->v; }
 struct nv_rs_kms_head_state {
+    bool hw_win_off;
     struct nv_rs_kms_device *dev;
     u32 vblank_seq;
     u64 virt_vblank_seq;
     u8 active;
     int vblank_work;
+    bool vblank_irq_armed;
+    int vblank_work_lock;
+    int mode;
+    u32 dpy_id, flip_seq;
     atomic64_t hw_vblank_seq;
 };
+struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; };
 struct nv_rs_kms_device {
     struct list_head vblank_sem_list;
     atomic_t vblank_sem_count;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
-    u32 num_heads;
+    u32 num_heads, h_client;
     bool has_physical_connectors;
+    struct mutex commit_lock;
 };
 struct nv_rs_kms_device_slot {
     bool in_use;
@@ -203,13 +225,31 @@ struct nv_rs_kms_vblank_sem {
     bool bar1_revoker_attached;
 };
 
-static void *nv_rs_kms_wq;
-static void mod_delayed_work(void *wq, void *work, int delay)
+static int wq_dummy;
+static void *nv_rs_kms_wq = &wq_dummy;
+#define spin_lock_irqsave(l, f) do { (f) = 0; assert(!*(l)); *(l) = 1; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(f); assert(*(l)); *(l) = 0; } while (0)
+/* The delayed work is pending or not; a work pass that finds the head inactive does not queue the next one. */
+static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
 {
-    (void)wq; (void)work; (void)delay;
+    assert(hs->vblank_work_lock);
+    hs->vblank_work = 1;
 }
+static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) { (void)hs; }
+static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev) { (void)dev; }
+#define __iomem
+static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *commit,
+                              void **ctrl, u32 *put)
+{
+    (void)dev; (void)commit; (void)ctrl; (void)put;
+    return 0;
+}
+static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) { (void)ctrl; (void)put; return true; }
+static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void *ctrl) { (void)dev; (void)ctrl; return true; }
 
 static u8 map_buf[256];
+static u8 map_is_vidmem;
+static struct nv_rs_kms_memory *last_mem;
 static struct file fake_rm_filp;
 static struct nv_rs_kms_surface_backing backing_a;
 static struct nv_rs_kms_surface_backing backing_b;
@@ -260,6 +300,8 @@ static struct nv_rs_kms_memory *kms_vblank_sem_map(struct nv_rs_kms_device *dev,
     if (!mem)
         return NULL;
     mem->kmap_addr = map_buf;
+    mem->is_vidmem = map_is_vidmem;
+    last_mem = mem;
     mem->size = size;
     INIT_LIST_HEAD(&mem->bar1_revokers);
     return mem;
@@ -269,6 +311,33 @@ static void kms_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memor
 {
     (void)dev;
     kfree(mem);
+}
+
+static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *dev)
+{
+    return dev;
+}
+
+static void kms_close_device(struct nv_rs_kms_device *dev)
+{
+    (void)dev;
+}
+
+static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f,
+                                          u32 device_handle,
+                                          u32 *out_rm_dev_id,
+                                          u32 *out_num_disps,
+                                          u32 *out_num_heads,
+                                          struct nv_rs_kms_device **out_kms_dev)
+{
+    (void)out_rm_dev_id;
+    (void)out_num_disps;
+    (void)out_num_heads;
+    if (device_handle != 1u || !f->devices[0].in_use || !f->devices[0].kms_dev)
+        return false;
+    if (out_kms_dev)
+        *out_kms_dev = kms_dev_get(f->devices[0].kms_dev);
+    return true;
 }
 
 """
@@ -337,6 +406,34 @@ static long disable_one(struct nv_rs_modeset_file *f, u32 disp, u32 handle)
     return nv_rs_modeset_disable_vblank_sem_control(f, &p);
 }
 
+static struct nv_rs_modeset_file *race_file;
+static u32 race_handle;
+/* Another thread guesses the reserved handle while its ENABLE copies the reply, and enables a control of its own. */
+static void race_disable_enable(void)
+{
+    int fail = fail_copy_to_user;
+
+    fail_copy_to_user = 0;
+    assert(disable_one(race_file, 1, 1) == -EINVAL);
+    assert(enable_one(race_file, 1, 8, &race_handle) == 0);
+    fail_copy_to_user = fail;
+}
+/* The device handle is freed during the copy: its reservations go with it. */
+static void race_free_device(void)
+{
+    struct nv_rs_kms_vblank_sem *s = list_entry(race_file->vblank_sems.next, struct nv_rs_kms_vblank_sem, file_link);
+
+    race_file->devices[0].in_use = false;
+    kms_vblank_sem_free(s);
+}
+
+static void commit_head0(struct nv_rs_kms_device *kdev, u8 enable)
+{
+    struct nv_rs_kms_head_commit commit = { .enable = enable };
+
+    assert(kms_commit_head(kdev, &commit) == 0);
+}
+
 int main(void)
 {
     struct nv_rs_kms_device kdev;
@@ -346,6 +443,7 @@ int main(void)
     memset(&kdev, 0, sizeof(kdev));
     INIT_LIST_HEAD(&kdev.vblank_sem_list);
     kdev.num_heads = 2;
+    kdev.heads[0].dev = kdev.heads[1].dev = &kdev;
     backing_a.rm_filp = &fake_rm_filp;
     backing_a.size = 256;
     backing_b.rm_filp = &fake_rm_filp;
@@ -394,6 +492,81 @@ int main(void)
     assert(disable_one(&file_b, 1, 1) == 0);
     assert(atomic_read(&kdev.vblank_sem_count) == 0);
     assert(live_allocs == 0);
+
+    /* Physical ENABLE requires an armed vblank IRQ on every head. */
+    kdev.has_physical_connectors = true;
+    kdev.heads[0].vblank_irq_armed = false;
+    kdev.heads[1].vblank_irq_armed = true;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EOPNOTSUPP);
+    assert(live_allocs == 0);
+    kdev.heads[0].vblank_irq_armed = true;
+    assert(enable_one(&file_a, 1, 0, &h1) == 0);
+    assert(h1 == 1u);
+    assert(disable_one(&file_a, 1, 1) == 0);
+
+    /* Reply copy failure drops the reserved handle and mapping. */
+    fail_copy_to_user = 1;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(live_allocs == 0);
+    assert(enable_one(&file_a, 1, 0, &h1) == 0);
+    assert(h1 == 1u);
+    assert(disable_one(&file_a, 1, 1) == 0);
+    assert(live_allocs == 0);
+
+    /* A BAR1 revocation clears data; the disable must still take the control off the device list. */
+    map_is_vidmem = 1;
+    assert(enable_one(&file_a, 1, 0, &h1) == 0);
+    assert(!list_empty(&kdev.vblank_sem_list) && !list_empty(&last_mem->bar1_revokers));
+    list_entry(last_mem->bar1_revokers.next, struct nv_rs_kms_bar1_revoker, link)->revoke(
+        list_entry(last_mem->bar1_revokers.next, struct nv_rs_kms_bar1_revoker, link));
+    memset(map_buf, 0xaa, sizeof(map_buf));
+    assert(disable_one(&file_a, 1, 1) == 0);
+    for (size_t i = 0; i < sizeof(map_buf); i++)
+        assert(map_buf[i] == 0xaa);     /* no write through the revoked mapping */
+    memset(map_buf, 0, sizeof(map_buf));
+    assert(list_empty(&kdev.vblank_sem_list) && atomic_read(&kdev.vblank_sem_count) == 0);
+    assert(live_allocs == 0);
+    map_is_vidmem = 0;
+
+    /* A racing DISABLE + ENABLE cannot take over the reservation, on success and on -EFAULT. */
+    race_file = &file_a;
+    during_copy_to_user = race_disable_enable;
+    assert(enable_one(&file_a, 1, 0, &h1) == 0);
+    assert(h1 == 1u && race_handle == 2u);
+    assert(atomic_read(&kdev.vblank_sem_count) == 2);
+    assert(disable_one(&file_a, 1, 1) == 0 && disable_one(&file_a, 1, 2) == 0);
+    during_copy_to_user = race_disable_enable;
+    fail_copy_to_user = 1;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(race_handle == 2u && atomic_read(&kdev.vblank_sem_count) == 1);
+    assert(disable_one(&file_a, 1, 1) == -EINVAL);
+    assert(disable_one(&file_a, 1, 2) == 0);
+    during_copy_to_user = race_free_device;
+    assert(enable_one(&file_a, 1, 0, &h1) == -EINVAL);
+    file_a.devices[0].in_use = true;
+    assert(list_empty(&file_a.vblank_sems) && list_empty(&kdev.vblank_sem_list) && live_allocs == 0);
+
+    /* Virtual heads: the work that advances the controls starts with ENABLE on an active head, with a
+     * later enable of an inactive one, and again after a disable; without controls nothing starts it. */
+    kdev.has_physical_connectors = false;
+    commit_head0(&kdev, 1);
+    assert(!kdev.heads[0].vblank_work);
+    assert(enable_one(&file_a, 1, 0, &h1) == 0);
+    assert(kdev.heads[0].vblank_work && !kdev.heads[1].vblank_work);
+    kdev.heads[0].vblank_work = 0;
+    commit_head0(&kdev, 0);
+    assert(!kdev.heads[0].vblank_work);
+    commit_head0(&kdev, 1);
+    assert(kdev.heads[0].vblank_work);
+    assert(disable_one(&file_a, 1, 1) == 0);
+    kdev.heads[0].vblank_work = 0;
+    commit_head0(&kdev, 0);
+    assert(enable_one(&file_a, 1, 0, &h1) == 0 && !kdev.heads[0].vblank_work);
+    commit_head0(&kdev, 1);
+    assert(kdev.heads[0].vblank_work);
+    assert(disable_one(&file_a, 1, 1) == 0 && live_allocs == 0);
     return 0;
 }
 """

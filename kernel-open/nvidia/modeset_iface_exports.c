@@ -53,7 +53,8 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
                                                u32 head_or_dpy_mask,
                                                u32 rg_line_num,
                                                unsigned long callback_fn,
-                                               unsigned long user_data);
+                                               unsigned long user_data,
+                                               bool *out_armed);
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern u32 nv_rs_modeset_dispatch_irq(u32 kind, u32 gpu_id, u32 head_or_dpy,
                                       u32 extra_unplug_mask);

@@ -73,7 +73,8 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
 					       u32 rg_line_num,
 					       unsigned long callback_fn,
-					       unsigned long user_data);
+					       unsigned long user_data,
+					       bool *out_armed);
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
@@ -912,6 +913,7 @@ struct nv_rs_kms_head_state {
 	s32 layer_x;
 	s32 layer_y;
 	int vblank_irq_slot;
+	bool vblank_irq_armed;	/* the GPU raises this head's vblank IRQ; a slot alone does not say so */
 	struct delayed_work vblank_work;
 	/* Platform heads only. Both fields are protected by vblank_work_lock. */
 	struct hrtimer virtual_timer;
@@ -1577,6 +1579,20 @@ static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs)
 	return atomic_read(&hs->dev->vblank_sem_count) > 0 && READ_ONCE(hs->active);
 }
 
+/* Starts the vblank work of a head that has semaphore controls. It stops itself while the head
+ * is inactive, and without a hardware vblank IRQ (virtual heads) nothing else restarts it.
+ * Caller has published the head state or the control under nv_rs_kms_lock; vblank_work_lock
+ * keeps a concurrent kms_disable_vblank from cancelling the work on the state before that. */
+static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	if (kms_vblank_sem_active(hs) && nv_rs_kms_wq)
+		kms_start_vblank_locked(hs);
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+}
+
 /* Stock VblankSemControlWrite: publish vblankCount, then release the semaphore. */
 static void kms_vblank_sem_write(struct nv_rs_kms_vblank_sem *s, u32 head, u64 vblank_count,
 				 bool accel)
@@ -1670,7 +1686,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		hs->virt_vblank_seq++;
 	/* stock runs vblank sem controls before NotifyVblank callbacks.
 	 * Physical heads advance only when a hardware IRQ raised hw_vblank_seq;
-	 * ENABLE's immediate work pass and the watchdog must not release a
+	 * the work pass ENABLE starts and the watchdog must not release a
 	 * swapInterval request. Virtual heads keep timer-driven progress. */
 	if (sem_active) {
 		if (!dev->has_physical_connectors || hs->sem_hw_seq != cur_hw_seq) {
@@ -3040,12 +3056,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
 			1, gpu_id, 0xffffffffU, 0,
 			(unsigned long)kms_hotplug_irq_trampoline,
-			(unsigned long)dev);
+			(unsigned long)dev, NULL);
 		for (i = 0; i < (int)dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 			dev->heads[i].vblank_irq_slot = nv_rs_modeset_register_irq_callback(
 				2, gpu_id, (u32)i, 0,
 				(unsigned long)kms_vblank_irq_trampoline,
-				(unsigned long)dev);
+				(unsigned long)dev, &dev->heads[i].vblank_irq_armed);
 		}
 	}
 
@@ -8556,6 +8572,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		if (commit->enable) {
 			hs->mode = commit->mode;
 			kms_virtual_set_period(hs);
+			kms_vblank_sem_start(hs);
 			hs->flip_seq++;
 		}
 		mutex_unlock(&nv_rs_kms_lock);
@@ -9450,9 +9467,11 @@ struct nv_rs_modeset_file {
 	atomic_t fd_role;
 	u32 next_handle;
 	/* Client speaks the 620.73.04 NVKMS ABI; fixed by its first successful ALLOC_DEVICE
-	 * and kept until fd close, even after the last FREE_DEVICE. */
+	 * and kept until fd close, even after the last FREE_DEVICE. abi_committed is set
+	 * only after that first allocation's reply has been copied out. */
 	bool abi_620;
 	bool abi_latched;
+	bool abi_committed;
 	u32 event_interest_mask;
 	bool unicast_event_pending;
 	u32 ev_head;
@@ -9548,18 +9567,22 @@ static void kms_vblank_sem_detach_bar1_revoker(struct nv_rs_kms_vblank_sem *s)
 	mutex_unlock(&s->mem->bar1_revoke_lock);
 }
 
-/* Stock nvEvoDisableVblankSemControl; caller holds f->lock. */
+/* Stock nvEvoDisableVblankSemControl; caller holds f->lock. A control is on the device list
+ * from its publication until here, also after a BAR1 revocation cleared s->data; a handle an
+ * ENABLE has only reserved is not. */
 static void kms_vblank_sem_free(struct nv_rs_kms_vblank_sem *s)
 {
 	struct nv_rs_kms_device *dev = s->kms_dev;
 	u32 h;
 
 	mutex_lock(&nv_rs_kms_lock);
-	/* accelerate pending releases before disabling, if the mapping is still valid */
-	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
-		kms_vblank_sem_write(s, h, kms_head_vblank_count(&dev->heads[h]), true);
-	list_del(&s->dev_link);
-	atomic_dec(&dev->vblank_sem_count);
+	if (!list_empty(&s->dev_link)) {
+		/* accelerate pending releases before disabling; no-op once the mapping is revoked */
+		for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
+			kms_vblank_sem_write(s, h, kms_head_vblank_count(&dev->heads[h]), true);
+		list_del_init(&s->dev_link);
+		atomic_dec(&dev->vblank_sem_count);
+	}
 	mutex_unlock(&nv_rs_kms_lock);
 	list_del(&s->file_link);
 	kms_vblank_sem_detach_bar1_revoker(s);
@@ -9791,12 +9814,13 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 	return rc;
 }
 
-/* First ALLOC_DEVICE latches the ABI; a failed first allocation must not leave it set. */
+/* First ALLOC_DEVICE latches the ABI; a failed first allocation must not leave it set.
+ * A later allocation that fails after an earlier successful reply keeps the committed ABI. */
 static void kms_unlatch_abi_if_empty_locked(struct nv_rs_modeset_file *f)
 {
 	u32 i;
 
-	if (!f->abi_latched)
+	if (!f->abi_latched || f->abi_committed)
 		return;
 	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
 		if (f->devices[i].in_use)
@@ -10003,6 +10027,17 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		return -EFAULT;
 	}
 	kfree(zeros);
+	mutex_lock(&f->lock);
+	/* This call's latch is gone if a concurrent FREE_DEVICE freed its device and a failed
+	 * ALLOC_DEVICE then found the file empty; the file may even have latched the other ABI
+	 * since, which then stays. */
+	if (!f->abi_latched) {
+		WRITE_ONCE(f->abi_620, abi_620);
+		f->abi_latched = true;
+	}
+	if (f->abi_620 == abi_620)
+		f->abi_committed = true;
+	mutex_unlock(&f->lock);
 	return 0;
 }
 
@@ -11824,9 +11859,9 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		fput(filp);
 		return -EINVAL;
 	}
-	/* Reject physical-display NOTIFY_VBLANK when the head has no registered HW IRQ
-	 * callback so the caller never blocks forever waiting on an unregistered IRQ. */
-	if (kms_dev->has_physical_connectors && kms_dev->heads[req[2]].vblank_irq_slot < 0) {
+	/* Reject physical-display NOTIFY_VBLANK when the head's HW IRQ is not armed so the
+	 * caller never blocks forever waiting on an IRQ that is never raised. */
+	if (kms_dev->has_physical_connectors && !kms_dev->heads[req[2]].vblank_irq_armed) {
 		mutex_unlock(&f->lock);
 		kfree(waiter);
 		kms_close_device(kms_dev);
@@ -13509,6 +13544,35 @@ static struct nv_rs_kms_device_slot *kms_vblank_sem_disp_locked(struct nv_rs_mod
 	return dev;
 }
 
+/* Physical heads need an armed vblank IRQ before ENABLE can succeed. */
+static bool kms_vblank_sem_physical_irq_ok(const struct nv_rs_kms_device *kdev)
+{
+	u32 h;
+
+	if (!kdev->has_physical_connectors)
+		return true;
+	for (h = 0; h < kdev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
+		if (!kdev->heads[h].vblank_irq_armed)
+			return false;
+	}
+	return true;
+}
+
+/* The control `handle` of a disp, published or only reserved; caller holds f->lock. */
+static struct nv_rs_kms_vblank_sem *kms_vblank_sem_find_locked(struct nv_rs_modeset_file *f,
+							       u32 device_handle,
+							       u32 disp_handle, u32 handle)
+{
+	struct nv_rs_kms_vblank_sem *s;
+
+	list_for_each_entry(s, &f->vblank_sems, file_link) {
+		if (s->device_handle == device_handle && s->disp_handle == disp_handle &&
+		    s->handle == handle)
+			return s;
+	}
+	return NULL;
+}
+
 /* Copies the request head of a vblank sem control command after the stock size check. */
 static long kms_vblank_sem_request(const struct nv_rs_kms_ioctl_params *p, u32 cmd, void *req,
 				   u32 req_size)
@@ -13582,11 +13646,12 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 	} req;
 	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_surface_backing *b;
-	struct nv_rs_kms_vblank_sem *s, *it;
-	struct nv_rs_kms_device *kdev;
+	struct nv_rs_kms_vblank_sem *s;
+	struct nv_rs_kms_device *kdev, *held_dev = NULL;
 	const char *why = "device/disp";
-	u32 handle, h;
-	bool used;
+	u32 handle = 0;
+	u32 h;
+	bool reserved = false;
 	long rc;
 
 	BUILD_BUG_ON(sizeof(struct nv_rs_kms_vblank_sem_data_one_head) != 24);
@@ -13610,16 +13675,78 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 	if (!b || !b->rm_filp || !nv_rs_nvkms_vblank_sem_offset_ok(req.surface_offset, b->size))
 		goto out_unlock;
 	kdev = dev->kms_dev;
+	/* Physical heads advance semaphore controls only from the vblank IRQ.
+	 * Stock EnableVblankSemControlOneHead fails ENABLE when the head callback
+	 * cannot be registered (`nvkms-vblank-sem-control.c:138-148`). */
+	if (!kms_vblank_sem_physical_irq_ok(kdev)) {
+		why = "irq";
+		rc = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+	s->kms_dev = kdev;
+	s->device_handle = req.device_handle;
+	s->disp_handle = req.disp_handle;
+
+	/* stock nvEvoCreateApiHandle: lowest free handle of the disp, from 1 */
+	handle = 1;
+	while (kms_vblank_sem_find_locked(f, req.device_handle, req.disp_handle, handle))
+		handle++;
+	s->handle = handle;
+	INIT_LIST_HEAD(&s->dev_link);
+	INIT_LIST_HEAD(&s->file_link);
+	list_add_tail(&s->file_link, &f->vblank_sems);
+	reserved = true;
+	s = NULL;
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+
+	/* Reply copy runs with both modeset locks dropped and before the KMS
+	 * reference: a userfaultfd page must not stall GPU removal or other
+	 * owner-locked display operations. The device is taken afterwards and
+	 * revalidated under the same locks below. DISABLE does not see the reservation,
+	 * so until this call publishes or frees it, only the release of the device
+	 * handle, which is not reused, can take it off the list: the lookups below find
+	 * this call's own reservation or none. */
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &handle, sizeof(handle))) {
+		rc = -EFAULT;
+		why = "reply";
+		mutex_lock(&nv_rs_modeset_owner_lock);
+		mutex_lock(&f->lock);
+		goto out_unlock;
+	}
+
+	if (!nv_rs_modeset_get_device_info(f, req.device_handle, NULL, NULL, NULL, &held_dev) ||
+	    !held_dev) {
+		why = "device/disp";
+		mutex_lock(&nv_rs_modeset_owner_lock);
+		mutex_lock(&f->lock);
+		goto out_unlock;
+	}
+
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	dev = kms_vblank_sem_disp_locked(f, req.device_handle, req.disp_handle);
+	b = (struct nv_rs_kms_surface_backing *)(uintptr_t)nv_rs_nvkms_surface_backing(
+		(u64)(uintptr_t)f, req.device_handle, req.surface_handle);
+	s = kms_vblank_sem_find_locked(f, req.device_handle, req.disp_handle, handle);
+	why = "revalidate";
+	if (!dev || dev->kms_dev != held_dev || !b || !b->rm_filp ||
+	    !nv_rs_nvkms_vblank_sem_offset_ok(req.surface_offset, b->size) || !s ||
+	    s->kms_dev != held_dev)
+		goto out_unlock;
+	if (!kms_vblank_sem_physical_irq_ok(held_dev)) {
+		why = "irq";
+		rc = -EOPNOTSUPP;
+		goto out_unlock;
+	}
 	why = "map";
-	s->mem = kms_vblank_sem_map(kdev, b->rm_filp, b->size);
+	s->mem = kms_vblank_sem_map(held_dev, b->rm_filp, b->size);
 	if (!s->mem)
 		goto out_unlock;
 	if (s->mem->is_vidmem) {
 		mutex_lock(&s->mem->bar1_lock);
 		if (s->mem->bar1_revoked || !s->mem->kmap_addr) {
 			mutex_unlock(&s->mem->bar1_lock);
-			kms_free_memory(kdev, s->mem);
-			s->mem = NULL;
 			goto out_unlock;
 		}
 		mutex_unlock(&s->mem->bar1_lock);
@@ -13628,38 +13755,11 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 		mutex_lock(&s->mem->bar1_revoke_lock);
 		if (s->mem->bar1_revoked) {
 			mutex_unlock(&s->mem->bar1_revoke_lock);
-			kms_free_memory(kdev, s->mem);
-			s->mem = NULL;
 			goto out_unlock;
 		}
 		list_add_tail(&s->bar1_revoker.link, &s->mem->bar1_revokers);
 		s->bar1_revoker_attached = true;
 		mutex_unlock(&s->mem->bar1_revoke_lock);
-	}
-	s->kms_dev = kdev;
-	s->device_handle = req.device_handle;
-	s->disp_handle = req.disp_handle;
-
-	/* stock nvEvoCreateApiHandle: lowest free handle of the disp, from 1 */
-	for (handle = 1;; handle++) {
-		used = false;
-		list_for_each_entry(it, &f->vblank_sems, file_link) {
-			if (it->device_handle == s->device_handle &&
-			    it->disp_handle == s->disp_handle && it->handle == handle) {
-				used = true;
-				break;
-			}
-		}
-		if (!used)
-			break;
-	}
-	s->handle = handle;
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &handle, sizeof(handle))) {
-		kms_vblank_sem_detach_bar1_revoker(s);
-		kms_free_memory(kdev, s->mem);
-		rc = -EFAULT;
-		why = "reply";
-		goto out_unlock;
 	}
 
 	/* Publish s->data under nv_rs_kms_lock so BAR1 revocation cannot unmap
@@ -13670,9 +13770,6 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 		if (s->mem->bar1_revoked || !s->mem->kmap_addr) {
 			mutex_unlock(&s->mem->bar1_lock);
 			mutex_unlock(&nv_rs_kms_lock);
-			kms_vblank_sem_detach_bar1_revoker(s);
-			kms_free_memory(kdev, s->mem);
-			s->mem = NULL;
 			goto out_unlock;
 		}
 		s->data = (void *)((u8 *)s->mem->kmap_addr + req.surface_offset);
@@ -13681,20 +13778,26 @@ static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f
 		s->data = (void *)((u8 *)s->mem->kmap_addr + req.surface_offset);
 	}
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
-		s->prev_vblank[h] = kms_head_vblank_count(&kdev->heads[h]);
-	list_add(&s->dev_link, &kdev->vblank_sem_list);
-	atomic_inc(&kdev->vblank_sem_count);
+		s->prev_vblank[h] = kms_head_vblank_count(&held_dev->heads[h]);
+	list_add(&s->dev_link, &held_dev->vblank_sem_list);
+	atomic_inc(&held_dev->vblank_sem_count);
 	mutex_unlock(&nv_rs_kms_lock);
-	list_add_tail(&s->file_link, &f->vblank_sems);
-	for (h = 0; h < kdev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
-		if (READ_ONCE(kdev->heads[h].active) && nv_rs_kms_wq)
-			mod_delayed_work(nv_rs_kms_wq, &kdev->heads[h].vblank_work, 0);
-	}
+	for (h = 0; h < held_dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++)
+		kms_vblank_sem_start(&held_dev->heads[h]);
 	s = NULL;
+	reserved = false;
 	rc = 0;
 out_unlock:
+	if (reserved) {
+		s = kms_vblank_sem_find_locked(f, req.device_handle, req.disp_handle, handle);
+		if (s)
+			kms_vblank_sem_free(s);
+		s = NULL;
+	}
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (held_dev)
+		kms_close_device(held_dev);
 	kfree(s);
 	if (rc)
 		pr_warn_ratelimited("nvidia_rs_modeset: ENABLE_VBLANK_SEM_CONTROL failed at %s (surface %u offset 0x%llx)\n",
@@ -13717,13 +13820,12 @@ static long nv_rs_modeset_disable_vblank_sem_control(struct nv_rs_modeset_file *
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
 	if (kms_vblank_sem_disp_locked(f, req[0], req[1])) {
-		list_for_each_entry(s, &f->vblank_sems, file_link) {
-			if (s->device_handle == req[0] && s->disp_handle == req[1] &&
-			    s->handle == req[2]) {
-				kms_vblank_sem_free(s);
-				rc = 0;
-				break;
-			}
+		s = kms_vblank_sem_find_locked(f, req[0], req[1], req[2]);
+		/* A handle an ENABLE has only reserved (dev_link not linked yet) is not
+		 * valid until that ENABLE returns. */
+		if (s && !list_empty(&s->dev_link)) {
+			kms_vblank_sem_free(s);
+			rc = 0;
 		}
 	}
 	mutex_unlock(&f->lock);

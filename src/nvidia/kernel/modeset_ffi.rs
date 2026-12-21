@@ -714,7 +714,9 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     }
 }
 
-/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback.
+/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback. A vblank registration succeeds
+/// also on a GPU that cannot raise the interrupt, so that a device open does not depend on it; `out_armed` (may be
+/// null) tells the caller whether the GPU raises it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -723,7 +725,10 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     rg_line_num: u32,
     callback_fn: usize,
     user_data: usize,
+    out_armed: *mut bool,
 ) -> i32 {
+    // SAFETY: the C callers pass null or a pointer to a `bool` that outlives the call; the registries are reached
+    // under `nv_rs_rm_api_lock` and the GPU context also under `nv_rs_rmapi_lock`.
     unsafe {
         let Some(ev) = DispIrqEventKind::from_u32(kind) else {
             return -22;
@@ -740,16 +745,20 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             Ok(slot) => slot as i32,
             Err(_) => return -22,
         };
+        #[cfg(nv_rs_edu_guest)]
+        let armed = false;
         #[cfg(not(nv_rs_edu_guest))]
-        if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
+        let armed = matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) && {
             // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
             let _node_guard = RmapiNodeLockGuard::acquire();
-            if let Some(g) = crate::ga10x::get(gpu_id) {
-                if ev == DispIrqEventKind::Vblank {
-                    crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
-                }
-                crate::ga10x_events::arm(g);
-            }
+            crate::ga10x::get(gpu_id).is_some_and(|g| {
+                let intr_on = ev != DispIrqEventKind::Vblank
+                    || crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
+                crate::ga10x_events::arm(g) && intr_on
+            })
+        };
+        if !out_armed.is_null() {
+            out_armed.write(armed);
         }
         slot
     }
@@ -4324,5 +4333,36 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
         }
         Err(DscError::InvalidParameter) => -22,
         Err(_) => -34, // -ERANGE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn no_op(_: usize, _: u32) {}
+
+    #[test]
+    fn vblank_registration_reports_an_unarmed_interrupt() {
+        const VBLANK: u32 = DispIrqEventKind::Vblank as u32;
+        let register = |gpu_id: u32, armed: *mut bool| {
+            // SAFETY: `armed` is null or points to a live `bool`; `no_op` has the callback's signature.
+            let slot = unsafe {
+                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 0, 0, no_op as *const () as usize, 0, armed)
+            };
+            // SAFETY: `slot` was just registered here and nothing dispatches to it.
+            assert!(slot >= 0 && unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) });
+        };
+        // The registration, and with it the device open, succeeds on a GPU without a context.
+        let mut armed = true;
+        register(0x7e00, &mut armed);
+        assert!(!armed);
+        register(0x7e00, ptr::null_mut());
+        // A GPU whose VBLANK enable is refused (no display vector, no register window) reports the same.
+        armed = true;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7e01, gsp, || register(0x7e01, &mut armed));
+        });
+        assert!(!armed);
     }
 }
