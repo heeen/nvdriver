@@ -27,6 +27,7 @@
 #include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <linux/io_uring.h>
+#include <linux/magic.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,16 +37,18 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "nv_rs_dmabuf.h"
 
-/* Linux 7.4 uapi, missing from older system headers */
-#ifndef IORING_RSRC_UPDATE_EXTENDED
-#define IORING_RSRC_UPDATE_EXTENDED (1U << 1)
-#define IO_REGBUF_TYPE_DMABUF 2
-struct io_uring_regbuf_desc {
+/* Linux 7.4 uapi values. IORING_RSRC_UPDATE_EXTENDED is an enum there, not a
+ * macro, so a #ifndef guard cannot see the header's struct. Private names
+ * keep the advertised build working with both older and 7.4 headers. */
+#define NV_RSRC_UPDATE_EXTENDED (1U << 1)
+#define NV_REGBUF_TYPE_DMABUF 2
+struct nv_regbuf_desc {
     uint32_t type;
     uint32_t flags;
     uint64_t size;
@@ -54,7 +57,6 @@ struct io_uring_regbuf_desc {
     int32_t target_fd;
     uint64_t resv[6];
 };
-#endif
 /* struct io_uring_rsrc_update2 with 7.4's flags field (older headers call it resv) */
 struct rsrc_update2 {
     uint32_t offset, flags;
@@ -161,12 +163,22 @@ static void sqe_read(struct ring *r, int op, int fd, uint64_t off, uint64_t addr
 }
 
 /* submits what is queued and waits for at least `wait` completions; returns completions reaped or -errno.
- * Fails on a short or failed read of segment segs[tag]. */
+ * Fails on a short or failed read of segment segs[tag]. io_uring_enter may submit fewer SQEs than
+ * asked and then skip GETEVENTS, so remaining SQEs are submitted before waiting. */
 static int reap(struct ring *r, unsigned submit, unsigned wait, const struct seg *segs)
 {
-    unsigned head, n = 0;
+    unsigned head, n = 0, left = submit;
 
-    if (syscall(__NR_io_uring_enter, r->fd, submit, wait, IORING_ENTER_GETEVENTS, NULL, 0) < 0)
+    while (left) {
+        long got = syscall(__NR_io_uring_enter, r->fd, left, 0, 0, NULL, 0);
+
+        if (got < 0)
+            return -errno;
+        if (!got)
+            return -EAGAIN;
+        left -= (unsigned)got;
+    }
+    if (wait && syscall(__NR_io_uring_enter, r->fd, 0, wait, IORING_ENTER_GETEVENTS, NULL, 0) < 0)
         return -errno;
     for (head = *r->cq_head; head != __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE); head++, n++) {
         struct io_uring_cqe *c = &r->cqes[head & *r->cq_mask];
@@ -181,17 +193,37 @@ static int reap(struct ring *r, unsigned submit, unsigned wait, const struct seg
     return n;
 }
 
+/* FIEMAP fe_physical is a device offset on these filesystems (linux-7.4
+ * fs/ext4/extents.c:2270-2273, fs/iomap/fiemap.c:34-36, fs/f2fs/data.c:2400-2401).
+ * Btrfs reports a filesystem-logical address (fs/btrfs/fiemap.c:784-786). */
+static int fiemap_is_device_offset(long type)
+{
+    return type == EXT4_SUPER_MAGIC || type == XFS_SUPER_MAGIC || type == F2FS_SUPER_MAGIC;
+}
+
 /* the file range [off, off + size) as block-device segments via FIEMAP; refuses extents whose device bytes
  * are not the file's data (unwritten, inline, encoded, delalloc, unknown) */
 static int map_file(int fd, uint64_t off, uint64_t size, struct seg *segs, unsigned max, unsigned *nseg)
 {
     enum { NEXT = 512 };
     struct fiemap *fm = calloc(1, sizeof(*fm) + NEXT * sizeof(struct fiemap_extent));
+    struct statfs st;
     uint64_t pos = off, end = off + size;
     unsigned n = 0, i;
 
     if (!fm)
         return -1;
+    if (fstatfs(fd, &st) < 0) {
+        fprintf(stderr, "FAIL: fstatfs: %s\n", strerror(errno));
+        free(fm);
+        return -1;
+    }
+    if (!fiemap_is_device_offset(st.f_type)) {
+        fprintf(stderr, "FAIL: FIEMAP addresses on fs type %#lx are not device offsets\n",
+                (unsigned long)st.f_type);
+        free(fm);
+        return -1;
+    }
     while (pos < end) {
         memset(fm, 0, sizeof(*fm));
         fm->fm_start = pos;
@@ -246,12 +278,35 @@ static double cpu_seconds(void)
     return u.ru_utime.tv_sec + u.ru_stime.tv_sec + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
 }
 
+static int parse_u64(const char *s, uint64_t *v)
+{
+    char *end;
+    unsigned long long n;
+
+    errno = 0;
+    n = strtoull(s, &end, 0);
+    if (errno || end == s || *end)
+        return -1;
+    *v = n;
+    return 0;
+}
+
+static int parse_mib(const char *s, uint64_t *bytes)
+{
+    uint64_t mib;
+
+    if (parse_u64(s, &mib) || mib > UINT64_MAX / MiB)
+        return -1;
+    *bytes = mib * MiB;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     uint64_t size = 64 * MiB, off = UINT64_MAX, done, nonfill = 0;
     struct io_uring_rsrc_register reg = { .nr = 1, .flags = IORING_RSRC_REGISTER_SPARSE };
-    struct io_uring_regbuf_desc desc = { .type = IO_REGBUF_TYPE_DMABUF };
-    struct rsrc_update2 up = { .offset = 0, .flags = IORING_RSRC_UPDATE_EXTENDED, .nr = 1 };
+    struct nv_regbuf_desc desc = { .type = NV_REGBUF_TYPE_DMABUF };
+    struct rsrc_update2 up = { .offset = 0, .flags = NV_RSRC_UPDATE_EXTENDED, .nr = 1 };
     const char *file = NULL, *what;
     unsigned qd = 1, nseg = 0, i, sent, inflight;
     int bounce = 0, dev, blk, src, dmabuf, res, opt;
@@ -266,12 +321,19 @@ int main(int argc, char **argv)
     while ((opt = getopt(argc, argv, "f:m:o:q:b")) != -1) {
         if (opt == 'f')
             file = optarg;
-        else if (opt == 'm')
-            size = strtoull(optarg, NULL, 0) * MiB;
-        else if (opt == 'o')
-            off = strtoull(optarg, NULL, 0) * MiB;
-        else if (opt == 'q')
-            qd = strtoul(optarg, NULL, 0);
+        else if (opt == 'm') {
+            if (parse_mib(optarg, &size))
+                goto usage;
+        } else if (opt == 'o') {
+            if (parse_mib(optarg, &off))
+                goto usage;
+        } else if (opt == 'q') {
+            uint64_t qv;
+
+            if (parse_u64(optarg, &qv) || qv < 1 || qv > 32)
+                goto usage;
+            qd = (unsigned)qv;
+        }
         else if (opt == 'b')
             bounce = 1;
         else
@@ -285,6 +347,8 @@ usage:
     }
     if (off == UINT64_MAX)
         off = file ? 0 : 1024 * MiB;
+    if (off > UINT64_MAX - size)
+        goto usage;
     signal(SIGALRM, on_alarm);
     alarm(120);
 
