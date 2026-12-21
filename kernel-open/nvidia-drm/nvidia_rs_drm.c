@@ -422,6 +422,8 @@ struct nv_rs_drm_crtc {
 	u32 head;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
+	/* The head does not show the colour state of crtc->state yet; every flush resends it. */
+	bool color_pending;
 };
 
 struct nv_rs_drm_connector {
@@ -4617,9 +4619,11 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
-		/* A modeset resends the colour state: the modeset module may hold a previous client's. */
+		/* A modeset resends the colour state: the modeset module may hold a previous client's.
+		 * So does a flush whose predecessor could not program it; the blobs stay in crtc->state. */
 		commit.color_changed = crtc_state->color_mgmt_changed ||
-				       drm_atomic_crtc_needs_modeset(crtc_state);
+				       drm_atomic_crtc_needs_modeset(crtc_state) ||
+				       READ_ONCE(nv_crtc->color_pending);
 		commit.degamma = crtc_state->degamma_lut ? crtc_state->degamma_lut->data : NULL;
 		commit.ctm = crtc_state->ctm ? crtc_state->ctm->data : NULL;
 		commit.gamma = crtc_state->gamma_lut ? crtc_state->gamma_lut->data : NULL;
@@ -4707,14 +4711,18 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
-			if (commit_rc == 0) {
+			if (commit_rc >= 0) {
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
+				WRITE_ONCE(nv_crtc->color_pending,
+					   commit_rc == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
 			} else {
 				/* Force subsequent cursor moves through a full commit
 				 * until hardware programming succeeds again. */
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+				if (commit.color_changed)
+					WRITE_ONCE(nv_crtc->color_pending, true);
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, commit_rc);
 			}
@@ -4724,7 +4732,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip && commit_rc == 0)
+		if (crtc_state->async_flip && commit_rc >= 0)
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
 		else if (drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);

@@ -4415,9 +4415,11 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
     return true;
 }}
+#define NV_RS_KMS_COMMIT_COLOR_DEFERRED 1
+static int mock_color_rc;
 static int kms_prepare_head_color(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs,
                                  const struct nv_rs_kms_head_commit *c) {{
-    (void)d; (void)h; (void)hs; (void)c; return 0;
+    (void)d; (void)h; (void)hs; (void)c; return mock_color_rc;
 }}
 static int kms_lut_family(const struct nv_rs_kms_device *d) {{
     return d->caps.window_channel_class >= 0xc57eU ? 1 : 0;
@@ -4874,6 +4876,35 @@ int main(void) {{
     c.enable = 1U;
     assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
     assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
+
+    /* A colour failure of any kind defers the colour, never the picture: the modeset enables the head
+     * and the flip after it still kicks off its window channel. */
+    {{
+        static const int color_errors[] = {{ -EBUSY, -EIO, -EAGAIN, -ENODEV, -ENOMEM }};
+        struct nv_rs_kms_memory fb = {{ .is_vidmem = 1, .rm_ctxdma_handle = 0x10U }};
+        u32 k, kicks;
+
+        dev.caps.window_channel_class = 0xc57eU;
+        for (k = 0; k < sizeof(color_errors) / sizeof(color_errors[0]); k++) {{
+            memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+            dev.win_ready[0] = true;
+            dev.win_pb[0].cpu_va = &pb;
+            memset(&c, 0, sizeof(c));
+            c.enable = 1U; c.dpy_id = 0x0800U; c.color_changed = 1U;
+            c.connector_type = NV_RS_KMS_CONN_DP;
+            c.mode.pixel_clock_khz = 25175U; c.mode.hdisplay = 64U; c.mode.htotal = 80U;
+            c.mode.vdisplay = 64U; c.mode.vtotal = 80U;
+            c.primary_mem = &fb; c.fb_width = 64U; c.fb_height = 64U; c.fb_pitch = 256U;
+            mock_color_rc = color_errors[k];
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
+            assert(dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x0800U);
+            kicks = detach_kickoff_calls;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
+            assert(detach_kickoff_calls == kicks + 1U);
+            mock_color_rc = 0;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+        }}
+    }}
     return 0;
 }}
 """
