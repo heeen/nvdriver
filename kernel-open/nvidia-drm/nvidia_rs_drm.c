@@ -4788,25 +4788,20 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				return -EINVAL;
 		}
 		if (kms && nv_kms.validate_mode) {
-			u32 fb_format = 0U, old_fb_format = 0U;
+			u32 fb_format = 0U;
 			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
 
+			/* Format-only updates keep the last modeset's OR depth
+			 * (stock divergence SD-9). Validate the new format only
+			 * on a modeset, which is what reprograms the link. */
 			if (crtc->primary) {
 				struct drm_plane_state *ps =
 					drm_atomic_get_new_plane_state(state, crtc->primary);
-				struct drm_plane_state *old_ps =
-					drm_atomic_get_old_plane_state(state, crtc->primary);
 
 				if (!ps)
 					ps = crtc->primary->state;
-				if (!old_ps)
-					old_ps = crtc->primary->state;
 				if (ps && ps->fb && ps->fb->format)
 					fb_format = ps->fb->format->format;
-				if (old_ps && old_ps->fb && old_ps->fb->format)
-					old_fb_format = old_ps->fb->format->format;
-				if (fb_format != old_fb_format)
-					need_validate = true;
 			}
 			if (need_validate) {
 				struct nv_rs_kms_mode_timings tm;
