@@ -3576,6 +3576,7 @@ struct nv_rs_kms_head_state {{
     u32 head;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seq, vblank_irq_slot;
     u32 vblank_seq;
+    u64 virt_vblank_seq, sem_hw_seq;
     spinlock_t vblank_work_lock;
     mutex_t vblank_deliver_lock;
     int vblank_work;
@@ -3604,6 +3605,7 @@ struct nv_rs_kms_device {{
     mutex_t scanout_bind_lock, commit_lock;
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head vblank_sem_list;
 }};
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -5240,6 +5242,7 @@ int main(void) {{
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
         open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
+        unlatch_abi = extract_function(src, "static void kms_unlatch_abi_if_empty_locked(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
         alloc_abi = "\n".join(
             line for line in src.splitlines()
@@ -5273,6 +5276,7 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_CONNECTORS 16U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
 {alloc_abi}
+#define WRITE_ONCE(x, v) ((x) = (v))
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
@@ -5302,6 +5306,8 @@ struct nv_rs_kms_device_slot {{
 struct nv_rs_modeset_file {{
     int lock;
     u32 next_handle;
+    bool abi_620;
+    bool abi_latched;
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 }};
 
@@ -5343,6 +5349,7 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_m
 }}
 
 {open_for_rm}
+{unlatch_abi}
 {alloc_dev}
 
 int main(void) {{
