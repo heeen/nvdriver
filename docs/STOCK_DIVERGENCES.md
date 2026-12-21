@@ -80,7 +80,9 @@ a new entry starts at SD-26.
   Shipping it on by default would change every SST mode, not only the 4K120 failure under investigation.
 - **Stock's likely reason:** DPLib owns link training from the moment the link object exists.
 - **Suspect it when:** a mode that stock trains with manual watermarks is left on RM auto-watermarks; dmesg has
-  no `DP_SET_MANUAL_DISPLAYPORT` at probe. Set `dp_manual_at_init=1` to match stock.
+  no `DP_SET_MANUAL_DISPLAYPORT` at probe. Set `dp_manual_at_init=1` to send it at probe as stock does. It is still
+  skipped, with the warning `skip SET_MANUAL_DISPLAYPORT at probe`, while any head is active or has detach or
+  disable cleanup pending, so load the module with that setting rather than changing it on a running desktop.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`, `dp_manual_at_init`).
 - **Status:** open.
 
@@ -105,9 +107,13 @@ a new entry starts at SD-26.
   The outer loop then sets `FALLBACK_CONFIG` and walks `lowerConfig` / `CR_DONE_LANE`, clearing the bit again
   before the next `DP_CTRL`.
 - **nvdriver:** same inner loop (up to 3 calls, sleep `retryTimeMs` only while it is non-zero). After that,
-  one `DP_CTRL` with `FALLBACK_CONFIG` (bit 14) at the same bw and lanes. No `lowerConfig` walk. Downspread
-  bits are set when a successful `GET_CAPS` says the GPU has no downspread. `TRAIN_PHY_REPEATER` is set when
-  `bIsTrainPhyRepeater` is set and the DPCD repeater count equals the DFP count, including 0 == 0.
+  one `DP_CTRL` with `FALLBACK_CONFIG` (bit 14) at the same bw and lanes. No `lowerConfig` walk. With
+  `TRAIN_PHY_REPEATER` set, this whole sequence runs once per target, from the last of N repeaters down to the
+  sink, so one training makes up to 4 * (N + 1) `DP_CTRL` calls; the first target that still fails ends it.
+  Downspread bits are set when a successful `GET_CAPS` says the GPU has no downspread. `TRAIN_PHY_REPEATER` is set
+  when `bIsTrainPhyRepeater` is set, both repeater counts are valid and the DPCD count equals the DFP count,
+  including 0 == 0. A failed `DFP_GET_INFO` leaves the DFP count invalid and the bit clear; a failed LTTPR read
+  counts as a valid DPCD count of 0, as in stock.
 - **Why:** the rate ladder is a second policy on top of the retry the 0x25 window needs. Keeping the existing
   same-rate fallback preserves the host tests and the previous DSC rollback behaviour.
 - **Stock's likely reason:** a sink that fails clock recovery at the requested rate can still train at a lower one.
@@ -120,14 +126,18 @@ a new entry starts at SD-26.
 - **Stock:** `DPCDHALImpl::notifyHPD(true)` (`dp_configcaps.cpp:1150-1169`, 620.73.04) calls
   `parseAndReadCaps` and, while `dpcdOffline`, tries again up to 3 times. `notifyHPD(false)` reads `NV_DPCD_REV`
   (16 AUX retries) and calls `populateFakeDpcd` only when that read fails.
-- **nvdriver:** probe and hotplug try the cap read once. Any failure stores fake DPCD (revision 1.1, HBR3 x4,
-  the `populateFakeDpcd` ceiling) and drops the previous slot. A disconnected DP display is stored as fake
-  without an AUX read. Validation and training never touch AUX.
+- **nvdriver:** probe and hotplug try the cap read once. A failed read of DPCD `0x000e` or of the 16-byte receiver
+  capability block stores fake DPCD (revision 1.1, HBR3 x4, the `populateFakeDpcd` ceiling) and drops the previous
+  slot. A failed DSC, FEC, UHBR or LTTPR read keeps the real rate and lanes; without the DSC and FEC bytes the sink
+  counts as having no DSC. A disconnected DP display is stored as fake without an AUX read. Validation and training
+  use these stored capabilities and do not read them again. Other AUX traffic remains: DPCD `0x600` (sink power)
+  in the switch away from the firmware's SST mode, and the DSC and FEC enables.
 - **Why:** the live failure is an AUX read that already succeeded at probe and then returns 0x25 during
   atomic_check. Re-reading there is what admitted the GPU maximum. A second or third read on the hotplug path
   can be added if the single attempt proves too eager.
 - **Stock's likely reason:** some eDP and LG panels answer AUX only after HPD has settled.
 - **Suspect it when:** a sink that stock trains at its real rate is trained at the fake HBR3 ceiling (or
-  rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`.
+  rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`. If a mode that
+  needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
 - **Status:** open.

@@ -7153,9 +7153,10 @@ static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
 /* Probe and hotplug. Reads 0x000e, then the 16-byte block at 0x2200 when bit 7
  * is set and at 0x0000 otherwise (parseAndReadCaps). Diagnostic rate/lane bytes
  * come from that same block; the unused side is not read on this path.
- * A failed read installs populateFakeDpcd's HBR3 x4 and does not keep a previous
- * sink. DSC, FEC, UHBR and LTTPR land in the same slot so atomic_check and
- * training issue no AUX. A failed LTTPR read leaves the DPCD count at 0. A
+ * A failure of either read installs populateFakeDpcd's HBR3 x4 and does not keep a
+ * previous sink. DSC, FEC, UHBR and LTTPR land in the same slot, so atomic_check
+ * and training do not read capabilities again; a failed read of one of those keeps
+ * the slot live. A failed LTTPR read leaves the DPCD count at 0. A
  * failed DFP_GET_INFO leaves the RM count unknown, so training will not set
  * TRAIN_PHY_REPEATER. A store whose generation is older than the latest
  * connection observation is dropped.
