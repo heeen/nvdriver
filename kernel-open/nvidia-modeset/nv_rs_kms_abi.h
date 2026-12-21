@@ -253,6 +253,10 @@ struct nv_rs_kms_head_commit {
 	const struct drm_color_lut *gamma;
 };
 
+/* commit_head: the picture went out with the head's previous colour state because the new one could not be
+ * programmed.  The caller sends color_changed again with a later commit. */
+#define NV_RS_KMS_COMMIT_COLOR_DEFERRED 1
+
 struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
@@ -315,6 +319,7 @@ struct nv_rs_kms_ops {
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
 
+	/* 0, a negative errno, or NV_RS_KMS_COMMIT_COLOR_DEFERRED. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);

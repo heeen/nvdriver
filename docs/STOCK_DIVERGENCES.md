@@ -487,14 +487,19 @@ a new entry starts at SD-26.
   formats the primary plane advertises). The NVKMS `SET_LUT` ioctl still refuses real LUTs (`-ENODEV`); only DRM
   drives them. No notifier wait: one commit per vblank per head is assumed. Only the C57E path has run on
   hardware (TU104); C37E and C97E+ are built from stock's code and headers alone.
-- **Why:** dither and bounds are cosmetic for 8 bpc RGB scanout; no NVKMS client sets LUTs yet.
+  A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's
+  life (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels
+  not idle) the flip or modeset goes out with the head's previous colours and the next commit sends the LUT again.
+- **Why:** dither and bounds are cosmetic for 8 bpc RGB scanout; no NVKMS client sets LUTs yet. BAR1 windows are
+  revoked at suspend here and are scarce on a 256 MiB BAR1, so a LUT must not depend on keeping one.
 - **Stock's likely reason (guess):** dither hides banding when the pipe is wider than the panel, and the LUT
   notifier is how stock knows a buffer is no longer scanned out.
 - **Suspect it when:** banding on 8 bpc panels; a format outside 0xe refused by the window; a gamma change that
-  tears or flashes during fast night-light transitions; on Volta or Blackwell, any `CMDre` at a LUT/CSC method
+  tears or flashes during fast night-light transitions, or that shows up one commit late after `LUT not written` in
+  the log; on Volta or Blackwell, any `CMDre` at a LUT/CSC method
   (C37: 0x2b0..0x2ec window, 0x20a4..0x20ac head; C97: 0x688/0x68c window, 0x2158/0x215c head) or a cursor
   enable refused with `CMDre 0 200 1 5 43`.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_set_head_color`, format usage bounds, `nv_rs_modeset_set_lut`).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_set_head_color`, `kms_lut_fill_begin`, format usage bounds, `nv_rs_modeset_set_lut`).
 - **Status:** open.
 
 ## RM API objects

@@ -3234,7 +3234,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
-/* LUT surfaces stay mapped until heads and channels are torn down: the engine may
+/* LUT surfaces stay allocated until heads and channels are torn down: the engine may
  * still scan the default ILUT/OLUT.  Stock nvFreeLutSurfacesEvo (nvkms-lut.c:368-406)
  * likewise waits for core idle first. */
 static void kms_release_device_mem_list(struct nv_rs_kms_device *dev)
@@ -7755,7 +7755,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u64 cur_handle_id, scanout_addr = 0ULL;
 	u32 crop_xy = 0U, crop_wh = 0U;
 	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface, scanout_vid = false;
-	bool core_interlocked = false;
+	bool core_interlocked = false, color_deferred;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -8105,13 +8105,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 			return -EBUSY;
 		}
-		if (kms_prepare_head_color(dev, head, hs, commit) != 0) {
-			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
-			hs->hw_active = false;
-			hs->hw_dsc_enabled = false;
-			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			return -EBUSY;
-		}
+		/* Colour never fails the commit, a modeset included: hs still names a complete state (the
+		 * default LUT until the first custom one), and a picture in old colours beats none. */
+		color_deferred = kms_prepare_head_color(dev, head, hs, commit) != 0;
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 		if (secondary_tile > 0) {
 			u32 tile = (u32)secondary_tile;
@@ -8288,8 +8284,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 216U))
 				return -EBUSY;
 		}
-		if (kms_prepare_head_color(dev, head, hs, commit) != 0)
-			return -EBUSY;
+		color_deferred = kms_prepare_head_color(dev, head, hs, commit) != 0;
 		if (cursor_changed || hs->olut_dirty) {
 			/* Fast Core update for a cursor or OLUT change without modeset or link retrain.  An
 			 * OLUT change interlocks with this commit's window flip, which carries the matching
@@ -8468,7 +8463,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->lut_next = (u8)((hs->lut_next + 1U) % 3U);
 		hs->lut_pending = false;
 	}
-	return 0;
+	return color_deferred ? NV_RS_KMS_COMMIT_COLOR_DEFERRED : 0;
 }
 
 static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
@@ -8512,7 +8507,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
 	win_off = hs->hw_win_off;
-	if (ret == 0) {
+	if (ret >= 0) {
 		mutex_lock(&nv_rs_kms_lock);
 		hs->active = commit->enable;
 		hs->dpy_id = commit->dpy_id;
@@ -8524,7 +8519,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	mutex_unlock(&dev->commit_lock);
-	if (ret != 0 || !wait_win_ctrl)
+	if (ret < 0 || !wait_win_ctrl)
 		return ret;
 	if (!nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put) ||
 	    (win_off && !nvdisp_win_wait_off(dev, wait_win_ctrl)))
@@ -8535,7 +8530,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_win_off_unconfirmed = false;
 		mutex_unlock(&dev->commit_lock);
 	}
-	return 0;
+	return ret;
 }
 
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
@@ -13343,9 +13338,8 @@ static long nv_rs_modeset_set_fliplock_group(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
-/* Kernel mapping of a surface (stock nv_alloc_kernel_mapping): vidmem through BAR1, system
- * pages with PAGE_KERNEL.  Master's kms_alloc_memory already maps vidmem into BAR1, so this
- * only ioremaps that mapping.  Freed with the memory entry. */
+/* Kernel mapping of a surface (stock nv_alloc_kernel_mapping): vidmem through the BAR1 address the caller
+ * holds in mem->bar1_phys, system pages with PAGE_KERNEL. */
 static bool kms_kmap_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
 {
 	(void)dev;
@@ -13356,6 +13350,76 @@ static bool kms_kmap_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memor
 			mem->kmap_addr = vmap(mem->pages, mem->page_count, VM_MAP, PAGE_KERNEL);
 	}
 	return mem->kmap_addr != NULL;
+}
+
+/* Gives a LUT's dynamic BAR1 window back.  A static BAR1 address (no cookie) holds nothing and stays. */
+static void kms_lut_drop_window(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
+{
+	u64 cookie;
+
+	mutex_lock(&nv_rs_kms_lock);
+	cookie = mem->bar1_cookie;
+	if (cookie) {
+		mem->bar1_cookie = 0;
+		mem->bar1_phys = 0;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	if (cookie)
+		nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
+}
+
+static void kms_lut_fill_end(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
+{
+	if (mem->is_vidmem && mem->kmap_addr) {
+		iounmap((void __iomem __force *)mem->kmap_addr);
+		mem->kmap_addr = NULL;
+	}
+	mutex_unlock(&mem->bar1_lock);
+	kms_lut_drop_window(dev, mem);
+}
+
+/*
+ * CPU-maps a LUT for one fill and returns with mem->bar1_lock held; kms_lut_fill_end undoes both.  Vidmem
+ * is mapped afresh each time (stock divergence SD-17), so a BAR1 revocation between fills costs nothing.
+ *
+ * Lock order: commit_lock (nv_rs_kms_open_lock at init) -> the RM locks, inside nv_rs_modeset_bar1_map and
+ * _unmap; separately commit_lock -> nv_rs_kms_lock -> bar1_lock.  Neither of the last two may be held across
+ * a call into RM: kms_revoke_bar1 takes them.  It runs with no RM lock held and never takes commit_lock, so
+ * a commit waiting for RM and a revocation waiting for bar1_lock cannot block each other.
+ *
+ * A revocation bumps bar1_revoke_epoch before it looks for windows.  Either the bump is seen here and the
+ * fill fails, or the window published below is seen there and the revocation waits for bar1_lock, that is
+ * for the end of the fill.  A device still being opened is not listed yet, so a revocation does not see the
+ * default LUT's fill, nor any other kms_alloc_memory of that time.
+ */
+static int kms_lut_fill_begin(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
+{
+	if (mem->is_vidmem && !mem->bar1_phys) {
+		u64 epoch = READ_ONCE(dev->bar1_revoke_epoch);
+		u64 phys, cookie;
+		int rc = nv_rs_modeset_bar1_map(dev->gpu_id, mem->vram_offset, mem->size, &phys, &cookie);
+
+		if (rc != 0)
+			return rc;
+		mutex_lock(&nv_rs_kms_lock);
+		if (dev->bar1_revoke_epoch != epoch) {
+			mutex_unlock(&nv_rs_kms_lock);
+			nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
+			return -EAGAIN;
+		}
+		mutex_lock(&mem->bar1_lock);
+		mem->bar1_phys = phys;
+		mem->bar1_cookie = cookie;
+		mem->bar1_zap_done = false;
+		mem->bar1_revoked = false;
+		mutex_unlock(&nv_rs_kms_lock);
+	} else {
+		mutex_lock(&mem->bar1_lock);
+	}
+	if (!mem->bar1_revoked && kms_kmap_memory(dev, mem))
+		return 0;
+	kms_lut_fill_end(dev, mem);
+	return -EIO;
 }
 
 static void kms_lut_store(struct nv_rs_kms_memory *mem, u32 off, u64 e)
@@ -13381,7 +13445,7 @@ static void kms_push_lut_address(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32
 	nvdisp_pb_push1(pb, put, lo_method, ((u32)addr & ~0xfU) | (1U << 2) | 1U);
 }
 
-/* One stock NVEvoLutDataRec surface (vidmem on a dGPU), CPU-mapped for filling: base[] at 0,
+/* One stock NVEvoLutDataRec surface (vidmem on a dGPU), holding no BAR1 window: base[] at 0,
  * output[] at NVDISP_LUT_OUTPUT_OFF.  C97E+ address it by vidmem offset, earlier classes through
  * its ContextDma. */
 static struct nv_rs_kms_memory *kms_alloc_lut(struct nv_rs_kms_device *dev)
@@ -13395,12 +13459,13 @@ static struct nv_rs_kms_memory *kms_alloc_lut(struct nv_rs_kms_device *dev)
 	}
 	addressable = kms_lut_family(dev) == KMS_LUT_C97 ? mem->is_vidmem != 0
 							   : mem->rm_ctxdma_handle != 0;
-	if (!addressable || !kms_kmap_memory(dev, mem)) {
-		pr_warn("nvidia_rs_modeset: LUT surface: ctxdma 0x%x vidmem %u, not addressable or not CPU-mappable\n",
+	if (!addressable) {
+		pr_warn("nvidia_rs_modeset: LUT surface: ctxdma 0x%x vidmem %u, not addressable\n",
 			mem->rm_ctxdma_handle, mem->is_vidmem);
 		kms_free_memory(dev, mem);
 		return NULL;
 	}
+	kms_lut_drop_window(dev, mem);
 	return mem;
 }
 
@@ -13416,6 +13481,10 @@ static void kms_alloc_luts(struct nv_rs_kms_device *dev)
 
 	if (kms_lut_family(dev) != KMS_LUT_C37) {
 		mem = kms_alloc_lut(dev);
+		if (mem && kms_lut_fill_begin(dev, mem) != 0) {
+			kms_free_memory(dev, mem);
+			mem = NULL;
+		}
 		if (!mem) {
 			pr_warn("nvidia_rs_modeset: default LUT missing: windows stay in bypass, no cursor\n");
 		} else {
@@ -13430,6 +13499,7 @@ static void kms_alloc_luts(struct nv_rs_kms_device *dev)
 				kms_lut_store(mem, NVDISP_LUT_OUTPUT_OFF + i * 8U, kms_lut_entry(ov, ov, ov));
 			}
 			wmb();
+			kms_lut_fill_end(dev, mem);
 			dev->lut_mem[0] = mem;
 		}
 	}
@@ -13545,15 +13615,28 @@ static bool kms_head_lut_retired(struct nv_rs_kms_device *dev, u32 head)
 	return nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
 }
 
+/* Programs the commit's colour state into hs, or fails and leaves hs and the LUTs in use as they were. */
 static int kms_prepare_head_color(struct nv_rs_kms_device *dev, u32 head,
 				  struct nv_rs_kms_head_state *hs,
 				  const struct nv_rs_kms_head_commit *commit)
 {
+	struct nv_rs_kms_memory *mem = NULL;
+	int rc = 0;
+
 	if (!commit->color_changed || !dev->color_ready)
 		return 0;
-	if ((commit->degamma || commit->gamma) && !kms_head_lut_retired(dev, head))
-		return -EBUSY;
+	if (commit->degamma || commit->gamma) {
+		mem = dev->lut_mem[1U + hs->head * 3U + hs->lut_next];
+		rc = kms_head_lut_retired(dev, head) ? kms_lut_fill_begin(dev, mem) : -EBUSY;
+	}
+	if (rc != 0) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u: LUT not written (%d), keeping the previous colour state\n",
+				    head, rc);
+		return rc;
+	}
 	kms_set_head_color(dev, hs, commit);
+	if (mem)
+		kms_lut_fill_end(dev, mem);
 	return 0;
 }
 
