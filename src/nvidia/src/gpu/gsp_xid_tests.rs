@@ -1006,12 +1006,72 @@ fn rc_pending_fast_path_owes_the_ack_after_earlier_rcs() {
     let mut q = RcPending::default();
     assert!(q.push(&rc(31, 1)));
     q.owe_ack();
+    q.owe_ack();
     assert!(!q.is_empty());
     // the RC queued before the fast path is delivered first
-    assert!(!q.take_ack());
+    assert_eq!(q.take_acks(), 0);
     assert_eq!(q.pop().map(|r| r.chid), Some(1));
     assert_eq!(q.pop(), None);
-    assert!(q.take_ack());
-    assert!(!q.take_ack());
+    // stock acks every fast-path RC
+    assert_eq!(q.take_acks(), 2);
+    assert_eq!(q.take_acks(), 0);
     assert!(q.is_empty());
+}
+
+#[test]
+fn rc_pending_channel_freed_retargets_tsg_rcs_and_drops_the_rest() {
+    let mut q = RcPending::default();
+    let tsg = |chid| RcTriggered {
+        scope: RC_SCOPE_TSG,
+        ..rc(31, chid)
+    };
+    let fill = |q: &mut RcPending| {
+        assert!(q.push(&rc(31, 7)));
+        assert!(q.push(&tsg(7)));
+        q.owe_ack();
+        assert!(q.push(&rc(43, 8)));
+        // a VF's ChID 7 is not ours
+        assert!(q.push(&RcTriggered {
+            gfid: 1,
+            ..rc(31, 7)
+        }));
+    };
+    let drain = |q: &mut RcPending| {
+        let mut seen = Vec::new();
+        while let Some(r) = q.pop() {
+            seen.push((r.xid, r.chid, r.gfid));
+        }
+        seen
+    };
+    fill(&mut q);
+    q.channel_freed((7, 0x7000), Some((9, 0x9000)));
+    assert_eq!(drain(&mut q), [(31, 9, 0), (43, 8, 0), (31, 7, 1)]);
+    assert_eq!(q.take_acks(), 1);
+    fill(&mut q);
+    q.channel_freed((7, 0x7000), None);
+    assert_eq!(drain(&mut q), [(43, 8, 0), (31, 7, 1)]);
+    assert_eq!(q.take_acks(), 1);
+}
+
+#[test]
+fn rc_pending_channel_freed_follows_the_instance_block() {
+    let by_inst = |inst| RcTriggered {
+        scope: RC_SCOPE_TSG,
+        info_type: RC_CHANNEL_INFO_TYPE_INSTBLK,
+        inst,
+        ..rc(31, 0)
+    };
+    let mut q = RcPending::default();
+    assert!(q.push(&by_inst(0x7000)));
+    assert!(q.push(&by_inst(0x8000)));
+    // another aperture names no channel of ours
+    assert!(q.push(&RcTriggered {
+        inst_aperture: 1,
+        ..by_inst(0x7000)
+    }));
+    // the ChID field of an RC by instance block names nothing
+    q.channel_freed((0, 0x1000), None);
+    q.channel_freed((7, 0x7000), Some((9, 0x9000)));
+    let insts = core::array::from_fn::<_, 3, _>(|_| q.pop().unwrap().inst);
+    assert_eq!(insts, [0x9000, 0x8000, 0x7000]);
 }

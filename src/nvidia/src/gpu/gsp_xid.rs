@@ -89,8 +89,8 @@ pub struct RcPending {
     ring: [RcTriggered; RC_PENDING],
     head: u8,
     count: u8,
-    /// Set by [`Self::owe_ack`]; cleared by [`Self::take_ack`].
-    ack_owed: bool,
+    /// Fast-path requests ([`Self::owe_ack`]) not acked yet, one ack each; handed over by [`Self::take_acks`].
+    acks_owed: u32,
     /// RCs lost to a full ring.
     pub dropped: u32,
 }
@@ -98,7 +98,7 @@ pub struct RcPending {
 impl RcPending {
     /// GSP-RM asked for the `ECC_NOTIFIER_WRITE_ACK`.
     pub fn owe_ack(&mut self) {
-        self.ack_owed = true;
+        self.acks_owed = self.acks_owed.saturating_add(1);
     }
 
     /// Queues `rc`. `false` when the ring was full and `rc` was dropped.
@@ -123,25 +123,49 @@ impl RcPending {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count == 0 && !self.ack_owed
+        self.count == 0 && self.acks_owed == 0
     }
 
-    /// Whether the ack is owed and every RC queued before it has been popped.
+    /// Whether an ack is owed and every queued RC has been popped.
     pub fn ack_ready(&self) -> bool {
-        self.ack_owed && self.count == 0
+        self.acks_owed != 0 && self.count == 0
     }
 
-    /// Whether the ack is owed, once every RC queued before it has been popped; clears it.
-    pub fn take_ack(&mut self) -> bool {
-        let owed = self.ack_ready();
-        if owed {
-            self.ack_owed = false;
+    /// The acks owed, once every queued RC has been popped (0 before that); clears them.
+    pub fn take_acks(&mut self) -> u32 {
+        if self.count != 0 {
+            return 0;
         }
-        owed
+        core::mem::take(&mut self.acks_owed)
+    }
+
+    /// The channel `(ChID, instance block)` goes away and either may be reused. A queued TSG-scope RC moves to
+    /// `sibling` (another member of its TSG); any other RC of the channel is dropped. Owed acks stay owed.
+    pub fn channel_freed(&mut self, channel: (u32, u64), sibling: Option<(u32, u64)>) {
+        for _ in 0..self.count {
+            let Some(mut rc) = self.pop() else { return };
+            if rc.gfid == 0 && rc.names(channel) {
+                match sibling {
+                    Some(s) if rc.scope == RC_SCOPE_TSG => (rc.chid, rc.inst) = s,
+                    _ => continue,
+                }
+            }
+            // `pop` just made room
+            let _ = self.push(&rc);
+        }
     }
 }
 
 impl RcTriggered {
+    /// Whether the RC names the PF channel `(ChID, instance block)`; ours have it in video memory.
+    fn names(&self, (chid, inst): (u32, u64)) -> bool {
+        if self.info_type == RC_CHANNEL_INFO_TYPE_INSTBLK {
+            self.inst_aperture == INST_BLOCK_APERTURE_VIDEO_MEMORY && self.inst == inst
+        } else {
+            self.chid == chid
+        }
+    }
+
     /// A 580.178.04 record (`gsp_event::base::BASE`), through [`gsp_event::decode`]; `None` when it is shorter than
     /// its structure. The kernel decodes each release's records in that release's layout
     /// ([`gsp_event::RcTriggered::xid_report`]).

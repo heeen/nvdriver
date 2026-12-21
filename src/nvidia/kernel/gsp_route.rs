@@ -17261,6 +17261,25 @@ mod tests {
         classes.context_dma_object_id(client, handle).unwrap()
     }
 
+    #[test]
+    fn every_fast_path_request_gets_its_own_ack_after_the_rcs_before_it() {
+        use nv_rs_core::gpu::gsp_xid::RcTriggered;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let before = gsp.test_cmdq_writes();
+            assert!(gsp.rc_pending.push(&RcTriggered { chid: 7, xid: 31, ..RcTriggered::default() }));
+            gsp.rc_pending.owe_ack();
+            gsp.rc_pending.owe_ack();
+            // the RC before them is not delivered yet
+            gsp.flush_async();
+            assert_eq!(gsp.test_cmdq_writes(), before);
+            assert!(gsp.rc_pending.pop().is_some());
+            assert!(gsp.ecc_ack_owed());
+            gsp.flush_async();
+            assert_eq!(gsp.test_cmdq_writes(), before + 2);
+            assert!(!gsp.ecc_ack_owed());
+        });
+    }
+
     unsafe extern "C" {
         fn nv_rs_test_take_kernel_writes(last_info32: *mut u32) -> u32;
     }
@@ -17339,7 +17358,7 @@ mod tests {
                 assert_eq!(take_kernel_writes().0, 0);
                 assert!(g.take_gsp_rc().is_none());
             });
-            // the ack was taken (its send fails on this transport and is logged)
+            // the ack was taken (this transport does not run, so it is not sent)
             assert!(gsp.rc_pending.is_empty());
         });
     }

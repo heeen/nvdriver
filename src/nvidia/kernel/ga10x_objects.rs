@@ -1364,10 +1364,31 @@ pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 }
 
 // ---- channel groups, context shares, channels ----
+/// Channel slot `i` is being freed or retired: a queued TSG-scope RC of it still wakes its live siblings, and no
+/// queued RC reaches a later channel that reuses its ChID or instance block. Stock delivers an RC while it reads the event, so it needs
+/// neither; the one difference left is that the freed channel's own listeners are not woken.
+fn rc_channel_gone(g: &mut Ga10xGpu, i: usize) {
+    let (client, tsg) = (g.objs.chan[i].client, g.objs.chan[i].tsg);
+    let channel = (g.objs.chan[i].chid, g.objs.chan[i].inst);
+    let mut sibling = None;
+    let mut prev_seq = 0u64;
+    while tsg != 0
+        && sibling.is_none()
+        && let Some((seq, idx)) = g.objs.next_tsg_member(client, tsg, prev_seq)
+    {
+        if idx != i {
+            sibling = Some((g.objs.chan[idx].chid, g.objs.chan[idx].inst));
+        }
+        prev_seq = seq;
+    }
+    g.rc_channel_freed(channel, sibling);
+}
+
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let c = g.objs.chan[i];
     g.xid_channel_freed(c.chid, c.process);
+    rc_channel_gone(g, i);
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -2843,9 +2864,11 @@ pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Opti
 /// firmware-owned backing resources until `client_free`/`release_all`.
 #[inline(never)]
 pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option<u32>) {
-    for c in &mut g.objs.chan[..g.objs.chan_end] {
+    for i in 0..g.objs.chan_end {
+        let c = &mut g.objs.chan[i];
         if c.handle != 0 && c.client == client && object.is_none_or(|h| c.handle == h) {
             c.host_retired = true;
+            rc_channel_gone(g, i);
         }
     }
 }
@@ -4266,6 +4289,37 @@ mod tests {
                 assert_eq!(walk(false), std::vec![(0xc36f_0008, 0x2002)]);
                 // TSG scope: alloc_seq order, the retired member skipped, a member without a ContextDma passed as 0
                 assert_eq!(walk(true), std::vec![(0xc36f_0007, 0x2001), (0xc36f_0008, 0x2002), (0xc36f_0009, 0)]);
+            });
+        });
+    }
+
+    #[test]
+    fn a_freed_or_retired_channels_rcs_go_to_a_live_tsg_sibling_or_nowhere() {
+        use nv_rs_core::gpu::gsp_xid::{RcTriggered, RC_SCOPE_TSG};
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            let tsg_rc = RcTriggered { chid: 7, xid: 31, scope: RC_SCOPE_TSG, ..RcTriggered::default() };
+            assert!(gsp.rc_pending.push(&tsg_rc));
+            assert!(gsp.rc_pending.push(&RcTriggered { scope: 0, ..tsg_rc }));
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                let (client, tsg) = (0xc1d0_0001, 0xa06c_0001);
+                for (slot, chid, seq) in [(0usize, 7u32, 10u64), (1, 8, 20), (2, 9, 30)] {
+                    g.objs.test_add_chan(slot, client, tsg, chid, 0, 0, seq, false);
+                }
+                // ChID 8 is retired already: the TSG RC goes to ChID 9, the channel RC is dropped
+                retire_channels_host(g, client, Some(g.objs.chan[1].handle));
+                rc_channel_gone(g, 0);
+                let inst = g.objs.chan[2].inst;
+                assert_eq!(g.take_gsp_rc(), Some(RcTriggered { chid: 9, inst, ..tsg_rc }));
+                assert_eq!(g.take_gsp_rc(), None);
+            });
+            assert!(gsp.rc_pending.push(&RcTriggered { chid: 9, ..tsg_rc }));
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                // the last member retired: nobody is left to wake
+                g.objs.test_add_chan(0, 0xc1d0_0001, 0xa06c_0001, 9, 0, 0, 10, false);
+                retire_channels_host(g, 0xc1d0_0001, None);
+                assert_eq!(g.take_gsp_rc(), None);
             });
         });
     }
