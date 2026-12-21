@@ -263,7 +263,7 @@ fn deliver_gsp_rcs<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu: u32,
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
 ) {
-    deliver_gsp_rcs_abi(g, gpu, classes, nv_rs_core::profile::rpc_abi());
+    deliver_gsp_rcs_abi(g, gpu, classes, nv_rs_core::gpu::gsp_event::active());
 }
 
 #[inline(never)]
@@ -271,7 +271,7 @@ fn deliver_gsp_rcs_abi<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &mut Ga10xGpu,
     gpu: u32,
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
-    abi: &nv_rs_core::gpu::rpc_layout::RpcAbi,
+    abi: &nv_rs_core::gpu::gsp_event::RpcAbi,
 ) {
     use nv_rs_core::gpu::gsp_xid::{INST_BLOCK_APERTURE_VIDEO_MEMORY, RC_CHANNEL_INFO_TYPE_INSTBLK, RC_SCOPE_TSG};
     let cpu_writes = abi.cpu_rm_writes_rc_notifier();
@@ -17352,7 +17352,7 @@ mod tests {
                 let g = ga10x::get(gpu).unwrap();
                 g.objs.test_add_chan(0, client, tsg, 7, ctxdma_a, id_a, 10, true);
                 g.objs.test_add_chan(1, client, tsg, 8, ctxdma_b, id_b, 20, true);
-                deliver_gsp_rcs_abi(g, gpu, &node.classes, &nv_rs_core::gpu::rpc_abi_gen::R580);
+                deliver_gsp_rcs_abi(g, gpu, &node.classes, &nv_rs_core::gpu::gsp_event::base::BASE);
                 // ChID 7 alone, then ChID 8's whole TSG in list order; GSP-RM wrote the notifiers
                 assert_eq!(take_posted_files(), std::vec![file_a, file_a, file_b]);
                 assert_eq!(take_kernel_writes().0, 0);
@@ -17408,7 +17408,7 @@ mod tests {
                 g.objs.test_add_chan(1, client, tsg, 8, ctxdma_b, id_b, 20, true);
                 g.objs.test_add_chan(2, client, tsg, 9, 0, 0, 30, true);
                 g.objs.test_add_chan(3, client, 0, 11, ctxdma_a, id_a, 40, false);
-                deliver_gsp_rcs_abi(g, gpu, &node.classes, &nv_rs_core::gpu::rpc_abi_gen::V620_73_04);
+                deliver_gsp_rcs_abi(g, gpu, &node.classes, nv_rs_core::profile::v620_73_04::PROFILE.rpc);
                 // ChID 7: its notifier written and woken, then woken again (`krcErrorNotifyClients`).
                 // ChID 8's TSG: every member written, the two ContextDmas woken, then both again and ChID 9's
                 // channel event.

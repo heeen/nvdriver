@@ -93,25 +93,6 @@ pub struct RpcAbi {
     pub unloading_bytes: usize,
     /// `sizeof(GspSystemInfo)` when the probe compiled it, else 0 (no size check).
     pub system_info_bytes: usize,
-    /// `rpc_rc_triggered_v17_02`: offset of `rcJournalBufferSize`, the end of the fixed fields read.
-    pub rc_journal_size: usize,
-    /// Offsets of `rcChannelInfoType`, `instblkAddrLo` / `Hi`, `instblkAperture`; 0 when the release has none.
-    pub rc_channel_info_type: usize,
-    pub rc_instblk_lo: usize,
-    pub rc_instblk_hi: usize,
-    pub rc_instblk_aperture: usize,
-    /// GSP-RM asks for `ECC_NOTIFIER_WRITE_ACK` with its own `EVENT_ECC_POSSIBLE_ERR_FAST_PATH`, not with an
-    /// `EVENT_RC_TRIGGERED` of `ROBUST_CHANNEL_FAST_PATH_ERROR`.
-    pub rc_fast_path_event: bool,
-}
-
-impl RpcAbi {
-    /// From 615 CPU-RM writes a GSP RC's error notifiers itself (`_kgspRpcRCTriggered` -> `krcErrorSetNotifier`)
-    /// (and from 620 falls back to the channel's own RC event without an error ContextDma). The same change added the
-    /// instance-block fields to `rpc_rc_triggered_v17_02`, so their presence marks it.
-    pub fn cpu_rm_writes_rc_notifier(&self) -> bool {
-        self.rc_channel_info_type != 0
-    }
 }
 
 /// Encode `ALLOC_MEMORY` in the layout `id` names.

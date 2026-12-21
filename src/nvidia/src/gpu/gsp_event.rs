@@ -123,6 +123,14 @@ impl RpcAbi {
         self.layouts.iter().find(|s| name_eq(s.name, name))
     }
 
+    /// From 615 CPU-RM writes a GSP RC's error notifiers itself (`_kgspRpcRCTriggered` -> `krcErrorSetNotifier`)
+    /// (and from 620 falls back to the channel's own RC event without an error ContextDma). The same change added the
+    /// instance-block fields to `rpc_rc_triggered_v17_02`, so their presence marks it.
+    pub fn cpu_rm_writes_rc_notifier(&self) -> bool {
+        self.layout("rpc_rc_triggered_v17_02")
+            .is_some_and(|s| s.field("rcChannelInfoType").is_some())
+    }
+
     /// The request structure `rpc_<prefix>_v*` of this release.
     pub fn request(&self, prefix: &str) -> Option<&'static Struct> {
         // the extraction keeps one version per request structure (the newest the release defines)

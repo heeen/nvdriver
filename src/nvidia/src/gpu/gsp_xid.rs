@@ -27,7 +27,7 @@ pub const XID_MMU_FAULT: u32 = 31;
 pub const XID_PREEMPTIVE_REMOVAL: u32 = 45;
 /// `ROBUST_CHANNEL_FAST_PATH_ERROR`: before 615, GSP-RM asking for the notifier-write ack, not an error
 /// (580 `_kgspRpcRCTriggered` returns before any channel lookup). Later releases ask with their own event
-/// (`RpcAbi::rc_fast_path_event`).
+/// (`ECC_POSSIBLE_ERR_FAST_PATH`).
 pub const XID_FAST_PATH: u32 = 141;
 /// `rpc_os_error_log_v17_00.errString` (`char[0x100]`).
 pub const TEXT_BYTES: usize = 0x100;
@@ -52,7 +52,7 @@ pub const EMPTY_LOG_HOLD_NS: u64 = 10_000_000;
 
 /// `rpc_rc_triggered_v17_02`: `nv2080EngineType` +0x00, `chid` +0x04, `gfid` +0x08, `exceptLevel` +0x0c,
 /// `exceptType` +0x10, `scope` +0x14, `partitionAttributionId` +0x18, `mmuFaultAddrLo` +0x1c, `mmuFaultAddrHi` +0x20;
-/// from 615 also `rcChannelInfoType`, `instblkAddrLo` / `Hi` and `instblkAperture` (offsets in `RpcAbi`).
+/// from 615 also `rcChannelInfoType`, `instblkAddrLo` / `Hi` and `instblkAperture` (decoded by [`gsp_event::decode`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RcTriggered {
     pub engine: u32,

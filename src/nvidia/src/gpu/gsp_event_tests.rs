@@ -257,6 +257,7 @@ fn rc_triggered_follows_each_layout() {
         (rc.channel_info_type, rc.hang_debug_dump_staged),
         (None, None)
     );
+    assert!(!base::BASE.cpu_rm_writes_rc_notifier());
     for p in crate::profile::PROFILES.iter() {
         let mut f = fields.to_vec();
         f.push(("rcChannelInfoType", 1));
@@ -269,6 +270,7 @@ fn rc_triggered_follows_each_layout() {
         };
         assert_eq!((rc.chid, rc.except_type), (7, 31), "{}", p.version);
         assert_eq!(rc.channel_info_type, Some(1));
+        assert!(p.rpc.cpu_rm_writes_rc_notifier());
         assert_eq!(rc.instblk_addr, Some(0x1_0000_5000));
         assert_eq!(
             rc.hang_debug_dump_staged.is_some(),

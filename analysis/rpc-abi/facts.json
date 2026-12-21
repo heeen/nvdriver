@@ -8790,7 +8790,6 @@
   },
   "releases": {
     "580.178.04": {
-      "fast_path_event": false,
       "ip": 722665472,
       "layouts": {
         "rpc_alloc_memory_v13_01": {
@@ -8982,24 +8981,6 @@
             "params.perfGetClkInfoListSize": 16
           },
           "sizeof": 788
-        },
-        "rpc_rc_triggered_v17_02": {
-          "fields": {
-            "bCallbackNeeded": 40,
-            "chid": 4,
-            "exceptLevel": 12,
-            "exceptType": 16,
-            "gfid": 8,
-            "mmuFaultAddrHi": 32,
-            "mmuFaultAddrLo": 28,
-            "mmuFaultType": 36,
-            "nv2080EngineType": 0,
-            "partitionAttributionId": 24,
-            "rcJournalBuffer": 48,
-            "rcJournalBufferSize": 44,
-            "scope": 20
-          },
-          "sizeof": 48
         },
         "rpc_rm_api_control_v2A_08": {
           "fields": {
@@ -9200,7 +9181,6 @@
       "vgx_minor": 19
     },
     "615.71.09": {
-      "fast_path_event": true,
       "ip": 788922368,
       "layouts": {
         "rpc_alloc_memory_v13_01": {
@@ -9422,28 +9402,6 @@
           },
           "sizeof": 788
         },
-        "rpc_rc_triggered_v17_02": {
-          "fields": {
-            "bCallbackNeeded": 40,
-            "chid": 4,
-            "exceptLevel": 12,
-            "exceptType": 16,
-            "gfid": 8,
-            "instblkAddrHi": 52,
-            "instblkAddrLo": 48,
-            "instblkAperture": 56,
-            "mmuFaultAddrHi": 32,
-            "mmuFaultAddrLo": 28,
-            "mmuFaultType": 36,
-            "nv2080EngineType": 0,
-            "partitionAttributionId": 24,
-            "rcChannelInfoType": 44,
-            "rcJournalBuffer": 64,
-            "rcJournalBufferSize": 60,
-            "scope": 20
-          },
-          "sizeof": 64
-        },
         "rpc_rm_api_control_v2F_05": {
           "fields": {
             "params": 0,
@@ -9645,7 +9603,6 @@
       "vgx_minor": 6
     },
     "620.73.04": {
-      "fast_path_event": true,
       "ip": 806092800,
       "layouts": {
         "rpc_alloc_memory_v30_0A": {
@@ -9868,29 +9825,6 @@
             "params.perfGetClkInfoListSize": 16
           },
           "sizeof": 788
-        },
-        "rpc_rc_triggered_v17_02": {
-          "fields": {
-            "bCallbackNeeded": 40,
-            "bHangDebugDumpStaged": 60,
-            "chid": 4,
-            "exceptLevel": 12,
-            "exceptType": 16,
-            "gfid": 8,
-            "instblkAddrHi": 52,
-            "instblkAddrLo": 48,
-            "instblkAperture": 56,
-            "mmuFaultAddrHi": 32,
-            "mmuFaultAddrLo": 28,
-            "mmuFaultType": 36,
-            "nv2080EngineType": 0,
-            "partitionAttributionId": 24,
-            "rcChannelInfoType": 44,
-            "rcJournalBuffer": 68,
-            "rcJournalBufferSize": 64,
-            "scope": 20
-          },
-          "sizeof": 68
         },
         "rpc_rm_api_control_v30_0B": {
           "fields": {
@@ -10102,7 +10036,6 @@
       "vgx_minor": 12
     },
     "620.85.02": {
-      "fast_path_event": true,
       "ip": 806092800,
       "layouts": {
         "rpc_alloc_memory_v30_0A": {
@@ -10325,29 +10258,6 @@
             "params.perfGetClkInfoListSize": 16
           },
           "sizeof": 788
-        },
-        "rpc_rc_triggered_v17_02": {
-          "fields": {
-            "bCallbackNeeded": 40,
-            "bHangDebugDumpStaged": 60,
-            "chid": 4,
-            "exceptLevel": 12,
-            "exceptType": 16,
-            "gfid": 8,
-            "instblkAddrHi": 52,
-            "instblkAddrLo": 48,
-            "instblkAperture": 56,
-            "mmuFaultAddrHi": 32,
-            "mmuFaultAddrLo": 28,
-            "mmuFaultType": 36,
-            "nv2080EngineType": 0,
-            "partitionAttributionId": 24,
-            "rcChannelInfoType": 44,
-            "rcJournalBuffer": 68,
-            "rcJournalBufferSize": 64,
-            "scope": 20
-          },
-          "sizeof": 68
         },
         "rpc_rm_api_control_v30_0B": {
           "fields": {
@@ -10559,7 +10469,6 @@
       "vgx_minor": 12
     },
     "621.73.03": {
-      "fast_path_event": true,
       "ip": 806092800,
       "layouts": {
         "rpc_alloc_memory_v30_0A": {
@@ -10782,29 +10691,6 @@
             "params.perfGetClkInfoListSize": 16
           },
           "sizeof": 788
-        },
-        "rpc_rc_triggered_v17_02": {
-          "fields": {
-            "bCallbackNeeded": 40,
-            "bHangDebugDumpStaged": 60,
-            "chid": 4,
-            "exceptLevel": 12,
-            "exceptType": 16,
-            "gfid": 8,
-            "instblkAddrHi": 52,
-            "instblkAddrLo": 48,
-            "instblkAperture": 56,
-            "mmuFaultAddrHi": 32,
-            "mmuFaultAddrLo": 28,
-            "mmuFaultType": 36,
-            "nv2080EngineType": 0,
-            "partitionAttributionId": 24,
-            "rcChannelInfoType": 44,
-            "rcJournalBuffer": 68,
-            "rcJournalBufferSize": 64,
-            "scope": 20
-          },
-          "sizeof": 68
         },
         "rpc_rm_api_control_v30_0B": {
           "fields": {

@@ -34,12 +34,6 @@ pub static R580: RpcAbi = RpcAbi {
     alloc_root_bytes: 108,
     unloading_bytes: 8,
     system_info_bytes: 936,
-    rc_journal_size: 44,
-    rc_channel_info_type: 0,
-    rc_instblk_lo: 0,
-    rc_instblk_hi: 0,
-    rc_instblk_aperture: 0,
-    rc_fast_path_event: false,
 };
 
 pub static V615_71_09: RpcAbi = RpcAbi {
@@ -70,12 +64,6 @@ pub static V615_71_09: RpcAbi = RpcAbi {
     alloc_root_bytes: 108,
     unloading_bytes: 8,
     system_info_bytes: 952,
-    rc_journal_size: 60,
-    rc_channel_info_type: 44,
-    rc_instblk_lo: 48,
-    rc_instblk_hi: 52,
-    rc_instblk_aperture: 56,
-    rc_fast_path_event: true,
 };
 
 pub static V620_73_04: RpcAbi = RpcAbi {
@@ -106,12 +94,6 @@ pub static V620_73_04: RpcAbi = RpcAbi {
     alloc_root_bytes: 108,
     unloading_bytes: 8,
     system_info_bytes: 960,
-    rc_journal_size: 64,
-    rc_channel_info_type: 44,
-    rc_instblk_lo: 48,
-    rc_instblk_hi: 52,
-    rc_instblk_aperture: 56,
-    rc_fast_path_event: true,
 };
 
 pub static V620_85_02: RpcAbi = RpcAbi {
@@ -142,12 +124,6 @@ pub static V620_85_02: RpcAbi = RpcAbi {
     alloc_root_bytes: 108,
     unloading_bytes: 8,
     system_info_bytes: 960,
-    rc_journal_size: 64,
-    rc_channel_info_type: 44,
-    rc_instblk_lo: 48,
-    rc_instblk_hi: 52,
-    rc_instblk_aperture: 56,
-    rc_fast_path_event: true,
 };
 
 pub static V621_73_03: RpcAbi = RpcAbi {
@@ -178,12 +154,6 @@ pub static V621_73_03: RpcAbi = RpcAbi {
     alloc_root_bytes: 108,
     unloading_bytes: 8,
     system_info_bytes: 960,
-    rc_journal_size: 64,
-    rc_channel_info_type: 44,
-    rc_instblk_lo: 48,
-    rc_instblk_hi: 52,
-    rc_instblk_aperture: 56,
-    rc_fast_path_event: true,
 };
 
 pub static ABIS: [(&str, &RpcAbi); 5] = [
