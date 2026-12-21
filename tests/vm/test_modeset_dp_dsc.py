@@ -2147,6 +2147,9 @@ static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *dev) { (void)dev
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {
     (void)dev; (void)hs; (void)pre_modeset;
 }
+static void nvdisp_core_update(struct nv_rs_kms_device *d, u32 update, u32 win_mask) {
+    (void)d; (void)update; (void)win_mask;
+}
 static void nvdisp_pb_kickoff(void *c, u32 put) {
     (void)c; (void)put;
     if (saw_cursor_disable_push)
@@ -2925,6 +2928,9 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     (void)pb; (void)m; (void)d; *put += 8U;
 }}
 static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
+static void nvdisp_core_update(struct nv_rs_kms_device *d, u32 update, u32 win_mask) {{
+    (void)d; (void)update; (void)win_mask;
+}}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; }}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     (void)c; (void)put;
