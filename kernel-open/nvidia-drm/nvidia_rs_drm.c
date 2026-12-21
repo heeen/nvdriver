@@ -394,8 +394,8 @@ struct drm_nvidia_syncobj_get_syncfd_params {
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID, \
 		 struct drm_nvidia_get_drm_file_unique_id_params)
 #define DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT \
-	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT, \
-		 struct drm_nvidia_semsurf_export_to_syncobj_point_params)
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT, \
+		struct drm_nvidia_semsurf_export_to_syncobj_point_params)
 #define DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_SYNCOBJ_GET_SYNCFD, \
 		 struct drm_nvidia_syncobj_get_syncfd_params)
