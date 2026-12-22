@@ -85,6 +85,21 @@ class CliTests(unittest.TestCase):
             self.assertEqual(warned.returncode, 0)
             self.assertIn("not checked", warned.stderr)
 
+    def test_one_macro_at_two_depths_parses(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d) / "two_depths.c"
+            src.write_text("#if 1\n#if defined(X)\nint f(void) {\n#else\nint f(void);\n#endif\n#endif\n"
+                           "#if defined(X)\n\treturn -ETIMEDOUT; /* expect R1 */\n}\n#else\n#endif\n")
+            self.assertEqual(found(src), expected(src))
+
+    def test_a_line_only_an_unbalanced_variant_keeps_is_parse_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = pathlib.Path(d) / "bad.c"
+            bad.write_text("#if defined(A)\nint f(void);\n#else\nint f(void) {\n#endif\n")
+            r = run(str(bad))
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn("unclosed", r.stderr)
+
     def test_warn_only_reports_and_exits_0(self):
         r = run("--warn-only", str(FIXTURES / "r2_fail.c"))
         self.assertEqual(r.returncode, 0)

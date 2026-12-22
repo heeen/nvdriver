@@ -15,12 +15,13 @@ brace blocks are tracked.  Rules:
       An expiry test whose condition can be bypassed (`if (!ret && debug)`), or that
       sits in a conditional body the wait is not in, does not stop the scan.  A
       disjunction that is true whenever expiry holds (`if (!ret || debug)`) is not
-      bypassable.  Every #if/#elif/#else branch is scanned; a one-arm
-      group keeps an implicit empty arm, and complementary `#ifdef A` /
-      `#ifndef A` guards are not both kept in one scan.
-      Limits: conditions are matched as text.  A `!(...)` group is ignored, so an expiry
-      test written as one is missed; an outer condition is never evaluated, so a report
-      under `else if (!ret)` does not cover a later silent `!ret`.
+      bypassable.  Every #if/#elif/#else branch is scanned, and complementary
+      `#ifdef A` / `#ifndef A` guards are not both kept in one scan.
+      Limits: a one-arm group without such a counterpart is always scanned with its body, so
+      a report in it hides the silent path of a build without it.  Conditions are matched
+      as text.  A `!(...)` group is ignored, so an expiry test written as one is missed;
+      an outer condition is never evaluated, so a report under `else if (!ret)` does not
+      cover a later silent `!ret`.
   R2  (void) cast of an RM status helper (`*_status`, `kms_rm_*`, `nv_rs_rmapi_*`,
       `*_rm_control`, `*_rm_free*`), including a grouped operand `(void)(call())`.
   R3  a function whose whole body is `(void)x(...);` (a status-discarding wrapper).
@@ -485,14 +486,23 @@ def _bypassable(wait_name, var, text):
 
 
 def scan_c(src):
-    """Findings of every preprocessor branch variant, each once."""
-    found = []
+    """Findings of every preprocessor branch variant, each once.
+
+    A variant can take one macro both ways at two depths, which no build does, and then not parse.
+    That is an error only when it keeps a line that no other variant scanned."""
+    found, scanned, failed = [], set(), []
     for pick, polarity in scan_configs(src):
+        kept = {n for n, line in enumerate(strip_c(src, pick, polarity).split("\n")) if line.strip()}
         try:
             f = CFile(src, pick, polarity)
         except ParseError as e:
-            raise ParseError(f"#if branch {pick}: {e}") from None
+            failed.append((kept, f"#if branch {pick}: {e}"))
+            continue
+        scanned |= kept
         found += [fd for fd in _scan_c(f) if fd not in found]
+    for kept, error in failed:
+        if not kept <= scanned:
+            raise ParseError(error)
     return found
 
 
@@ -524,11 +534,13 @@ def _scan_c(f):
         if cond is not None:
             text = blank(code, m.start(), call_end)[cond + 1:f.parens[cond]]
             text = text[:m.start() - cond - 1] + "X" + text[m.start() - cond:]
-            if expiry_test(m.group(0), "X", text) and not REPORT_RE.search(f.branch_region(cond)):
-                branches.append((cond, f.branch_end(cond)))
-                findings.append((f.line(cond), "R1",
-                                 f"{m.group(0).rstrip('( ')} expiry branch without a report"))
-            continue
+            text = re.sub(r"\(\s*\w+\s*=\s*X\s*\)", "X", text)  # `(ret = wait()) == 0` tests the wait
+            if expiry_test(m.group(0), "X", text):
+                if not REPORT_RE.search(f.branch_region(cond)):
+                    branches.append((cond, f.branch_end(cond)))
+                    findings.append((f.line(cond), "R1",
+                                     f"{m.group(0).rstrip('( ')} expiry branch without a report"))
+                continue
         stmt0 = f.stmt_start(m.start())
         a = re.search(r"\b([A-Za-z_]\w*)\s*=\s*$", code[stmt0:m.start()])
         if not a:
