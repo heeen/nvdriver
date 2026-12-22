@@ -5,7 +5,7 @@
  * The tracepoints live once, in nvidia_rs.ko (nvidia/nv_rs_trace.h); the other modules and the
  * Rust core call the exported nv_rs_trace_*() emitters declared here.
  *
- * Every error path reports itself through one of these:
+ * Every error path reports itself through one of these (tools/check_silent_errors.py looks for others):
  *   NV_RS_FAIL(module, rc, fmt, ...)    log "module: function: message", trace it, yield rc
  *   NV_RS_CHECK(module, expr)           evaluate an int status; nonzero is logged and traced
  *   NV_RS_WAIT_TIMEOUT(module, expired, budget_ms, fmt, ...)
