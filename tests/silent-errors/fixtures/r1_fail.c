@@ -141,3 +141,63 @@ static int poll_grouped_or_silent(void __iomem *reg, bool debug)
 		return -EIO;
 	return 0;
 }
+
+/* On expiry with `debug` false the warning does not run. */
+static int negated_test(wait_queue_head_t *wq, bool cond, bool debug)
+{
+	long ret;
+
+	ret = wait_event_timeout(*wq, cond, HZ);
+	if (!(ret == 0) || debug)
+		pr_warn("demo: progress\n");
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
+
+/* Only the A && !B build has this return. */
+static int nested_arms(void)
+{
+#if defined(NESTED_A)
+#if defined(NESTED_B)
+	return 0;
+#else
+	return -ETIMEDOUT; /* expect R1 */
+#endif
+#else
+	return 0;
+#endif
+}
+
+static int nested_report(wait_queue_head_t *wq, bool cond, bool debug)
+{
+	if (!wait_event_timeout(*wq, cond, HZ)) /* expect R1 */
+		if (debug)
+			pr_warn("demo: expired\n");
+	if (!wait_event_timeout(*wq, cond, HZ)) /* expect R1 */
+		if (debug) {
+			pr_warn("demo: expired\n");
+		}
+	return 0;
+}
+
+static int guarded_handler(wait_queue_head_t *wq, bool cond, bool debug)
+{
+	long ret;
+
+	ret = wait_event_timeout(*wq, cond, HZ);
+	if (debug) {
+		if (!ret) {
+			pr_warn("demo: expired\n");
+		}
+	}
+	if (!ret) /* expect R1 */
+		return -EIO;
+	ret = wait_event_timeout(*wq, cond, HZ);
+	if (debug)
+		if (!ret)
+			pr_warn("demo: expired\n");
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
