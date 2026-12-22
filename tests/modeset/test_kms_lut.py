@@ -110,6 +110,7 @@ SHIM = r"""
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -245,7 +246,7 @@ static void kms_close_device(struct nv_rs_kms_device *d) { d->refcount--; }
 LUT_MAIN = r"""
 static struct nv_rs_kms_device dev;
 static struct drm_color_lut ramp[NV_RS_KMS_LUT_SIZE];
-static bool revoked;
+static bool revoked, will_flip = true;
 static pthread_t thread;
 
 static void open_dev(int how) {
@@ -264,9 +265,12 @@ static void open_dev(int how) {
 static void suspend_bar1(void) { WRITE_ONCE(bar1_live, false); kms_revoke_dyn_bar1(7); WRITE_ONCE(revoked, true); }
 static void *suspend_thread(void *p) { suspend_bar1(); return p; }
 static void suspend_during_store(void) {
+    u64 epoch = READ_ONCE(dev.bar1_revoke_epoch);
+
     assert(pthread_create(&thread, NULL, suspend_thread, NULL) == 0);
-    usleep(100000);
-    /* the revocation has closed admission and now waits for the fill */
+    /* the epoch moves after admission closed; run_harness's timeout bounds the wait */
+    while (READ_ONCE(dev.bar1_revoke_epoch) == epoch) sched_yield();
+    usleep(100000); /* time for a revocation that does not wait for the fill to finish */
     assert(!READ_ONCE(bar1_live) && !READ_ONCE(revoked) && io_maps == 1);
 }
 /* One gamma commit of head 1, published as kms_hw_commit_head does */
@@ -278,7 +282,7 @@ static int gamma_commit(struct nv_rs_kms_head_state *hs, u16 level) {
 
     for (i = 0; i < NV_RS_KMS_LUT_SIZE; i++) ramp[i].red = level;
     memcpy(vram_before, vram, sizeof(vram));
-    rc = kms_prepare_head_color(&dev, 1, hs, &c);
+    rc = kms_prepare_head_color(&dev, 1, hs, &c, will_flip);
     assert(windows == 0 && io_maps == 0 && held == 0); /* nothing is held after a fill or a failed one */
     if (rc) {
         assert(memcmp(&before, hs, sizeof(before)) == 0 && memcmp(vram_before, vram, sizeof(vram)) == 0);
@@ -312,6 +316,9 @@ int main(void) {
     ioremap_fails = true; assert(gamma_commit(&hs, 300) == -EIO); ioremap_fails = false;
     calls = map_calls;
     retired = false; assert(gamma_commit(&hs, 300) == -EBUSY && map_calls == calls); retired = true;
+    assert(warnings == 3 && hs.lut_slot == 5);
+    /* no flip to carry the ILUT and CSC: nothing changes, and that is not worth a warning */
+    will_flip = false; assert(gamma_commit(&hs, 300) == -EAGAIN && map_calls == calls); will_flip = true;
     assert(warnings == 3 && hs.lut_slot == 5);
 
     /* revoked between the RM mapping and the fill: refused */

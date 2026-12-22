@@ -4368,9 +4368,10 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 }}
 #define NV_RS_KMS_COMMIT_COLOR_DEFERRED 1
 static int mock_color_rc;
+static bool mock_color_will_flip;
 static int kms_prepare_head_color(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs,
-                                 const struct nv_rs_kms_head_commit *c) {{
-    (void)d; (void)h; (void)hs; (void)c; return mock_color_rc;
+                                 const struct nv_rs_kms_head_commit *c, bool will_flip) {{
+    (void)d; (void)h; (void)hs; (void)c; mock_color_will_flip = will_flip; return mock_color_rc;
 }}
 static int kms_lut_family(const struct nv_rs_kms_device *d) {{
     return d->caps.window_channel_class >= 0xc57eU ? 1 : 0;
@@ -4860,8 +4861,16 @@ int main(void) {{
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
             assert(detach_kickoff_calls == kicks + 1U);
             mock_color_rc = 0;
-            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && mock_color_will_flip);
         }}
+        /* Without a framebuffer the colour step is told that no window update goes out, on the fast path
+         * and in a modeset. */
+        c.primary_mem = NULL;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && !mock_color_will_flip);
+        mock_color_will_flip = true;
+        dev.heads[0].hw_active = false;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && !mock_color_will_flip);
+        assert(dev.heads[0].hw_active);
     }}
     return 0;
 }}
