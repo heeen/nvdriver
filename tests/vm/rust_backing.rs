@@ -1048,3 +1048,8 @@ pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
     let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
     -19
 }
+
+/// Guest stub of the ACPI NVPCF notify: no GA10x GPU to post the event for, as in the `nv_rs_edu_guest` body of this
+/// function in `src/nvidia/kernel/lib.rs`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}
