@@ -408,21 +408,28 @@ fn resources_for_arch(
     if (space == Space::System || backing_is_system) && compr_req == 1 {
         return Err(status::NOT_SUPPORTED);
     }
+    // `memmgrChooseKind_TU102` has no kind for FONT (4), INSTANCE (7) and ZCULL (9): it leaves
+    // NV_MMU_PTE_KIND_INVALID, logs that and succeeds. Not compressible, so COMPR becomes NONE.
+    let no_kind = turing_plus && matches!(params.kind, 4 | 7 | 9);
     // Turing+ (`memmgrAllocHal_GM107` + `memmgrChooseKind_TU102` + `kmemsysAllocComprResources_KERNEL`):
     // 1:1 physical-address CBC compression is backed by GSP-RM for non-4 KiB FB/Virtual surfaces.
-    let effective_compr =
-        if turing_plus && !backing_is_system && space != Space::System && compr_req != 0 {
-            if page == PAGE_4K {
-                if compr_req == 1 {
-                    return Err(status::NOT_SUPPORTED);
-                }
-                0
-            } else {
-                compr_req
+    let effective_compr = if turing_plus
+        && !no_kind
+        && !backing_is_system
+        && space != Space::System
+        && compr_req != 0
+    {
+        if page == PAGE_4K {
+            if compr_req == 1 {
+                return Err(status::NOT_SUPPORTED);
             }
-        } else {
             0
-        };
+        } else {
+            compr_req
+        }
+    } else {
+        0
+    };
     // Pre-Turing (`580.196.07` `_nv043849rm` -> `_nv043847rm` -> `_nv043846rm`):
     // BLOCK_LINEAR (`(attr >> 16) & 3 == 2`) DEPTH (1) / STENCIL (16) selects a Fermi–Volta
     // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
@@ -431,7 +438,9 @@ fn resources_for_arch(
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
-    params.format = if turing_plus && matches!(params.kind, 1 | 16) {
+    params.format = if no_kind {
+        0x07 // NV_MMU_PTE_KIND_INVALID
+    } else if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
         if params.kind == 1 && depth == 0 {
             return Err(status::INVALID_ARGUMENT);

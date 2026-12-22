@@ -1193,6 +1193,40 @@ fn vid_heap_replies_match_the_stock_capture() {
     }
 }
 
+/// `memmgrChooseKind_TU102` (580.178.04 and 620.73.04, read, not recorded) knows no kind for three memory types.
+#[test]
+fn types_without_a_kind_reply_the_invalid_kind_uncompressed() {
+    let (mut node, who, client) = tu104_node();
+    // system memory; video memory with 64 KiB pages and COMPR_ANY; with 4 KiB pages and COMPR_REQUIRED
+    for attr in [0x0a00_0000u32, 0x0100_2000, 0x0080_1000] {
+        for (kind, format) in [(4u32, 7), (7, 7), (9, 7), (3, 0)] {
+            let mut request = [0u8; 0xb8];
+            for (at, value) in [
+                (8, 2),
+                (0x28, 0x474c_0000),
+                (0x30, kind),
+                (0x34, 0x8000),
+                (0x38, attr),
+            ] {
+                request[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            }
+            request[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            let reply = vid_heap(&mut node, who, client, &request);
+            if format != 0 {
+                assert_eq!(word(&reply, 0x14), 0, "type {kind} attr {attr:#x}: status");
+                assert_eq!(word(&reply, 0x3c), format, "type {kind} attr {attr:#x}");
+                assert_eq!(
+                    word(&reply, 0x38) >> 12 & 3,
+                    0,
+                    "type {kind} attr {attr:#x}: COMPR"
+                );
+            } else {
+                assert_ne!(word(&reply, 0x3c), 7, "VIDEO has a kind, attr {attr:#x}");
+            }
+        }
+    }
+}
+
 /// A TU104 with 7.5 GiB of client video memory, a client of it and its device, handle 0x101.
 fn tu104_node() -> (Box<Node>, Caller, u32) {
     let mut node = Box::new(Node::new());
