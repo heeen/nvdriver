@@ -112,6 +112,8 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
 #define READ_ONCE(x) (x)
+static int nv_rs_test_kms_fail(int rc, const char *fmt, ...) { (void)fmt; return rc; }
+#define kms_fail(rc, ...) nv_rs_test_kms_fail((rc), __VA_ARGS__)
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kfree free
