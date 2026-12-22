@@ -151,10 +151,6 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
 ) -> bool {
     while let Some(mut rc) = g.peek_rc_notify() {
-        if rc.ack {
-            g.pop_rc_notify();
-            continue;
-        }
         let outcome = objs::rc_triggered(
             g,
             &mut rc,
@@ -175,7 +171,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
                 );
             }
             g.keep_rc_notify(rc);
-            g.flush_ecc_ack();
+            g.flush_new_ecc_acks();
             schedule_events_later();
             return !hold;
         }
@@ -199,7 +195,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         }
     }
     g.rc_not_busy();
-    g.flush_ecc_ack();
+    g.flush_new_ecc_acks();
     true
 }
 
@@ -18777,6 +18773,36 @@ mod tests {
             assert_eq!(pass(gsp, ST_BUSY_RETRY), 1);
             assert_eq!(pass(gsp, 0), 2);
             assert!(!gsp.has_rc_notify() && !gsp.ecc_ack_owed());
+
+            // a new channel takes the ChID: its records go, the acks wait for the ones before them or are owed
+            gsp.test_push_rc_notify(rc);
+            gsp.test_owe_ecc_ack();
+            assert!(!gsp.ecc_ack_owed());
+            gsp.purge_rc_notify(7, 0);
+            assert!(!gsp.has_rc_notify() && gsp.ecc_ack_owed());
+            gsp.test_push_rc_notify(RcNotify { chid: 8, ..rc });
+            gsp.test_push_rc_notify(rc);
+            gsp.test_owe_ecc_ack();
+            gsp.purge_rc_notify(7, 0);
+            assert_eq!(gsp.peek_rc_notify().map(|rc| (rc.chid, rc.acks_after)), Some((8, 1)));
+        });
+    }
+
+    /// After a failed send, handling more RCs in the same pass does not try again; the deferred pass does.
+    #[test]
+    fn a_failed_ecc_ack_is_tried_once_per_pass() {
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let before = gsp.test_cmdq_writes();
+            gsp.test_owe_ecc_ack();
+            gsp.test_ecc_ack_failed();
+            gsp.flush_new_ecc_acks();
+            assert!(gsp.ecc_ack_owed());
+            assert_eq!(gsp.test_cmdq_writes(), before);
+            gsp.flush_async();
+            assert!(!gsp.ecc_ack_owed());
+            gsp.test_owe_ecc_ack();
+            gsp.flush_new_ecc_acks();
+            assert_eq!(gsp.test_cmdq_writes() - before, 2);
         });
     }
 

@@ -826,8 +826,8 @@ pub(crate) struct RcNotify {
     /// ([`Ga10xGsp::release_rc_notify`]): it names no channel any more, and `gone` keeps what the handler needs of it.
     pub channel_gone: bool,
     pub gone: GoneChannel,
-    /// Not an RC: GSP-RM asked here for an `ECC_NOTIFIER_WRITE_ACK` ([`Ga10xGsp::owe_ecc_ack`]).
-    pub ack: bool,
+    /// `ECC_NOTIFIER_WRITE_ACK`s GSP-RM asked for after this record and before the next one ([`Ga10xGsp::owe_ecc_ack`]).
+    pub acks_after: u32,
 }
 
 /// What an `RC_TRIGGERED` handler needs of the channel its record named once the channel is freed
@@ -880,7 +880,7 @@ impl RcNotify {
     /// (`_kgspRpcRCTriggered` looks a channel up only under `IS_GFID_PF`).
     pub(crate) fn names(&self, chid: u32, inst: u64) -> bool {
         const INST_BLOCK_APERTURE_VIDEO_MEMORY: u32 = 0;
-        if self.gfid != 0 || self.channel_gone || self.ack {
+        if self.gfid != 0 || self.channel_gone {
             false
         } else if self.info_type == nv_rs_core::gpu::gsp_event::RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
             self.chid == chid
@@ -1036,8 +1036,10 @@ pub(crate) struct Ga10xGsp {
     pub scrub_rc: bool,
     /// `ECC_NOTIFIER_WRITE_ACK`s due, one per request (`_kgspRpcEccPossibleErrFastPath`; 580.178.04:
     /// `_kgspRpcRCTriggered` on `ROBUST_CHANNEL_FAST_PATH_ERROR`); sent by [`Self::flush_async`] once the message
-    /// being read is done. A request behind queued RCs waits in `rc_notify` first ([`Self::owe_ecc_ack`]).
+    /// being read is done. A request behind queued RCs waits with the last of them first ([`Self::owe_ecc_ack`]).
     ecc_acks_owed: u32,
+    /// The last send failed: only the deferred event pass tries again ([`Self::flush_new_ecc_acks`]).
+    ecc_ack_failed: bool,
     /// Sends of the owed `ECC_NOTIFIER_WRITE_ACK` that published nothing, in a row: deferred event passes retry it
     /// until [`ECC_ACK_RETRIES`], then it is dropped and logged.
     ecc_ack_tries: u8,
@@ -2893,7 +2895,7 @@ impl Ga10xGsp {
                     tsg_gate: 0,
                     channel_gone: false,
                     gone: GoneChannel::default(),
-                    ack: false,
+                    acks_after: 0,
                 });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
@@ -3054,7 +3056,11 @@ impl Ga10xGsp {
     /// Queues an RC for [`crate::ga10x_objects::rc_triggered`] and asks for an event pass. Only a failed allocation
     /// loses the record.
     fn push_rc_notify(&mut self, rc: RcNotify) {
-        if !self.queue_rc_notify(rc) {
+        let q = &mut self.rc_notify.0;
+        if q.len() == q.cap() && self.rc_notify_head > 0 {
+            retain_untaken(q, &mut self.rc_notify_head, |_| true);
+        }
+        if !q.reserve_one() || q.push(rc).is_none() {
             self.error(
                 b"GSP-RM: RC not queued (no memory), record not handled (engine, chid, type)\0",
                 u64::from(rc.engine),
@@ -3062,22 +3068,11 @@ impl Ga10xGsp {
                 u64::from(rc.except_type),
                 0,
             );
-        }
-    }
-
-    /// Appends `rc` to the RC queue and asks for an event pass. `false` when there is no memory for it.
-    fn queue_rc_notify(&mut self, rc: RcNotify) -> bool {
-        let q = &mut self.rc_notify.0;
-        if q.len() == q.cap() && self.rc_notify_head > 0 {
-            retain_untaken(q, &mut self.rc_notify_head, |_| true);
-        }
-        if !q.reserve_one() || q.push(rc).is_none() {
-            return false;
+            return;
         }
         // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
         // event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any context.
         unsafe { nv_rs_rmapi_engine_events_later() };
-        true
     }
 
     /// The oldest RC waiting for its error notifier ([`Self::push_rc_notify`]); it stays queued until
@@ -3116,6 +3111,12 @@ impl Ga10xGsp {
         self.owe_ecc_ack();
     }
 
+    /// The last ack send failed.
+    #[cfg(test)]
+    pub(crate) fn test_ecc_ack_failed(&mut self) {
+        self.ecc_ack_failed = true;
+    }
+
     /// A pass found the head of the RC queue busy at `now_ns`: whether the Xid lines still wait ([`RcXidHold::busy`]).
     pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
         self.rc_xid_hold.busy(now_ns)
@@ -3144,15 +3145,13 @@ impl Ga10xGsp {
         }
     }
 
-    /// Drops the record [`Self::peek_rc_notify`] returned; an ack request is owed from now on. A queue whose records
-    /// are all taken is emptied, so `rc_notify_head` is 0 whenever nothing waits.
+    /// Drops the record [`Self::peek_rc_notify`] returned; the acks asked for after it are owed from now on. A queue
+    /// whose records are all taken is emptied, so `rc_notify_head` is 0 whenever nothing waits.
     pub(crate) fn pop_rc_notify(&mut self) {
         let Some(rc) = self.peek_rc_notify() else {
             return;
         };
-        if rc.ack {
-            self.ecc_acks_owed = self.ecc_acks_owed.saturating_add(1);
-        }
+        self.ecc_acks_owed = self.ecc_acks_owed.saturating_add(rc.acks_after);
         self.rc_notify_head += 1;
         if self.rc_notify_head == self.rc_notify.0.len() {
             // all taken: the allocation stays for the next burst
@@ -3184,8 +3183,19 @@ impl Ga10xGsp {
 
     /// A new channel takes `chid` and instance block `inst`: the queued RCs naming them arrived before it existed
     /// and were of no live channel (stock finds none: `NV_ERR_INVALID_CHANNEL`), and none is written to its notifier.
+    /// The acks asked for after a dropped record wait with the one before it, or are owed now without one.
     pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
         if self.has_rc_notify() {
+            let head = self.rc_notify_head;
+            let mut before: Option<&mut RcNotify> = None;
+            for rc in self.rc_notify.0.as_mut_slice().iter_mut().skip(head) {
+                if !rc.names(chid, inst) {
+                    before = Some(rc);
+                } else {
+                    let acks = before.as_mut().map_or(&mut self.ecc_acks_owed, |b| &mut b.acks_after);
+                    *acks = acks.saturating_add(rc.acks_after);
+                }
+            }
             retain_untaken(&mut self.rc_notify.0, &mut self.rc_notify_head, |rc| {
                 !rc.names(chid, inst)
             });
@@ -3203,13 +3213,17 @@ impl Ga10xGsp {
     }
 
     /// GSP-RM asked for an `ECC_NOTIFIER_WRITE_ACK`: it says that the notifiers of the RCs before the request are
-    /// written, so the request takes its place in the RC queue and is owed once they are done, whatever comes after it.
+    /// written, so the ack waits with the last queued one, whatever comes after it. It takes no room in the queue.
     fn owe_ecc_ack(&mut self) {
-        let behind_rcs = self.has_rc_notify();
-        // no memory to queue it: an early ack rather than none
-        if !behind_rcs || !self.queue_rc_notify(RcNotify { ack: true, ..RcNotify::default() }) {
-            self.ecc_acks_owed = self.ecc_acks_owed.saturating_add(1);
-        }
+        let head = self.rc_notify_head;
+        let acks = self
+            .rc_notify
+            .0
+            .as_mut_slice()
+            .get_mut(head..)
+            .and_then(|waiting| waiting.last_mut())
+            .map_or(&mut self.ecc_acks_owed, |rc| &mut rc.acks_after);
+        *acks = acks.saturating_add(1);
     }
 
     /// Requests owed to GSP-RM that were raised while one of its messages was being read: sent now, without waiting
@@ -3227,9 +3241,11 @@ impl Ga10xGsp {
             let Err((e, published)) = self.send_async(f, &[]) else {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
+                self.ecc_ack_failed = false;
                 continue;
             };
             self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(1);
+            self.ecc_ack_failed = true;
             self.error(
                 b"ECC_NOTIFIER_WRITE_ACK not sent (errno, published, tries)\0",
                 e as u64,
@@ -3250,6 +3266,19 @@ impl Ga10xGsp {
                 unsafe { nv_rs_rmapi_engine_events_later() };
             }
             return;
+        }
+    }
+
+    /// Sends the acks whose RCs an event pass just handled ([`Self::flush_async`]). After a failed send it leaves them
+    /// to the next deferred pass: each try can wait for queue space under the RM API lock and counts against
+    /// [`ECC_ACK_RETRIES`], so one pass makes at most one that fails.
+    pub(crate) fn flush_new_ecc_acks(&mut self) {
+        if !self.ecc_ack_failed {
+            self.flush_async();
+        } else if self.ecc_ack_owed() {
+            // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
+            // event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any context.
+            unsafe { nv_rs_rmapi_engine_events_later() };
         }
     }
 
