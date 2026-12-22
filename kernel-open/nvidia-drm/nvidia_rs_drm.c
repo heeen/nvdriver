@@ -3742,7 +3742,7 @@ static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *nv_dev,
 	if (nonblock)
 		return completion_done(&cs->commit->hw_done) ? 0 : -EBUSY;
 	ret = wait_for_completion_interruptible_timeout(&cs->commit->hw_done, 10 * HZ);
-	if (!ret)
+	if (NV_RS_WAIT_TIMEOUT("nvidia_rs_drm", ret == 0, 10000, "boot CRTC commit hardware"))
 		return -ETIMEDOUT;
 	return ret < 0 ? (int)ret : 0;
 }
