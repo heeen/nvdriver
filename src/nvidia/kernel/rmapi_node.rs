@@ -9757,13 +9757,22 @@ const NVOS61_OP: u32 = 0x3d;
 const NVOS61_LEN: usize = 0x38;
 const NVOS61_STATUS: usize = 0x34;
 
-fn note_failed_kernel_status(escape: u32, id: u32, status: u32) {
-    if status == 0 {
-        return;
+/// Whether `status` is a failure of the kernel-client op, not success or an answer its caller expects.
+fn kernel_status_is_failure(escape: u32, id: u32, status: u32) -> bool {
+    match (escape, id, status) {
+        (_, _, 0) => false,
+        // NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER on a value already reached
+        // (NV_ERR_ALREADY_SIGNALLED); the caller then signals at once.
+        (0x2a, 0x00da_0003, 0x7b) => false,
+        // NV_ESC_RM_FREE of an object that is already gone (NV_ERR_OBJECT_NOT_FOUND). Stock answers NV_OK
+        // (RS_COMPATABILITY_MODE in serverFreeResourceTreeLockAndFindResource, ogkm-620.85.02 rs_server.c).
+        (0x29, _, 0x57) => false,
+        _ => true,
     }
-    // An answer, not a failure: NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER on a value already reached
-    // (NV_ERR_ALREADY_SIGNALLED); the caller then signals at once.
-    if escape == 0x2a && id == 0x00da_0003 && status == 0x7b {
+}
+
+fn note_failed_kernel_status(escape: u32, id: u32, status: u32) {
+    if !kernel_status_is_failure(escape, id, status) {
         return;
     }
     #[cfg(not(nv_rs_edu_guest))]
@@ -13163,6 +13172,24 @@ mod live_pdi_tests {
         gm200.gp100_pdi = Some(0x1111_2222_3333);
         refresh_live_pdi_from_fuses(&mut gm200, &|_| Some(0x1234_5678));
         assert_eq!(gm200.gp100_pdi, None);
+    }
+}
+
+#[cfg(test)]
+mod kernel_status_tests {
+    use super::kernel_status_is_failure;
+
+    #[test]
+    fn only_expected_answers_are_not_failures() {
+        assert!(!kernel_status_is_failure(0x29, 0, 0));
+        assert!(!kernel_status_is_failure(0x29, 0, 0x57));
+        assert!(!kernel_status_is_failure(0x2a, 0x00da_0003, 0x7b));
+        // A refused free, and the same statuses from any other op, stay failures.
+        assert!(kernel_status_is_failure(0x29, 0, 0x40));
+        assert!(kernel_status_is_failure(0x29, 0, 0x7b));
+        assert!(kernel_status_is_failure(0x2b, 0xc570, 0x57));
+        assert!(kernel_status_is_failure(0x2a, 0x00da_0003, 0x57));
+        assert!(kernel_status_is_failure(0x2a, 0x00da_0004, 0x7b));
     }
 }
 
