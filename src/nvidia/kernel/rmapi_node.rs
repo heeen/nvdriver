@@ -870,9 +870,16 @@ fn bar1_dynamic_map_raw(
     crate::ga10x::bar1_map_dynamic(gpu_id, extents, read_only, allow_discontig, out_extents)
 }
 
-/// RM/CPU BAR1 maps keep stock `NV_ERR_NO_MEMORY` when the dynamic window is full
-/// (`gvaspaceAlloc_IMPL` maps `eheapAlloc` failure to `0x51`). The dma-buf path uses
-/// `bar1_dynamic_map_raw` so a full window stays `0x1a` and becomes `-ENOSPC`.
+/// The status of an RM/CPU BAR1 map: a full dynamic window is stock's `NV_ERR_NO_MEMORY` (`0x51`;
+/// `gvaspaceAlloc_IMPL` returns it for every `eheapAlloc` failure, `gpu_vaspace.c:1213-1217`, 620.85.02).
+/// dma-buf maps skip this, so there a full window stays `0x1a` and becomes `-ENOSPC` (stock divergence SD-34).
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_bar1_map_status(st: nv_rs_abi::NvStatus) -> nv_rs_abi::NvStatus {
+    use nv_rs_core::rmapi::status;
+    if st == status::INSUFFICIENT_RESOURCES { status::NO_MEMORY } else { st }
+}
+
+/// Dynamic BAR1 map for RM/CPU mappings, see [`rm_bar1_map_status`].
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn bar1_dynamic_map(
@@ -882,12 +889,7 @@ pub(crate) fn bar1_dynamic_map(
     allow_discontig: bool,
     out_extents: &mut crate::kernel_vec::KernelVec<nv_rs_core::rmapi::memory::Extent>,
 ) -> Result<u64, nv_rs_abi::NvStatus> {
-    match bar1_dynamic_map_raw(gpu_id, extents, read_only, allow_discontig, out_extents) {
-        Err(st) if st == nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES => {
-            Err(nv_rs_core::rmapi::status::NO_MEMORY)
-        }
-        other => other,
-    }
+    bar1_dynamic_map_raw(gpu_id, extents, read_only, allow_discontig, out_extents).map_err(rm_bar1_map_status)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1043,17 +1045,17 @@ fn map_hybrid_bar1_pieces_with(
 
 /// Maps the dynamic portion of a hybrid BAR1 segment list and merges static + dynamic BAR1
 /// extents in original byte order. On failure unmaps any dynamic BAR1 cookie before returning.
+/// For RM/CPU mappings, see [`rm_bar1_map_status`].
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn map_hybrid_bar1_pieces(
-    gpu: u32,
+fn map_hybrid_bar1_pieces(
+    ops: &mut impl HybridBar1Ops,
     pieces: &[nv_rs_core::gpu::ga10x_gsp::HybridBar1Piece],
     dyn_pairs: &[(u64, u64)],
     coalesce: bool,
     out_extents: &mut crate::kernel_vec::KernelVec<nv_rs_core::rmapi::memory::Extent>,
 ) -> Result<u64, nv_rs_abi::NvStatus> {
-    let mut ops = GpuHybridBar1Ops(gpu);
-    map_hybrid_bar1_pieces_with(pieces, dyn_pairs, coalesce, &mut ops, out_extents)
+    map_hybrid_bar1_pieces_with(pieces, dyn_pairs, coalesce, ops, out_extents).map_err(rm_bar1_map_status)
 }
 
 /// Classifies `gpu_id`'s runtime BAR1 identity state for [`modeset_bar1_window`], keeping
@@ -11541,11 +11543,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_bar1_map(
         };
         let static_end = g.mem.bar1_mapped;
         let dyn_active = g.dyn_bar1.is_active();
-        // Only ranges above the static window need a live runtime; the resolver below checks that.
+        // Only ranges above the static window need an active, live runtime; the resolver below checks that.
         let dyn_live = dyn_active && nv_rs_rmapi_dyn_bar1_is_live(gpu_id);
-        if !dyn_active {
-            return status::NOT_SUPPORTED.0;
-        }
         let mut vram_runs = crate::kernel_vec::AutoKernelVec::<(u64, u64)>::new();
         let mut i = 0u32;
         while i < n {
@@ -11947,6 +11946,21 @@ mod dmabuf_hybrid_bar1_tests {
         assert_eq!(err, Err(nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES));
         assert_eq!(ops.hw.stats().unwrap().0, avail_after_c2);
 
+        // The same full window seen by an RM/CPU map that straddles the static boundary is stock's 0x51.
+        let mut pieces = crate::kernel_vec::AutoKernelVec::new();
+        let mut dyn_pairs = crate::kernel_vec::AutoKernelVec::new();
+        let mut extents = crate::kernel_vec::AutoKernelVec::new();
+        split_hybrid_bar1_pairs(&[(70 * MIB, 200 * MIB)], static_end, &mut pieces.0, &mut dyn_pairs.0).unwrap();
+        let err = map_hybrid_bar1_pieces(
+            &mut ops,
+            pieces.0.as_slice(),
+            dyn_pairs.0.as_slice(),
+            false,
+            &mut extents.0,
+        );
+        assert_eq!(err, Err(nv_rs_core::rmapi::status::NO_MEMORY));
+        assert_eq!(ops.hw.stats().unwrap().0, avail_after_c2);
+
         // 6. Unpin releases overlapping and straddling cookies back to full BAR1 availability.
         ops.unmap_dyn(c3);
         assert_eq!(ops.hw.stats().unwrap().0, avail_after_c2);
@@ -11977,6 +11991,31 @@ mod dmabuf_hybrid_bar1_tests {
         assert_eq!(placed, Ok((0, 2)));
         assert_eq!(ranges.0.as_slice()[1].bar1_offset, 71 * MIB);
         assert_eq!(ops.map_calls, 0);
+    }
+
+    /// The map call itself, on a GPU whose dynamic window is not active at all.
+    #[test]
+    fn a_static_deferred_export_maps_while_dynamic_bar1_is_inactive() {
+        use nv_rs_core::rmapi::status;
+        const GPU: u32 = 0x100;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                crate::ga10x::get(GPU).unwrap().mem.bar1_mapped = 72 * MIB;
+                let map = |bar1_offset| {
+                    let vram = DmabufRange { bar1_offset, size: MIB };
+                    let mut out = DmabufRange { bar1_offset: 0, size: 0 };
+                    let (mut cookie, mut num) = (u64::MAX, 0);
+                    // SAFETY: every pointer names one live local, and the test owns the only GPU slot.
+                    let st = unsafe {
+                        nv_rs_rmapi_dmabuf_bar1_map(GPU, &vram, 1, &mut out, 1, &mut cookie, &mut num)
+                    };
+                    (st, out.bar1_offset, cookie, num)
+                };
+                assert_eq!(map(71 * MIB), (status::OK.0, 71 * MIB, 0, 1));
+                // A range above the static window still needs the dynamic one.
+                assert_eq!(map(72 * MIB).0, status::NOT_SUPPORTED.0);
+            })
+        });
     }
 
     #[test]
