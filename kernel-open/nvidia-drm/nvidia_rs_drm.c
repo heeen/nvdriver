@@ -1745,6 +1745,11 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	return &nf->base;
 }
 
+static bool nv_rs_gem_is_semsurf_ctx(const struct nv_rs_gem_object *gem)
+{
+	return gem->kind == NV_RS_GEM_FENCE_CTX && gem->semsurf;
+}
+
 static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx_gem,
 						    u64 wait_value,
 						    u32 timeout_ms)
@@ -1754,7 +1759,7 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	u64 ctx_gen;
 	int rc;
 
-	if (!ctx_gem || ctx_gem->kind != NV_RS_GEM_FENCE_CTX || !ctx_gem->semsurf)
+	if (!ctx_gem || !nv_rs_gem_is_semsurf_ctx(ctx_gem))
 		return ERR_PTR(-EINVAL);
 
 	if (!try_module_get(THIS_MODULE))
@@ -3049,6 +3054,10 @@ static int nv_rs_ioctl_semsurf_export_to_syncobj_point(struct drm_device *dev, v
 		ret = -EINVAL;
 		goto out_exit;
 	}
+	if (!nv_rs_gem_is_semsurf_ctx(to_nv_gem(ctx_obj))) {
+		ret = -EINVAL;
+		goto out_put_ctx;
+	}
 	syncobj = drm_syncobj_find(file_priv, p->syncobj_handle);
 	if (!syncobj) {
 		ret = -ENOENT;
@@ -3129,7 +3138,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		return -ENOENT;
 	}
 	ctx_gem = to_nv_gem(ctx_obj);
-	if (ctx_gem->kind != NV_RS_GEM_FENCE_CTX || !ctx_gem->semsurf) {
+	if (!nv_rs_gem_is_semsurf_ctx(ctx_gem)) {
 		ret = -EINVAL;
 		goto out_put;
 	}

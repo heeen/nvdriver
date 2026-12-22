@@ -53,12 +53,12 @@ STOCK_COMMON_INC = STOCK_NVIDIA_SRC / "common" / "inc"
 def stock_620_drm_ioctl_h() -> Path | None:
     """620 DRM UAPI header used as the independent layout oracle for the 620 additions."""
     env = os.environ.get("STOCK_620_DRM_IOCTL_H")
-    candidates = [Path(env)] if env else []
-    candidates.extend(
-        (
+    candidates = (
+        (Path(env),)
+        if env
+        else (
             Path("/usr/src/nvidia-620.85.02/nvidia-drm/nv_drm_common_ioctl.h"),
             Path("/usr/src/nvidia-620.73.04/nvidia-drm/nv_drm_common_ioctl.h"),
-            Path("/home/florian/src-misc/ogkm-620.85.02/kernel-open/nvidia-drm/nv_drm_common_ioctl.h"),
         )
     )
     for path in candidates:
@@ -666,7 +666,7 @@ def verify_drm_ioctl_abi() -> dict:
             "#include <stdio.h>\n"
             "#include <stdint.h>\n"
             "#include <stddef.h>\n"
-            '#include "nv_drm_common_ioctl.h"\n\n'
+            f'#include "{stock_620_h.resolve()}"\n\n'
             + build_drm_probe_body(DRM_IOCTL_SPECS_620)
         )
         stock_620_data = compile_and_run_c(
