@@ -13502,7 +13502,7 @@ static long kms_vblank_sem_request(const struct nv_rs_kms_ioctl_params *p, u32 c
 /*
  * shortcut: stock imports a useFd surface's RM object at REGISTER_SURFACE
  * (`nvkms-surface.c:506-526`); here the retained export file is imported at
- * ENABLE time (stock divergence SD-26). Vidmem uses an existing BAR1 mapping
+ * ENABLE time (stock divergence SD-70). Vidmem uses an existing BAR1 mapping
  * only; ENABLE does not create a new one.
  */
 static struct nv_rs_kms_memory *kms_vblank_sem_map(struct nv_rs_kms_device *dev,
