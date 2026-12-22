@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::extents::{self, Segment};
+use crate::socket::Range;
 use crate::{sys, Refusal};
 
 /// Encrypted, verity (reading the device skips its check), data journalled (the newest data may still be in the
@@ -155,16 +156,21 @@ impl LeasedFile {
         Ok(())
     }
 
-    /// The reads that bring `[file_off, file_off + len)` to `buf_off`.
-    pub(crate) fn segments(
-        &self,
-        file_off: u64,
-        buf_off: u64,
-        len: u64,
-    ) -> Result<Vec<Segment>, Refusal> {
-        let end = file_off + len;
+    /// The reads that bring all `ranges` to the buffer.
+    pub(crate) fn segments(&self, ranges: &[Range]) -> Result<Vec<Segment>, Refusal> {
         let mut segments = Vec::new();
-        let mut pos = file_off;
+        for range in ranges {
+            self.push_segments(range, &mut segments)?;
+        }
+        if !self.lease_held() {
+            return Err(Refusal::new(sys::EAGAIN, "a writer wants the file"));
+        }
+        Ok(segments)
+    }
+
+    fn push_segments(&self, range: &Range, segments: &mut Vec<Segment>) -> Result<(), Refusal> {
+        let end = range.file_off + range.len;
+        let mut pos = range.file_off;
         while pos < end {
             let extents =
                 sys::fiemap(&self.file, pos, end - pos).map_err(Refusal::call("FIEMAP"))?;
@@ -175,14 +181,12 @@ impl LeasedFile {
                 if pos == end {
                     break;
                 }
-                pos = extents::push(&mut segments, extent, pos, end, buf_off + (pos - file_off))
+                let buf_off = range.buf_off + (pos - range.file_off);
+                pos = extents::push(segments, extent, pos, end, buf_off)
                     .map_err(|why| Refusal::new(sys::EOPNOTSUPP, why))?;
             }
         }
-        if !self.lease_held() {
-            return Err(Refusal::new(sys::EAGAIN, "a writer wants the file"));
-        }
-        Ok(segments)
+        Ok(())
     }
 }
 
@@ -217,15 +221,18 @@ pub(crate) fn delegations_supported(file: &File) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// A file of ours (a lease needs the owner or CAP_LEASE) in a new directory that is removed at the end of the test.
     struct TempFile(PathBuf);
 
     impl TempFile {
         fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("p2p-broker-{}-{name}", std::process::id()));
+            Self::new_in(&std::env::temp_dir(), name)
+        }
+
+        fn new_in(parent: &Path, name: &str) -> Self {
+            let dir = parent.join(format!("p2p-broker-{}-{name}", std::process::id()));
             // Fails if anything has that name, a symlink included.
             fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
             let path = dir.join("file");
@@ -259,7 +266,13 @@ mod tests {
             return; // tmpfs
         }
         let leased = LeasedFile::lease(&client).unwrap();
-        let refusal = leased.segments(0, 0, 8192).unwrap_err();
+        let refusal = leased
+            .segments(&[Range {
+                file_off: 0,
+                buf_off: 0,
+                len: 8192,
+            }])
+            .unwrap_err();
         assert_eq!(refusal.errno, sys::EOPNOTSUPP);
         assert_eq!(refusal.why, "hole at 0");
     }
@@ -282,6 +295,46 @@ mod tests {
         assert!(!leased.lease_held());
         drop(leased);
         try_write(&temp.0).unwrap();
+    }
+
+    /// Next to the test program, because /tmp is often a tmpfs, which has no FIEMAP.
+    #[test]
+    fn segments_bring_each_range_to_its_own_place() {
+        sys::ignore_lease_signal();
+        let program = std::env::current_exe().unwrap();
+        let temp = TempFile::new_in(program.parent().unwrap(), "ranges");
+        fs::write(&temp.0, vec![7u8; 1 << 20]).unwrap();
+        if !delegations_supported(&File::open(&temp.0).unwrap()) {
+            return;
+        }
+        let leased = LeasedFile::lease(&File::open(&temp.0).unwrap()).unwrap();
+        let block = |file_off, buf_off| Range {
+            file_off,
+            buf_off,
+            len: 4096,
+        };
+        let one = |range| match leased.segments(&[range]) {
+            Ok(segments) => Some(segments[0]),
+            Err(refusal) if refusal.errno == sys::EOPNOTSUPP => None,
+            Err(refusal) => panic!("{refusal:?}"),
+        };
+        let (Some(high), Some(low)) = (one(block(65536, 0)), one(block(4096, 0))) else {
+            eprintln!("skipped: no FIEMAP next to {}", program.display());
+            return;
+        };
+        assert_ne!(high.dev_off, low.dev_off);
+        let both = [block(65536, 12288), block(4096, 1 << 30)];
+        let expected = [
+            Segment {
+                buf_off: 12288,
+                ..high
+            },
+            Segment {
+                buf_off: 1 << 30,
+                ..low
+            },
+        ];
+        assert_eq!(leased.segments(&both).unwrap(), expected);
     }
 
     /// It is not an open for writing, but frees the blocks.

@@ -417,6 +417,10 @@ usage:
         }
     }
     if (broker) {
+        static struct p2p_broker_range ranges[P2P_BROKER_MAX_RANGES];
+        uint64_t piece;
+        unsigned nrange;
+
         watchdog();
         sock = p2p_broker_connect(argv[optind + 1]);
         if (sock < 0) {
@@ -432,7 +436,15 @@ usage:
         t0 = now();
         c0 = cpu_seconds();
         watchdog();
-        res = p2p_broker_read(sock, src, off, 0, size);
+        /* as many ranges as one request takes, the last one first */
+        piece = (size / P2P_BROKER_MAX_RANGES + 4095) / 4096 * 4096;
+        for (nrange = 0, done = size; done; nrange++) {
+            uint64_t len = done % piece ? done % piece : piece;
+
+            done -= len;
+            ranges[nrange] = (struct p2p_broker_range){ off + done, done, len };
+        }
+        res = p2p_broker_read_ranges(sock, src, ranges, nrange);
         if (res < 0) {
             fprintf(stderr, "FAIL: broker read: %s\n", strerror(-res));
             return 1;

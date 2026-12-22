@@ -42,7 +42,7 @@ use std::process::ExitCode;
 use extents::BLOCK;
 use file::{Device, LeasedFile};
 use ring::Ring;
-use socket::{Op, Request};
+use socket::{Range, Request};
 
 /// A failed request: the errno the client gets and the reason for the journal.
 #[derive(Debug)]
@@ -98,9 +98,9 @@ impl Broker {
     }
 
     fn handle(&mut self, request: Request, fd: OwnedFd) -> Result<(), Refusal> {
-        match request.op {
-            Op::SetBuffer => self.set_buffer(fd),
-            Op::Read => self.read(&request, fd),
+        match request {
+            Request::SetBuffer => self.set_buffer(fd),
+            Request::Read(ranges) => self.read(&ranges, fd),
         }
     }
 
@@ -120,27 +120,16 @@ impl Broker {
         Ok(())
     }
 
-    fn read(&mut self, request: &Request, fd: OwnedFd) -> Result<(), Refusal> {
+    fn read(&mut self, ranges: &[Range], fd: OwnedFd) -> Result<(), Refusal> {
         let buffer = self
             .buffer
             .ok_or_else(|| Refusal::new(sys::EINVAL, "read before a buffer was set"))?;
-        let &Request {
-            file_off,
-            buf_off,
-            len,
-            ..
-        } = request;
-        if len == 0 || (file_off | buf_off | len) % BLOCK != 0 {
-            return Err(Refusal::new(sys::EINVAL, "range is not 4 KiB aligned"));
-        }
-        if buf_off.checked_add(len).is_none_or(|end| end > buffer) {
-            return Err(Refusal::new(sys::EINVAL, "range is outside the dma-buf"));
-        }
+        check_ranges(ranges, buffer)?;
 
         let file = LeasedFile::open(fd, &self.device, self.client)?;
         immutable::protect(file.file(), self.ring.device())
             .map_err(Refusal::call("make the file immutable"))?;
-        let result = self.read_protected(&file, file_off, buf_off, len);
+        let result = self.read_protected(&file, ranges);
         if let Err(e) = immutable::release(file.file(), self.ring.device()) {
             // Exiting starts the cleanup service, which tries again.
             eprintln!("cannot undo the immutable flag: {e}");
@@ -149,17 +138,11 @@ impl Broker {
         result
     }
 
-    fn read_protected(
-        &self,
-        file: &LeasedFile,
-        file_off: u64,
-        buf_off: u64,
-        len: u64,
-    ) -> Result<(), Refusal> {
-        file.check_settled(file_off.checked_add(len))?;
-        let segments = file.segments(file_off, buf_off, len)?;
+    fn read_protected(&self, file: &LeasedFile, ranges: &[Range]) -> Result<(), Refusal> {
+        file.check_settled(end_of(ranges))?;
+        let segments = file.segments(ranges)?;
         self.ring.read_all(&segments, || file.lease_held())?;
-        if file.segments(file_off, buf_off, len)? != segments {
+        if file.segments(ranges)? != segments {
             return Err(Refusal::new(
                 sys::ESTALE,
                 "the file's blocks moved during the read",
@@ -167,6 +150,34 @@ impl Broker {
         }
         Ok(())
     }
+}
+
+/// Together the ranges may not be larger than the buffer either: that bounds the work and memory of one request.
+fn check_ranges(ranges: &[Range], buffer: u64) -> Result<(), Refusal> {
+    let mut left = buffer;
+    for range in ranges {
+        if range.len == 0 || (range.file_off | range.buf_off | range.len) % BLOCK != 0 {
+            return Err(Refusal::new(sys::EINVAL, "range is not 4 KiB aligned"));
+        }
+        if range
+            .buf_off
+            .checked_add(range.len)
+            .is_none_or(|end| end > buffer)
+        {
+            return Err(Refusal::new(sys::EINVAL, "range is outside the dma-buf"));
+        }
+        left = left
+            .checked_sub(range.len)
+            .ok_or_else(|| Refusal::new(sys::EINVAL, "ranges are larger than the dma-buf"))?;
+    }
+    Ok(())
+}
+
+/// Where the last of the ranges ends, `None` if beyond any file.
+fn end_of(ranges: &[Range]) -> Option<u64> {
+    ranges.iter().try_fold(0, |end, range| {
+        Some(range.file_off.checked_add(range.len)?.max(end))
+    })
 }
 
 fn serve(device: &str) -> Result<(), Refusal> {
@@ -224,5 +235,49 @@ fn main() -> ExitCode {
             eprintln!("p2p-broker: {}", refusal.why);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_ranges_one_by_one_and_together() {
+        let range = |file_off, buf_off, len| Range {
+            file_off,
+            buf_off,
+            len,
+        };
+        let refused = |ranges: &[Range]| check_ranges(ranges, 16384).unwrap_err().why;
+        assert!(check_ranges(&[range(0, 0, 8192), range(1 << 40, 8192, 8192)], 16384).is_ok());
+        for bad in [
+            range(0, 0, 0),
+            range(512, 0, 4096),
+            range(0, 512, 4096),
+            range(0, 0, 512),
+        ] {
+            assert_eq!(
+                refused(&[range(0, 0, 4096), bad]),
+                "range is not 4 KiB aligned"
+            );
+        }
+        for bad in [range(0, 16384, 4096), range(0, u64::MAX - 4095, 8192)] {
+            assert_eq!(
+                refused(&[range(0, 0, 4096), bad]),
+                "range is outside the dma-buf"
+            );
+        }
+        let twice = [range(0, 0, 12288), range(0, 0, 8192)];
+        assert_eq!(refused(&twice), "ranges are larger than the dma-buf");
+
+        assert_eq!(
+            end_of(&[range(8192, 0, 4096), range(0, 0, 4096)]),
+            Some(12288)
+        );
+        assert_eq!(
+            end_of(&[range(0, 0, 4096), range(u64::MAX - 4095, 0, 8192)]),
+            None
+        );
     }
 }

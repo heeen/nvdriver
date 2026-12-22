@@ -70,6 +70,8 @@ pub(crate) const IORING_OFF_SQ_RING: i64 = 0;
 pub(crate) const IORING_OFF_CQ_RING: i64 = 0x800_0000;
 pub(crate) const IORING_OFF_SQES: i64 = 0x1000_0000;
 const IORING_OP_READ_FIXED: u8 = 4;
+/// Only the thread that made the ring submits, and it takes completions only when it asks for them.
+const IORING_SETUP_ONE_THREAD: u32 = 1 << 12 | 1 << 13; // SINGLE_ISSUER | DEFER_TASKRUN
 const IORING_ENTER_GETEVENTS: c_uint = 1;
 const IORING_ENTER_EXT_ARG: c_uint = 8;
 const IORING_REGISTER_BUFFERS2: c_uint = 15;
@@ -689,6 +691,7 @@ const _: () = {
 };
 
 pub(crate) fn uring_setup(entries: u32, params: &mut UringParams) -> io::Result<OwnedFd> {
+    params.flags = IORING_SETUP_ONE_THREAD;
     // SAFETY: `params` is the kernel's io_uring_params.
     let fd = check(unsafe { syscall(SYS_IO_URING_SETUP, entries, ptr::from_mut(params)) })?;
     // SAFETY: a new fd that is ours.
@@ -703,9 +706,14 @@ struct GeteventsArg {
     timeout: u64,
 }
 
-/// Submits `submit` queued entries and waits up to `timeout` for a completion; returns how many it submitted. A
-/// timeout with nothing submitted is a transient error.
-pub(crate) fn uring_enter(ring: &OwnedFd, submit: u32, timeout: Duration) -> io::Result<u32> {
+/// Submits `submit` queued entries and waits up to `timeout` until `completions` are there to be taken; returns how many
+/// it submitted. A timeout with nothing submitted is a transient error, also if some, but fewer, completions are there.
+pub(crate) fn uring_enter(
+    ring: &OwnedFd,
+    submit: u32,
+    completions: u32,
+    timeout: Duration,
+) -> io::Result<u32> {
     let time = [timeout.as_secs(), u64::from(timeout.subsec_nanos())]; // struct __kernel_timespec
     let arg = GeteventsArg {
         sigmask: 0,
@@ -719,7 +727,7 @@ pub(crate) fn uring_enter(ring: &OwnedFd, submit: u32, timeout: Duration) -> io:
             SYS_IO_URING_ENTER,
             ring.as_raw_fd(),
             submit,
-            1u32,
+            completions,
             IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
             &raw const arg,
             size_of::<GeteventsArg>(),

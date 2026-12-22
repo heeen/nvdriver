@@ -7,18 +7,21 @@
  *   int sock = p2p_broker_connect("/run/p2p-broker.sock");
  *   p2p_broker_set_buffer(sock, dmabuf_fd);                       // e.g. from nv_rs_export_dmabuf()
  *   p2p_broker_read(sock, file_fd, file_off, buf_off, len);       // blocks until the data is in video memory
+ *   p2p_broker_read_ranges(sock, file_fd, ranges, n);             // many pieces of one file in one request
  *
  * p2p_broker_connect() returns a socket or -errno, the other calls 0 or -errno. After an error the target range is
  * undefined; read it the normal way (through system memory). Errors are expected: the file may be sparse, encrypted,
  * on another drive or a read-only mount, open for writing, or belong to another user.
  *
  * During a read the file is immutable (chattr +i): opening it for writing, renaming or deleting it fails with EPERM.
+ * If a broker dies or the drive hangs, it can stay so until the cleanup service has run, which looks every 10 minutes.
  *
  * -EPIPE is different: the connection is lost and with it the answer. The drive may still be writing to the target
  * range, so do not put anything else there. Close the socket and use new video memory.
  *
  * Offsets and length are multiples of 4096 and the range lies inside the file, so the caller reads a file's last
- * partial block itself.
+ * partial block itself. Several ranges have one answer: after an error all their targets are undefined. Together they
+ * may be as large as the buffer. Where two of them overlap in the buffer, the result is a mix of both.
  */
 #ifndef P2P_BROKER_CLIENT_H
 #define P2P_BROKER_CLIENT_H
@@ -31,10 +34,10 @@
 #include <unistd.h>
 
 enum { P2P_BROKER_SET_BUFFER = 1, P2P_BROKER_READ = 2 };
+enum { P2P_BROKER_MAX_RANGES = 256 };
 
-struct p2p_broker_request {
-    uint64_t op;
-    uint64_t file_off, buf_off, len; /* P2P_BROKER_READ only */
+struct p2p_broker_range {
+    uint64_t file_off, buf_off, len;
 };
 
 static inline int p2p_broker_connect(const char *path)
@@ -58,13 +61,14 @@ static inline int p2p_broker_connect(const char *path)
     return sock;
 }
 
-static inline int p2p_broker_call(int sock, const struct p2p_broker_request *req, int fd)
+/* one packet: the operation, then the ranges */
+static inline int p2p_broker_call(int sock, uint64_t op, const struct p2p_broker_range *ranges, unsigned n_ranges, int fd)
 {
     union {
         struct cmsghdr align;
         char buf[CMSG_SPACE(sizeof(int))];
     } control;
-    struct iovec iov;
+    struct iovec iov[2];
     struct msghdr msg;
     struct cmsghdr *cmsg;
     int32_t status;
@@ -72,10 +76,12 @@ static inline int p2p_broker_call(int sock, const struct p2p_broker_request *req
 
     memset(&control, 0, sizeof(control));
     memset(&msg, 0, sizeof(msg));
-    iov.iov_base = (void *)req;
-    iov.iov_len = sizeof(*req);
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
+    iov[0].iov_base = &op;
+    iov[0].iov_len = sizeof(op);
+    iov[1].iov_base = (void *)ranges;
+    iov[1].iov_len = n_ranges * sizeof(*ranges);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 2;
     msg.msg_control = control.buf;
     msg.msg_controllen = sizeof(control.buf);
     cmsg = CMSG_FIRSTHDR(&msg);
@@ -100,16 +106,24 @@ static inline int p2p_broker_call(int sock, const struct p2p_broker_request *req
 
 static inline int p2p_broker_set_buffer(int sock, int dmabuf_fd)
 {
-    struct p2p_broker_request req = { P2P_BROKER_SET_BUFFER, 0, 0, 0 };
+    struct p2p_broker_range unused = { 0, 0, 0 };
 
-    return p2p_broker_call(sock, &req, dmabuf_fd);
+    return p2p_broker_call(sock, P2P_BROKER_SET_BUFFER, &unused, 1, dmabuf_fd);
+}
+
+/* 1 to P2P_BROKER_MAX_RANGES ranges of one file */
+static inline int p2p_broker_read_ranges(int sock, int file_fd, const struct p2p_broker_range *ranges, unsigned n)
+{
+    if (!n || n > P2P_BROKER_MAX_RANGES)
+        return -EINVAL;
+    return p2p_broker_call(sock, P2P_BROKER_READ, ranges, n, file_fd);
 }
 
 static inline int p2p_broker_read(int sock, int file_fd, uint64_t file_off, uint64_t buf_off, uint64_t len)
 {
-    struct p2p_broker_request req = { P2P_BROKER_READ, file_off, buf_off, len };
+    struct p2p_broker_range range = { file_off, buf_off, len };
 
-    return p2p_broker_call(sock, &req, file_fd);
+    return p2p_broker_read_ranges(sock, file_fd, &range, 1);
 }
 
 #endif
