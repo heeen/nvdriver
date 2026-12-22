@@ -9468,10 +9468,11 @@ struct nv_rs_modeset_file {
 	u32 next_handle;
 	/* Client speaks the 620.73.04 NVKMS ABI; fixed by its first successful ALLOC_DEVICE
 	 * and kept until fd close, even after the last FREE_DEVICE. abi_committed is set
-	 * only after that first allocation's reply has been copied out. */
+	 * only after that first allocation's reply has been copied out; until then the
+	 * allocations still copying theirs (abi_replies) hold the ABI. */
 	bool abi_620;
-	bool abi_latched;
 	bool abi_committed;
+	u32 abi_replies;
 	u32 event_interest_mask;
 	bool unicast_event_pending;
 	u32 ev_head;
@@ -9500,6 +9501,10 @@ static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask)
 		u32 next_tail;
 		bool want_dpy_changed = (f->event_interest_mask & (1u << 0)) != 0;
 
+		/* A 620 client cannot drain the queue (SD-33), also when it declared interest
+		 * before its first ALLOC_DEVICE made it one. */
+		if (READ_ONCE(f->abi_620))
+			continue;
 		for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
 			struct nv_rs_kms_device_slot *slot = &f->devices[i];
 
@@ -9814,20 +9819,12 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 	return rc;
 }
 
-/* First ALLOC_DEVICE latches the ABI; a failed first allocation must not leave it set.
- * A later allocation that fails after an earlier successful reply keeps the committed ABI. */
-static void kms_unlatch_abi_if_empty_locked(struct nv_rs_modeset_file *f)
+/* An ALLOC_DEVICE could not deliver its reply. The last such call drops the ABI, unless an
+ * allocation succeeded before or another one, which may yet succeed, is copying its reply. */
+static void kms_alloc_reply_failed_locked(struct nv_rs_modeset_file *f)
 {
-	u32 i;
-
-	if (!f->abi_latched || f->abi_committed)
-		return;
-	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
-		if (f->devices[i].in_use)
-			return;
-	}
-	f->abi_latched = false;
-	WRITE_ONCE(f->abi_620, false);
+	if (--f->abi_replies == 0 && !f->abi_committed)
+		WRITE_ONCE(f->abi_620, false);
 }
 
 static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
@@ -9843,7 +9840,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	u32 num_heads = 0;
 	u32 num_disps = 0;
 	bool abi_620;
-	bool mixed_abi = false;
+	bool mixed_abi;
 	size_t reply_len;
 	u8 *zeros;
 	u32 i;
@@ -9889,13 +9886,12 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	abi_620 = strncmp(req.version_string, "620.", 4) == 0;
 	mutex_lock(&f->lock);
 	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
-		if (f->devices[i].in_use)
-			mixed_abi |= f->abi_620 != abi_620;
-		else if (!slot)
+		if (!f->devices[i].in_use) {
 			slot = &f->devices[i];
+			break;
+		}
 	}
-	if (f->abi_latched)
-		mixed_abi |= f->abi_620 != abi_620;
+	mixed_abi = (f->abi_committed || f->abi_replies) && f->abi_620 != abi_620;
 	if (!slot || mixed_abi) {
 		mutex_unlock(&f->lock);
 		kfree(conns);
@@ -9919,7 +9915,10 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		}
 	}
 	WRITE_ONCE(f->abi_620, abi_620);
-	f->abi_latched = true;
+	f->abi_replies++;
+	/* Events a failed 580 allocation left behind would keep poll() readable (SD-33). */
+	if (abi_620)
+		WRITE_ONCE(f->ev_head, f->ev_tail);
 
 	handle = f->next_handle++;
 	if (handle == 0)
@@ -9987,7 +9986,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
 			nv_rs_modeset_release_owner_locked(f, handle, false);
 		}
-		kms_unlatch_abi_if_empty_locked(f);
+		kms_alloc_reply_failed_locked(f);
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		if (drop_dev)
@@ -10017,7 +10016,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
 			nv_rs_modeset_release_owner_locked(f, handle, false);
 		}
-		kms_unlatch_abi_if_empty_locked(f);
+		kms_alloc_reply_failed_locked(f);
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		if (drop_dev) {
@@ -10028,15 +10027,8 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	}
 	kfree(zeros);
 	mutex_lock(&f->lock);
-	/* This call's latch is gone if a concurrent FREE_DEVICE freed its device and a failed
-	 * ALLOC_DEVICE then found the file empty; the file may even have latched the other ABI
-	 * since, which then stays. */
-	if (!f->abi_latched) {
-		WRITE_ONCE(f->abi_620, abi_620);
-		f->abi_latched = true;
-	}
-	if (f->abi_620 == abi_620)
-		f->abi_committed = true;
+	f->abi_replies--;
+	f->abi_committed = true;
 	mutex_unlock(&f->lock);
 	return 0;
 }

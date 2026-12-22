@@ -106,6 +106,16 @@ with mock.patch.object(mod, "ROOT", root), \\
             with mock.patch.dict(os.environ, {"NV_RS_OPEN_GPU_SRC": tmp}, clear=True):
                 self.assertEqual(mod.find_sdk_include_dir(), sdk_inc.resolve())
 
+    def test_drm_ioctl_abi_uses_only_the_selected_620_header(self):
+        mod = _load("check_drm_ioctl_abi", "tools/check_drm_ioctl_abi.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            oracle = Path(tmp) / "oracle.h"
+            with mock.patch.dict(os.environ, {"STOCK_620_DRM_IOCTL_H": str(oracle)}):
+                # A selected header that is missing is reported, not replaced by an installed one.
+                self.assertIsNone(mod.stock_620_drm_ioctl_h())
+                oracle.write_text("", encoding="utf-8")
+                self.assertEqual(mod.stock_620_drm_ioctl_h(), oracle)
+
     def test_ramin_and_root_migration_portable_discovery(self):
         ramin = _load("check_ramin_oracle", "tools/check_ramin_oracle.py")
         root_mig = _load("check_root_migration_oracle", "tools/check_root_migration_oracle.py")
