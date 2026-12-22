@@ -4200,6 +4200,14 @@ typedef int32_t s32;
 #define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
 #define NVDISP_HEAD_SET_CRC_CONTROL 0x0184U
 #define NVDISP_HEAD_SET_CTRL_CURSOR 0x009cU
+#define NVDISP_HEAD_SET_CTX_CURSOR0 0x0088U
+#define NVDISP_HEAD_SET_CTX_CURSOR1 0x008cU
+#define NVDISP_HEAD_SET_OFF_CURSOR0 0x0090U
+#define NVDISP_HEAD_SET_OFF_CURSOR1 0x0094U
+#define NVDISP_HEAD_SET_STORAGE_CURSOR 0x0098U
+#define NVDISP_HEAD_SET_CTRL_CURSOR_COMP 0x00a0U
+#define NVDISP_HEAD_SET_CUR_ADDR_HI 0x0170U
+#define NVDISP_HEAD_SET_CUR_ADDR_LO 0x0178U
 #define NVDISP_WIN_SET_SIZE 0x0100U
 #define NVDISP_WIN_SET_STORAGE 0x0104U
 #define NVDISP_WIN_SET_PARAMS 0x0108U
@@ -4335,15 +4343,24 @@ static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; r
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)put; (void)n; return mock_make_room_ok && (mock_win_room_ok || pb != win_pb_watch);
 }}
+static u32 mock_win_interlock, mock_cursor_ctrl;
+static struct nv_rs_kms_device *mock_dev;
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
     if (pb == win_pb_watch && win_log_n < 32U) {{
         win_log[win_log_n].m = m;
         win_log[win_log_n++].d = d;
     }}
     *put += 8U;
+    if (m == 0x0370U) {{ /* the interlock word belongs in head 0's window channel */
+        assert(pb == &mock_dev->win_pb[0] && put == &mock_dev->win_put[0]);
+        mock_win_interlock = d;
+    }}
+    if (pb == &mock_dev->core_pb && m == NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_CTRL_CURSOR)
+        mock_cursor_ctrl = d;
 }}
+static u32 mock_core_win_mask;
 static void nvdisp_core_update(struct nv_rs_kms_device *d, u32 update, u32 win_mask) {{
-    (void)d; (void)update; (void)win_mask;
+    (void)d; (void)update; mock_core_win_mask = win_mask;
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; detach_kickoff_calls++; }}
 static u32 *newer_put; /* another commit sends to this window during the wait */
@@ -4355,7 +4372,6 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct
 static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d; (void)dpy; (void)on; }}
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
-static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hbase; (void)c; }}
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{ (void)d; (void)hs; (void)pre_modeset; }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)head; (void)hs; (void)c; }}
@@ -4384,10 +4400,10 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 }}
 #define NV_RS_KMS_COMMIT_COLOR_DEFERRED 1
 static int mock_color_rc;
-static bool mock_color_will_flip;
+static bool mock_color_interlock;
 static int kms_prepare_head_color(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs,
-                                 const struct nv_rs_kms_head_commit *c, bool will_flip) {{
-    (void)d; (void)h; (void)hs; (void)c; mock_color_will_flip = will_flip; return mock_color_rc;
+                                 const struct nv_rs_kms_head_commit *c, bool interlock) {{
+    (void)d; (void)h; (void)hs; (void)c; mock_color_interlock = interlock; return mock_color_rc;
 }}
 static int kms_lut_family(const struct nv_rs_kms_device *d) {{
     return d->caps.window_channel_class >= 0xc57eU ? 1 : 0;
@@ -4442,6 +4458,9 @@ static bool ca_multi, ca_rgb8;
 {extract_block(source, "struct ca_boot_state {", "};")}
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
+{extract_function(source, "static bool kms_windows_compose(")}
+{extract_function(source, "static u32 nvdisp_cursor_size_code(")}
+{extract_function(source, "static void kms_hw_push_cursor_core(")}
 {extract_function(source, "static void kms_hw_kick_window_update(")}
 {commit_fn}
 {extract_function(source, "static bool nvdisp_poll_eq(")}
@@ -4466,6 +4485,7 @@ int main(void) {{
     dev.caps.window_channel_class = 0xc67eU;
     dev.caps.max_sors = 4U;
     dev.disp_bar0 = bar0;
+    mock_dev = &dev;
     dev.core_pb.cpu_va = &pb;
 
     /* 1. C21bw: Live C77D DSC head rejects 2,147,484 kHz with -EINVAL BEFORE detaching
@@ -4769,10 +4789,13 @@ int main(void) {{
                        win_log[win_log_n - 1U].d == 1U);
                 if (shown)
                     continue;
-                assert(win_log_n == 3U);
+                assert(win_log_n == 5U);
                 assert(win_log[0].m == (addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0));
                 assert(win_log[1].m == (addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0));
                 assert(win_log[0].d == 0U && win_log[1].d == 0U);
+                /* the core never waits for a window that goes off */
+                assert(win_log[2].m == NVDISP_WIN_SET_INTERLOCK_FLAGS && win_log[2].d == 0U);
+                assert(win_log[3].m == NVDISP_WIN_SET_WINDOW_INTERLOCK_FLAGS && win_log[3].d == 1U);
             }}
             /* The window is off: a cursor change goes to the core alone, even when the window ring is full. */
             {{
@@ -4824,19 +4847,19 @@ int main(void) {{
                     assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && poll_sleeps == 0U);
                     mock_idle_ok = true;
                 }}
-                assert(win_log_n == 3U);
+                assert(win_log_n == 5U);
                 /* The methods stay in the ring after a timeout, so they are not sent again. But the next commit waits
                  * for them again, and succeeds only once the surface is gone. */
                 if (step != 0U) {{
                     poll_sleeps = 0U;
-                    assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && win_log_n == 3U && poll_sleeps == 500U);
+                    assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && win_log_n == 5U && poll_sleeps == 500U);
                     poll_sleeps = 0U;
                     armed_until = 2U;
-                    assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 3U && poll_sleeps == 2U);
+                    assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 5U && poll_sleeps == 2U);
                 }}
                 armed_until = 0xffffffffU;
                 poll_sleeps = 0U;
-                assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 3U && poll_sleeps == 0U);
+                assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 5U && poll_sleeps == 0U);
             }}
             /* The wait runs without the commit lock: it confirms nothing about what was sent meanwhile. */
             armed_until = 0U;
@@ -4861,6 +4884,7 @@ int main(void) {{
         struct nv_rs_kms_memory fb = {{ .is_vidmem = 1, .rm_ctxdma_handle = 0x10U }};
         u32 k, kicks;
 
+        dev.caps.window_channel_class = 0xc57eU;
         for (k = 0; k < sizeof(color_errors) / sizeof(color_errors[0]); k++) {{
             memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
             dev.win_ready[0] = true;
@@ -4878,16 +4902,73 @@ int main(void) {{
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
             assert(detach_kickoff_calls == kicks + 1U);
             mock_color_rc = 0;
-            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && mock_color_will_flip);
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && mock_color_interlock);
         }}
-        /* Without a framebuffer the colour step is told that no window update goes out, on the fast path
+        /* Without a framebuffer the colour step is told that no window interlocks, on the fast path
          * and in a modeset. */
         c.primary_mem = NULL;
-        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && !mock_color_will_flip);
-        mock_color_will_flip = true;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && !mock_color_interlock);
+        mock_color_interlock = true;
         dev.heads[0].hw_active = false;
-        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && !mock_color_will_flip);
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && !mock_color_interlock);
         assert(dev.heads[0].hw_active);
+    }}
+
+    /* The core waits for a window it interlocks with, and the GPU refuses a window update that shows system
+     * memory: then neither side interlocks and the colours wait, in a modeset and in an OLUT change.  An
+     * import has only a DMA address.  A cursor change alone never interlocks. */
+    {{
+        static const u32 win_classes[] = {{ 0xc37eU, 0xc57eU, 0xc67eU, 0xc97eU }};
+        enum {{ VIDMEM, SYSMEM, IMPORT, MEMORIES }};
+        struct nv_rs_kms_memory fb = {{ .vram_offset = 0x100000U, .rm_ctxdma_handle = 0x10U }};
+        struct nv_rs_kms_memory cursor = {{ .handle_id = 1U, .is_vidmem = 1, .vram_offset = 0x300000U,
+                                            .rm_ctxdma_handle = 0x11U }};
+        struct nv_rs_kms_memory lut;
+        u32 k, mem, interlock;
+
+        c.primary_dma_addr = 0x200000U;
+        c.color_changed = 0U;
+        for (k = 0; k < 4U * MEMORIES; k++) {{
+            mem = k % MEMORIES;
+            interlock = mem == VIDMEM;
+            dev.caps.window_channel_class = win_classes[k / MEMORIES];
+            dev.caps.core_channel_class = dev.caps.window_channel_class - 1U;
+            dev.lut_mem[0] = &lut;
+            fb.is_vidmem = mem == VIDMEM;
+            c.primary_mem = mem == IMPORT ? NULL : &fb;
+            c.cursor_mem = NULL; c.cursor_w = 0U;
+            dev.heads[0].hw_active = false;
+            mock_core_win_mask = mock_win_interlock = 0xffU;
+            mock_color_interlock = !interlock;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(mock_core_win_mask == interlock && mock_win_interlock == interlock);
+            assert(mock_color_interlock == (interlock != 0U));
+            dev.heads[0].olut_dirty = true;
+            mock_core_win_mask = mock_win_interlock = 0xffU;
+            mock_color_interlock = !interlock;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(mock_core_win_mask == interlock && mock_win_interlock == interlock);
+            assert(mock_color_interlock == (interlock != 0U));
+            c.cursor_mem = &cursor; c.cursor_w = 64U;
+            mock_core_win_mask = mock_win_interlock = 0xffU;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(mock_core_win_mask == 0U && mock_win_interlock == 0U && mock_cursor_ctrl == 0x800001cfU);
+        }}
+
+        /* Without the default LUT a C57E+ window is bypassed and the GPU refuses a core update with a cursor:
+         * the interlocked window would wait for good, so the cursor stays off. */
+        c.primary_mem = &fb;
+        fb.is_vidmem = 1;
+        for (k = 0; k < 4U; k++) {{
+            dev.caps.window_channel_class = win_classes[k];
+            dev.caps.core_channel_class = dev.caps.window_channel_class - 1U;
+            dev.lut_mem[0] = NULL;
+            dev.heads[0].hw_active = false;
+            mock_core_win_mask = mock_win_interlock = mock_cursor_ctrl = 0xffU;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+            assert(mock_core_win_mask == 1U && mock_win_interlock == 1U);
+            assert(mock_cursor_ctrl == (k == 0U ? 0x800001cfU : 0xcfU));
+        }}
     }}
     return 0;
 }}

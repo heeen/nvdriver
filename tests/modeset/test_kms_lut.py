@@ -253,7 +253,7 @@ LUT_MAIN = r"""
 static struct nv_rs_kms_device dev;
 static struct drm_color_lut ramp[NV_RS_KMS_LUT_SIZE];
 static u32 ramp_len = NV_RS_KMS_LUT_SIZE;
-static bool revoked, will_flip = true;
+static bool revoked, interlock = true;
 static pthread_t thread;
 
 static void open_dev(int how) {
@@ -289,7 +289,7 @@ static int gamma_commit(struct nv_rs_kms_head_state *hs, u16 level) {
 
     for (i = 0; i < NV_RS_KMS_LUT_SIZE; i++) ramp[i].red = level;
     memcpy(vram_before, vram, sizeof(vram));
-    rc = kms_prepare_head_color(&dev, 1, hs, &c, will_flip);
+    rc = kms_prepare_head_color(&dev, 1, hs, &c, interlock);
     assert(windows == 0 && io_maps == 0 && held == 0); /* nothing is held after a fill or a failed one */
     if (rc) {
         assert(memcmp(&before, hs, sizeof(before)) == 0 && memcmp(vram_before, vram, sizeof(vram)) == 0);
@@ -354,7 +354,7 @@ int main(void) {
     retired = false; assert(gamma_commit(&hs, 300) == -EBUSY && map_calls == calls); retired = true;
     assert(warnings == 3 && hs.lut_slot == 5);
     /* no flip to carry the ILUT and CSC: nothing changes, and that is not worth a warning */
-    will_flip = false; assert(gamma_commit(&hs, 300) == -EAGAIN && map_calls == calls); will_flip = true;
+    interlock = false; assert(gamma_commit(&hs, 300) == -EAGAIN && map_calls == calls); interlock = true;
     assert(warnings == 3 && hs.lut_slot == 5);
 
     /* revoked between the RM mapping and the fill: refused */
@@ -526,11 +526,10 @@ int main(void) {
     /* the channels keep the interlock words: an update that follows an interlocked one has to clear them */
     for (locked = 1; locked >= 0; locked--) {
         n = 0;
-        kms_hw_kick_window_update(&dev, 2, NULL, 0x10, locked);
-        assert(n == 4 && log_m[0] == NVDISP_WIN_SET_CONTROL && log_v[0] == 0x10);
-        assert(log_m[1] == NVDISP_WIN_SET_INTERLOCK_FLAGS && log_v[1] == (u32)locked);
-        assert(log_m[2] == NVDISP_WIN_SET_WINDOW_INTERLOCK_FLAGS && log_v[2] == 1U << 2);
-        assert(log_m[3] == NVDISP_WIN_UPDATE && log_v[3] == 1 && kicked == dev.win_put[2]);
+        kms_hw_kick_window_update(&dev, 2, NULL, locked);
+        assert(n == 3 && log_m[0] == NVDISP_WIN_SET_INTERLOCK_FLAGS && log_v[0] == (u32)locked);
+        assert(log_m[1] == NVDISP_WIN_SET_WINDOW_INTERLOCK_FLAGS && log_v[1] == 1U << 2);
+        assert(log_m[2] == NVDISP_WIN_UPDATE && log_v[2] == 1 && kicked == dev.win_put[2]);
         n = 0;
         nvdisp_core_update(&dev, 1, locked ? 4 : 0);
         assert(n == 3 && log_m[0] == NVDISP_CORE_SET_INTERLOCK_FLAGS && log_v[0] == 0);
@@ -570,7 +569,7 @@ class KmsLutMapping(unittest.TestCase):
         functions = [cut(source, name) for name in (
             "kms_zap_mem_bar1_revokers", "kms_revoke_bar1", "kms_revoke_dyn_bar1", "kms_kmap_memory",
             "kms_lut_drop_window", "kms_lut_fill_end", "kms_lut_fill_begin", "kms_lut_store", "kms_lut_entry",
-            "kms_alloc_lut", "kms_alloc_luts", "kms_lut_sample", "kms_set_head_color", "kms_prepare_head_color",
+            "kms_windows_compose", "kms_alloc_lut", "kms_alloc_luts", "kms_lut_sample", "kms_set_head_color", "kms_prepare_head_color",
             "kms_head_program_lut_slot")]
         abi = HEADER.with_name("nv_rs_kms_abi.h")
         run_harness("#include <linux/types.h>\n" + defines + LUT_MOCKS % (abi, HEADER) + csc
