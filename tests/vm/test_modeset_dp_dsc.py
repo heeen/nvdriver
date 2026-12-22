@@ -1823,7 +1823,7 @@ struct drm_display_mode {
 enum drm_mode_status { MODE_OK = 0, MODE_CLOCK_HIGH = 1, MODE_CLOCK_LOW = 2 };
 #define NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST 1
 #define NV_RS_KMS_LUT_SIZE 1024
-struct drm_property_blob { void *data; };
+struct drm_property_blob { void *data; int entries; };
 struct drm_crtc_state {
     bool enable;
     bool active;
@@ -1836,8 +1836,7 @@ struct drm_crtc_state {
     struct drm_display_mode adjusted_mode;
 };
 static int drm_color_lut_size(const struct drm_property_blob *blob) {
-    (void)blob;
-    return NV_RS_KMS_LUT_SIZE;
+    return blob->entries;
 }
 #define drm_dbg_atomic(...) ((void)0)
 typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
@@ -1974,6 +1973,23 @@ int main(void) {
     mock_nv_dev.caps.display_present = 0;
     mock_nv_dev.caps.core_channel_class = 0xc77dU;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+
+    /* A LUT with fewer entries than published is accepted, one with more is not. */
+    {
+        struct drm_property_blob lut = { .entries = 256 };
+        struct drm_property_blob **slot[2] = { &st.degamma_lut, &st.gamma_lut };
+
+        mock_nv_dev.caps.color_ready = 1;
+        st.color_mgmt_changed = true;
+        for (int i = 0; i < 2; i++) {
+            *slot[i] = &lut;
+            for (lut.entries = 1; lut.entries <= 1024; lut.entries++)
+                assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+            assert(lut.entries == 1025 && nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+            *slot[i] = NULL;
+        }
+        st.color_mgmt_changed = false;
+    }
 
     /* Negative or zero clock rejected cleanly. */
     mock_nv_dev.caps.display_present = 1;
@@ -4426,6 +4442,7 @@ static bool ca_multi, ca_rgb8;
 {extract_block(source, "struct ca_boot_state {", "};")}
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
+{extract_function(source, "static void kms_hw_kick_window_update(")}
 {commit_fn}
 {extract_function(source, "static bool nvdisp_poll_eq(")}
 {extract_function(source, "static bool nvdisp_win_wait_off(")}

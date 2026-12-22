@@ -477,7 +477,7 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_init_rm_display_session`, `kms_hw_commit_head`).
 - **Status:** open.
 
-### SD-17: colour pipeline: no dither, wider format bounds, no LUT notifier wait, NVKMS SET_LUT refused
+### SD-17: colour pipeline: no dither, wider format bounds, no LUT notifier wait, NVKMS SET_LUT refused, LUTs and CTM adjusted
 - **Stock:** sets `HEAD_SET_DITHER_CONTROL` (0x221 on a TU104 8 bpc DP head) and core window format usage
   bounds 0x7. `nvEvoSetLut` waits for the LUT notifier before reusing one of a head's three LUT buffers, and the
   NVKMS `SET_LUT` ioctl programs client LUTs.
@@ -490,10 +490,16 @@ a new entry starts at SD-26.
   A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's
   life (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels
   not idle) the flip or modeset goes out with the head's previous colours and the next commit sends the LUT again.
+  A DRM LUT with fewer than 1024 entries is resampled (580 `color_mgmt_config_copy_lut` refuses it with `-EINVAL`;
+  620.85.02 reads 1024 entries without checking). A `CTM` value outside the window's coefficient (4.0 on C37E, 16.0 on
+  later classes) is clamped; stock drops the high bits (`DRF_NUM` in `SetCscMatrixC3` and `SetCsc11MatrixC5`), and its
+  own `ctm_val_to_csc_val` notes that clamping would be better. The legacy gamma ramp starts as a straight line, where
+  stock keeps the DRM helper's `i << 8`, which starts over every 256 of the 1024 entries.
   A commit without a primary framebuffer leaves the window as it is (stock turns it off, `EvoFlipC3Common`), so
   its colours wait for the next flip instead of changing the OLUT under the old frame.
 - **Why:** dither and bounds are cosmetic for 8 bpc RGB scanout; no NVKMS client sets LUTs yet. BAR1 windows are
-  revoked at suspend here and are scarce on a 256 MiB BAR1, so a LUT must not depend on keeping one.
+  revoked at suspend here and are scarce on a 256 MiB BAR1, so a LUT must not depend on keeping one. The DRM
+  documentation asks drivers to resample LUTs smaller than the published size (`drm_color_mgmt.c`).
 - **Stock's likely reason (guess):** dither hides banding when the pipe is wider than the panel, and the LUT
   notifier is how stock knows a buffer is no longer scanned out.
 - **Suspect it when:** banding on 8 bpc panels; a format outside 0xe refused by the window; a gamma change that

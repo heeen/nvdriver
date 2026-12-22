@@ -76,13 +76,26 @@ static inline u16 nv_rs_lut_unorm16_to_evo14(u16 v)
 
 /*
  * Stock nvidia-drm ctm_val_to_csc_val: DRM CTM S31.32 sign-magnitude to NVKMS S15.16 two's
- * complement, truncating (low 16 fraction bits and high 17 integer bits dropped).
+ * complement, low 16 fraction bits dropped.  A value outside the window's `bits` wide signed
+ * coefficient is clamped to it (stock divergence SD-17): stock drops the high bits (DRF_NUM in
+ * SetCscMatrixC3 / SetCsc11MatrixC5), so 16.0 becomes 0 or changes sign.
  */
-static inline s32 nv_rs_lut_ctm_to_csc(u64 v)
+static inline s32 nv_rs_lut_ctm_to_csc(u64 v, u32 bits)
 {
-	s32 m = (s32)(((v & ~(1ULL << 63)) >> 16) & 0x7fffffffULL);
+	u64 max = (1ULL << (bits - 1U)) - 1U, m = (v & ~(1ULL << 63)) >> 16;
 
-	return (v >> 63) ? -m : m;
+	if (v >> 63)
+		return m > max ? -(s32)max - 1 : -(s32)m;
+	return m > max ? (s32)max : (s32)m;
+}
+
+/*
+ * Entry `i` of `size` of a ramp with only `len` entries lies `rem` / (size - 1) of the way from
+ * its value `a` to the next one, `b`; rounded to nearest.
+ */
+static inline u16 nv_rs_lut_lerp(u16 a, u16 b, u32 rem, u32 size)
+{
+	return (u16)(((u32)a * (size - 1U - rem) + (u32)b * rem + (size - 1U) / 2U) / (size - 1U));
 }
 
 #endif /* NV_RS_KMS_LUT_H */

@@ -6,7 +6,8 @@
   The oracle is IEEE float32 division followed by a float16 cast, for all 65536 inputs.
 - nv_rs_lut_unorm10_to_fp16(i) must equal float16(i / 1024) for i < 1024 (nvUnorm10ToFp16).
 - nv_rs_lut_unorm16_to_evo14(v) must equal stock ColorToLUTEntry / GammaToEvo (written out below).
-- nv_rs_lut_ctm_to_csc(v) must equal stock nvidia-drm ctm_val_to_csc_val (written out below).
+- nv_rs_lut_ctm_to_csc(v, bits) must equal stock nvidia-drm ctm_val_to_csc_val (written out below) where the
+  result fits the window's coefficient of that many bits, and clamp to it where stock drops the high bits.
 
 KmsLutMapping compiles the LUT allocation, fill and BAR1 revocation functions cut out of nvidia_rs_modeset.c, and
 the DRM flush cut out of nvidia_rs_drm.c, against mocks: a LUT holds a CPU mapping only while it is filled, and a
@@ -32,8 +33,10 @@ CTM_CASES = [
     (1 << 31),                    # 0.5
     (1 << 63) | (1 << 31),        # -0.5
     0x0000_0001_8000_ffff,        # 1.5 + low bits dropped
-    0x7fff_ffff_ffff_ffff,        # huge positive, truncated
-    0xffff_ffff_ffff_ffff,        # huge negative, truncated
+    0x7fff_ffff_ffff_ffff,        # huge positive
+    0xffff_ffff_ffff_ffff,        # huge negative
+    (4 << 32) - (1 << 16), 4 << 32, (1 << 63) | (4 << 32), (1 << 63) | (4 << 32) + (1 << 16),       # C37E edge
+    (16 << 32) - (1 << 16), 16 << 32, (1 << 63) | (16 << 32), (1 << 63) | (16 << 32) + (1 << 16),   # C57E+ edge
     (1 << 63),                    # -0
     0x0000_0003_1234_5678,
 ]
@@ -48,7 +51,8 @@ int main(void) {
     for (u32 c = 0; c < 65536; c++) printf("%%u\n", nv_rs_lut_unorm16_to_fp16((u16)c));
     for (u32 i = 0; i < 1024; i++) printf("%%u\n", nv_rs_lut_unorm10_to_fp16(i));
     for (u32 c = 0; c < 65536; c++) printf("%%u\n", nv_rs_lut_unorm16_to_evo14((u16)c));
-    for (u32 i = 0; i < sizeof(ctm) / sizeof(ctm[0]); i++) printf("%%d\n", nv_rs_lut_ctm_to_csc(ctm[i]));
+    for (u32 i = 0; i < sizeof(ctm) / sizeof(ctm[0]); i++)
+        printf("%%d\n%%d\n", nv_rs_lut_ctm_to_csc(ctm[i], 19), nv_rs_lut_ctm_to_csc(ctm[i], 21));
     return 0;
 }
 """
@@ -97,9 +101,11 @@ class KmsLut(unittest.TestCase):
         # stock: NvU16 val14bit = val >> 2; return (val14bit & ~7) + 24576;
         self.assertEqual(self.evo14, [(((v >> 2) & ~7) + 24576) & 0xffff for v in range(65536)])
 
-    def test_ctm_to_csc_matches_stock(self):
-        want = [((stock_ctm_val_to_csc_val(v) + 2**31) % 2**32) - 2**31 for v in CTM_CASES]
-        self.assertEqual(self.ctm, want)
+    def test_ctm_to_csc_matches_stock_and_clamps(self):
+        for n, bits in enumerate((19, 21)):
+            low, high = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+            want = [min(max(stock_ctm_val_to_csc_val(v), low), high) for v in CTM_CASES]
+            self.assertEqual(self.ctm[n::2], want, f"{bits} bits")
 
 
 # What nv_rs_kms_abi.h needs from <linux/*.h>, and the locks: `held` counts the ones this thread holds.
@@ -246,6 +252,7 @@ static void kms_close_device(struct nv_rs_kms_device *d) { d->refcount--; }
 LUT_MAIN = r"""
 static struct nv_rs_kms_device dev;
 static struct drm_color_lut ramp[NV_RS_KMS_LUT_SIZE];
+static u32 ramp_len = NV_RS_KMS_LUT_SIZE;
 static bool revoked, will_flip = true;
 static pthread_t thread;
 
@@ -275,7 +282,7 @@ static void suspend_during_store(void) {
 }
 /* One gamma commit of head 1, published as kms_hw_commit_head does */
 static int gamma_commit(struct nv_rs_kms_head_state *hs, u16 level) {
-    struct nv_rs_kms_head_commit c = { .head = 1, .color_changed = 1, .gamma = ramp };
+    struct nv_rs_kms_head_commit c = { .head = 1, .color_changed = 1, .gamma = ramp, .gamma_len = ramp_len };
     struct nv_rs_kms_head_state before = *hs;
     static u8 vram_before[sizeof(vram)];
     int rc, i;
@@ -302,6 +309,35 @@ int main(void) {
 
     open_dev(DYNAMIC);
     assert(gamma_commit(&hs, 100) == 0 && hs.lut_slot == 4);
+
+    /* a short LUT covers the whole range: 256 entries, two, and one */
+    {
+        struct nv_rs_kms_head_commit c = { .head = 1, .color_changed = 1, .degamma = ramp, .gamma = ramp };
+        struct nv_rs_kms_head_state t = hs;
+        const u16 *in = (const u16 *)vram[4 + 1], *out = (const u16 *)&vram[4 + 1][NVDISP_LUT_OUTPUT_OFF];
+        u32 i, k;
+
+        for (i = 0; i < 256; i++) ramp[i] = (struct drm_color_lut){ i * 257U, 0xffffU - i * 257U, 7, 0 };
+        c.degamma_len = c.gamma_len = 256;
+        assert(kms_prepare_head_color(&dev, 1, &t, &c, true) == 0);
+        for (i = 0; i < 1024; i++) {
+            u32 want = (i * 0xffffU + 511U) / 1023U; /* the ramp is a straight line */
+            const u16 *e = &out[(4 + i) * 4];
+
+            assert(e[0] + 1U >= want && e[0] <= want + 1U && e[2] == 7);
+            assert(e[1] + 1U >= 0xffffU - want && e[1] <= 0xffffU - want + 1U);
+            assert(in[(4 + i) * 4] == nv_rs_lut_unorm16_to_fp16(e[0]));
+        }
+        assert(out[4 * 4] == 0 && out[(4 + 1023) * 4] == 0xffffU && out[(4 + 1024) * 4] == 0xffffU);
+        for (k = 1; k <= 2; k++) {
+            ramp[0].red = 100; ramp[1].red = 1123;
+            c.degamma_len = c.gamma_len = k;
+            t = hs;
+            assert(kms_prepare_head_color(&dev, 1, &t, &c, true) == 0);
+            for (i = 0; i < 1024; i++) assert(out[(4 + i) * 4] == 100U + (k == 2 ? i : 0U));
+        }
+        memset(ramp, 0, sizeof(ramp));
+    }
 
     /* suspend and resume: each fill maps again, so the revocation leaves nothing behind */
     suspend_bar1();
@@ -365,7 +401,8 @@ struct device { int d; };
 struct pci_dev { struct device dev; };
 struct scatterlist { u64 dma; };
 struct sg_table { struct scatterlist *sgl; u32 nents; };
-struct drm_property_blob { void *data; };
+struct drm_property_blob { void *data; int entries; };
+#define drm_color_lut_size(b) ((b)->entries)
 struct drm_format_info { u32 format; };
 struct drm_framebuffer {
     struct { u32 id; } base; u32 width, height, pitches[4], offsets[4]; u64 modifier;
@@ -406,13 +443,13 @@ struct nv_rs_drm_device { struct drm_device drm; u32 num_connectors; struct nv_r
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 static int armed, sent, commits, commit_rc_next;
-static bool sent_color; static const void *sent_gamma;
+static bool sent_color; static const void *sent_gamma; static u32 sent_len;
 static int drm_crtc_vblank_get(struct drm_crtc *c) { (void)c; return 0; }
 static void drm_crtc_arm_vblank_event(struct drm_crtc *c, void *e) { (void)c; (void)e; armed++; }
 static void drm_crtc_send_vblank_event(struct drm_crtc *c, void *e) { (void)c; (void)e; sent++; }
 static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *n, struct nv_rs_kms_head_commit *c) { (void)n; (void)c; }
 static int mock_commit(struct nv_rs_kms_device *k, const struct nv_rs_kms_head_commit *c) {
-    (void)k; commits++; sent_color = c->color_changed; sent_gamma = c->gamma; return commit_rc_next;
+    (void)k; commits++; sent_color = c->color_changed; sent_gamma = c->gamma; sent_len = c->gamma_len; return commit_rc_next;
 }
 static struct nv_rs_kms_ops nv_kms = { .commit_head = mock_commit };
 """
@@ -422,7 +459,7 @@ int main(void) {
     static struct nv_rs_drm_device nv;
     static struct nv_rs_drm_crtc crtc;
     struct nv_rs_kms_device *kms = (void *)&nv;
-    struct drm_property_blob gamma = { &gamma };
+    struct drm_property_blob gamma = { &gamma, 256 };
     struct drm_crtc_state s = { .active = true, .color_mgmt_changed = true, .gamma_lut = &gamma, .event = &s };
 
     mutex_init(&crtc.cursor_lock);
@@ -435,7 +472,7 @@ int main(void) {
     /* the next plain flip resends the blob of the current state, until one succeeds */
     s.color_mgmt_changed = false;
     nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
-    assert(sent_color && sent_gamma == &gamma && crtc.color_pending);
+    assert(sent_color && sent_gamma == &gamma && sent_len == 256 && crtc.color_pending);
     commit_rc_next = 0;
     nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
     assert(sent_color && !crtc.color_pending);
@@ -446,6 +483,60 @@ int main(void) {
     commit_rc_next = -EIO;
     nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
     assert(warnings == 1 && crtc.color_pending);
+    return 0;
+}
+"""
+
+
+GAMMA_STORE_MAIN = r"""
+#include <assert.h>
+#include <stdint.h>
+typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64; typedef int32_t s32;
+#include "%s"
+struct drm_crtc { u32 gamma_size; u16 *gamma_store; };
+%s
+int main(void) {
+    static u16 store[3 * 1024];
+    struct drm_crtc crtc = { 1024, store };
+    u32 i;
+
+    nv_rs_crtc_linear_gamma_store(&crtc);
+    for (i = 0; i < 1024; i++) {
+        assert(store[i] == (i * 0xffffU + 511U) / 1023U);
+        assert(store[1024 + i] == store[i] && store[2048 + i] == store[i]);
+    }
+    return 0;
+}
+"""
+
+UPDATE_MAIN = r"""
+#include <linux/types.h>
+struct nv_rs_modeset_dma_buf { int d; };
+struct nv_rs_kms_device { struct nv_rs_modeset_dma_buf core_pb, win_pb[4]; u32 core_put, win_put[4]; };
+static u32 log_m[8], log_v[8], n, kicked;
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 v) {
+    (void)pb; log_m[n] = m; log_v[n++] = v; *put += 8;
+}
+static void nvdisp_pb_kickoff(void *c, u32 put) { (void)c; kicked = put; }
+%s
+int main(void) {
+    static struct nv_rs_kms_device dev;
+    int locked;
+
+    /* the channels keep the interlock words: an update that follows an interlocked one has to clear them */
+    for (locked = 1; locked >= 0; locked--) {
+        n = 0;
+        kms_hw_kick_window_update(&dev, 2, NULL, 0x10, locked);
+        assert(n == 4 && log_m[0] == NVDISP_WIN_SET_CONTROL && log_v[0] == 0x10);
+        assert(log_m[1] == NVDISP_WIN_SET_INTERLOCK_FLAGS && log_v[1] == (u32)locked);
+        assert(log_m[2] == NVDISP_WIN_SET_WINDOW_INTERLOCK_FLAGS && log_v[2] == 1U << 2);
+        assert(log_m[3] == NVDISP_WIN_UPDATE && log_v[3] == 1 && kicked == dev.win_put[2]);
+        n = 0;
+        nvdisp_core_update(&dev, 1, locked ? 4 : 0);
+        assert(n == 3 && log_m[0] == NVDISP_CORE_SET_INTERLOCK_FLAGS && log_v[0] == 0);
+        assert(log_m[1] == NVDISP_CORE_SET_WINDOW_INTERLOCK_FLAGS && log_v[1] == (locked ? 4U : 0U));
+        assert(log_m[2] == NVDISP_CORE_UPDATE && log_v[2] == 1);
+    }
     return 0;
 }
 """
@@ -479,7 +570,7 @@ class KmsLutMapping(unittest.TestCase):
         functions = [cut(source, name) for name in (
             "kms_zap_mem_bar1_revokers", "kms_revoke_bar1", "kms_revoke_dyn_bar1", "kms_kmap_memory",
             "kms_lut_drop_window", "kms_lut_fill_end", "kms_lut_fill_begin", "kms_lut_store", "kms_lut_entry",
-            "kms_alloc_lut", "kms_alloc_luts", "kms_set_head_color", "kms_prepare_head_color",
+            "kms_alloc_lut", "kms_alloc_luts", "kms_lut_sample", "kms_set_head_color", "kms_prepare_head_color",
             "kms_head_program_lut_slot")]
         abi = HEADER.with_name("nv_rs_kms_abi.h")
         run_harness("#include <linux/types.h>\n" + defines + LUT_MOCKS % (abi, HEADER) + csc
@@ -488,6 +579,19 @@ class KmsLutMapping(unittest.TestCase):
     def test_flush_resends_deferred_colour(self):
         run_harness(FLUSH_MOCKS % HEADER.with_name("nv_rs_kms_abi.h")
                     + cut(DRM_SOURCE.read_text(), "nv_rs_crtc_atomic_flush_kms") + FLUSH_MAIN)
+
+    def test_every_update_writes_its_interlock_words(self):
+        source = MODESET_SOURCE.read_text()
+        helpers = {"CORE": "nvdisp_core_update", "WIN": "kms_hw_kick_window_update"}
+        for channel, name in helpers.items():
+            pushes = [c for c in re.findall(r"nvdisp_pb_push1\(.*?\);", source, re.S) if f"NVDISP_{channel}_UPDATE," in c]
+            self.assertEqual(len(pushes), 1, pushes)
+            self.assertIn(pushes[0], cut(source, name))
+        defines = "".join(re.findall(r"^#define NVDISP_\w+ .*\n", source, re.M))
+        run_harness("#include <linux/types.h>\n" + defines + UPDATE_MAIN % "".join(cut(source, name) for name in helpers.values()))
+
+    def test_legacy_gamma_ramp_starts_as_identity(self):
+        run_harness(GAMMA_STORE_MAIN % (HEADER, cut(DRM_SOURCE.read_text(), "nv_rs_crtc_linear_gamma_store")))
 
 
 if __name__ == "__main__":

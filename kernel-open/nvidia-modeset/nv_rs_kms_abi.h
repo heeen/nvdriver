@@ -245,12 +245,13 @@ struct nv_rs_kms_head_commit {
 	u8  audio_max_freq;
 	u8  audio_pad[2];
 	/* CRTC colour management (DRM DEGAMMA_LUT / CTM / GAMMA_LUT); the pointers are valid for the
-	 * call only.  A NULL LUT or CTM means identity.  The LUTs have NV_RS_KMS_LUT_SIZE entries. */
-	u8  color_changed;    /* apply the three below; otherwise keep the head's current colour */
+	 * call only.  A NULL LUT or CTM means identity.  A LUT has 1 to NV_RS_KMS_LUT_SIZE entries. */
+	u8  color_changed;    /* apply those below; otherwise keep the head's current colour */
 	u8  pad2[7];
 	const struct drm_color_lut *degamma;
 	const struct drm_color_ctm *ctm;
 	const struct drm_color_lut *gamma;
+	u32 degamma_len, gamma_len;	/* entries */
 };
 
 /* commit_head: the picture went out with the head's previous colour state because the new one could not be
