@@ -749,10 +749,10 @@ NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
 # fails and the installed bridge is not the one running (written by reload_stage1.sh and by install_desktop_boot.sh).
 # Assigned here, never inherited: reload_stage1.sh removes its .new copy on exit.
 NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
-# Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
-# "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
-# with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never executed. A hook without FORM= was
-# written by the 580-only scripts.
+# Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 ",
+# "615 615.71.09" or "620 620.73.04"); nothing without a hook. Read from the hook's own assignments, which
+# install_desktop_boot.sh writes with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never
+# executed. A hook without FORM= was written by the 580-only scripts.
 nv_rs_hook_release() {
     local form ver=""
     [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
@@ -777,7 +777,8 @@ nv_rs_hook_target() {
 }
 
 # 0 when an installed boot hook loads another form than FORM, or for a driver profile's form another release than
-# RELEASE: it would refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
+# RELEASE: it would refuse a bridge of FORM/RELEASE, or a Stage 2 boot would keep the hook's pinned ga10x_gsp_rm.
+# Sets HOOK_FORM and HOOK_VER (empty without a hook).
 nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
     [ -n "${HOOK_FORM}" ] || return 1
