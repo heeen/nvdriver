@@ -2700,6 +2700,19 @@ impl Ga10xGpu {
     /// - GB10B / GB10C / GB110 / GB112 / GB20x / GB20B / GB20C / Rubin (`SysmembarFlush::XalUflush`):
     ///   direct XAL UFLUSH ticket pair `0x10f800` / `0x10f804`.
     /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
+    pub fn fb_flush(&mut self) -> Result<(), i32> {
+        if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
+            self.mem.drain_bar1_wc();
+            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+            return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
+                Ok(0) => Ok(()),
+                Ok(_) => Err(EIO),
+                Err(e) => Err(e),
+            };
+        }
+        self.mem.fb_flush()
+    }
+
     /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
     /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
     /// Hopper and later use `kmemsysCacheOp_GH100`, not done here. Failures are logged; stock goes on too.
@@ -2729,19 +2742,6 @@ impl Ga10xGpu {
                 0,
             );
         }
-    }
-
-    pub fn fb_flush(&mut self) -> Result<(), i32> {
-        if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
-            self.mem.drain_bar1_wc();
-            let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
-                Ok(0) => Ok(()),
-                Ok(_) => Err(EIO),
-                Err(e) => Err(e),
-            };
-        }
-        self.mem.fb_flush()
     }
 
     // An unconfirmed registration keeps the range reserved until the pool is
