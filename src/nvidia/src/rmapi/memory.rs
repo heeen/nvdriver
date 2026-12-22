@@ -473,7 +473,7 @@ fn resources_for_arch(
         }
     } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
         choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
-    } else if turing_plus && space != Space::System && !backing_is_system {
+    } else if turing_plus {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
             3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
@@ -487,11 +487,6 @@ fn resources_for_arch(
     if effective_compr != 0 && space == Space::Framebuffer {
         // kmemsysAllocComprResources_KERNEL: granted compression returns COMPR_REQUIRED (1).
         params.attr = (params.attr & !(3 << 12)) | (1 << 12);
-    } else if effective_compr == 1 && space == Space::Virtual {
-        // Virtual allocations reserve VA space without physical backing or CBC comptags;
-        // actual compression at map time is conditional on the mapped backing
-        // (`virtual_mem.c:1264-1299`), so report COMPR_ANY (2) instead of COMPR_REQUIRED (1).
-        params.attr = (params.attr & !(3 << 12)) | (2 << 12);
     } else if effective_compr == 0 {
         params.attr &= !(3 << 12);
     }
@@ -9042,14 +9037,13 @@ mod tests {
             Err(status::INVALID_ARGUMENT)
         );
 
-        // Turing+ Virtual allocation with COMPR_REQUIRED (1) downgrades the returned attr
-        // field to COMPR_ANY (2) because compression is conditional on the mapped backing,
-        // while keeping the compressible virtual PTE kind (0x08).
+        // A Turing+ virtual allocation keeps COMPR_REQUIRED (1) as sent: memmgrAllocHal_GM107
+        // skips the compression resources, and with them the attr update, for FLAG_VIRTUAL.
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
         let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
-        assert_eq!((virt_params.attr >> 12) & 3, 2);
+        assert_eq!((virt_params.attr >> 12) & 3, 1);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);
     }
