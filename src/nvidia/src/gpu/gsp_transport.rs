@@ -1173,7 +1173,7 @@ pub fn prepare_gsp_boot(
                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
                 size_of_crash_report: cfg.crash_report_size,
                 vf_partition_count: 0,
-                boost_clocks: false,
+                boost_clocks: true,
             };
             init_wpr_meta_tu102(&inp).ok_or(NvStatus(0x25))?
         }
@@ -1714,6 +1714,10 @@ mod tests {
         };
         let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta, GspAbiVersion::R580)
             .expect("split-queue plan");
+        assert_eq!(
+            wpr_meta.flags,
+            crate::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS
+        );
         let outcome = match execute_gsp_boot(
             &mut host,
             plan,
