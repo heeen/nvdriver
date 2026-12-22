@@ -1068,6 +1068,30 @@ pub(crate) struct Ga10xGsp {
     rc_xid_hold: RcXidHold,
 }
 
+/// Whether Booter is told to start GSP-RM of the GPU behind `pci` with boost clocks
+/// (`gsp_boot::boots_with_boost_clocks`).
+#[inline(never)]
+pub(crate) fn boost_clocks(pci: *mut c_void) -> Result<bool, i32> {
+    use nv_rs_core::gpu::{gsp_boot, registry_options::device_dword};
+
+    let mut info = PciInfo::default();
+    // SAFETY: `pci` is the live adapter handle of the GPU being booted; `info` is written during the call only.
+    if unsafe { nv_rs_ga10x_pci_info(pci, &mut info) } != 0 {
+        return Err(ENODEV);
+    }
+    let (_, global, per_device) = crate::irq::module_registry_options();
+    Ok(gsp_boot::boots_with_boost_clocks(
+        device_dword(
+            global,
+            per_device,
+            info.address(),
+            gsp_boot::BOOST_CLOCKS_REGKEY,
+        ),
+        u32::from(info.device) << 16 | u32::from(info.vendor),
+        u32::from(info.subsystem_device) << 16 | u32::from(info.subsystem_vendor),
+    ))
+}
+
 impl Ga10xGsp {
     fn new_into(g: &mut Self, pci: *mut c_void) {
         g.pci = pci;
@@ -4575,28 +4599,6 @@ impl Ga10xGsp {
         Ok(table)
     }
 
-    /// Whether Booter is told to start GSP-RM with boost clocks (`gsp_boot::boots_with_boost_clocks`).
-    #[inline(never)]
-    fn boost_clocks(&self) -> Result<bool, i32> {
-        use nv_rs_core::gpu::{gsp_boot, registry_options::device_dword};
-
-        let mut info = PciInfo::default();
-        if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } != 0 {
-            return Err(ENODEV);
-        }
-        let (_, global, per_device) = crate::irq::module_registry_options();
-        Ok(gsp_boot::boots_with_boost_clocks(
-            device_dword(
-                global,
-                per_device,
-                info.address(),
-                gsp_boot::BOOST_CLOCKS_REGKEY,
-            ),
-            u32::from(info.device) << 16 | u32::from(info.vendor),
-            u32::from(info.subsystem_device) << 16 | u32::from(info.subsystem_vendor),
-        ))
-    }
-
     #[inline]
     fn is_fmc_boot(&self) -> bool {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
@@ -4944,7 +4946,7 @@ impl Ga10xGsp {
                 init_wpr_meta_gh100(&inp)
             };
         } else {
-            let boost_clocks = self.boost_clocks()?;
+            let boost_clocks = boost_clocks(self.pci)?;
             let layout = &self.layout;
             layout.fill_wpr_meta(
                 &mut self.wpr,
