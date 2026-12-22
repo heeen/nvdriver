@@ -24,14 +24,11 @@ brace blocks are tracked.  Rules:
   R2  (void) cast of an RM status helper (`*_status`, `kms_rm_*`, `nv_rs_rmapi_*`,
       `*_rm_control`, `*_rm_free*`), including a grouped operand `(void)(call())`.
   R3  a function whose whole body is `(void)x(...);` (a status-discarding wrapper).
-  R4  (warning; fatal with --strict) a Rust `nv_rs_*` FFI export returning i32 with a
-      literal negative errno not routed through `ffi_status(` (a block or match passed
-      to it is routed; an early `return` inside one is not).
 A comment (not a string) `silent-ok: <reason>` on the finding's line or the line
 before suppresses one finding; the preceding-line marker is consumed first.
-Exits 1 on an R1-R3 finding; with --warn-only it exits 0 whatever it finds or cannot parse, which is how
+Exits 1 on a finding; with --warn-only it exits 0 whatever it finds or cannot parse, which is how
 tools/validate_all.sh runs it: the rules are heuristics, so they point at code and do not block it.
-Usage: check_silent_errors.py [--warn-only] [--strict] [--baseline F] [--write-baseline F] [paths...]
+Usage: check_silent_errors.py [--warn-only] [--baseline F] [--write-baseline F] [paths...]
 """
 import argparse
 import bisect
@@ -45,9 +42,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 C_GLOBS = ("kernel-open/nvidia/*.c", "kernel-open/nvidia-modeset/*.c", "kernel-open/nvidia-drm/*.c")
-RS_GLOBS = ("src/nvidia/kernel/*.rs",)
 EXCLUDE = {"kernel-open/nvidia/nv_rs_trace.c"}  # the reporting implementation itself
-FATAL = {"R1", "R2", "R3"}
 
 REPORT_RE = re.compile(
     r"\b(?:NV_RS_FAIL|NV_RS_CHECK|NV_RS_WAIT_TIMEOUT|kms_fail|nv_rs_trace_fail|"
@@ -215,64 +210,6 @@ def _strip_c_lexical(src, comments=None):
     return "".join(out)
 
 
-RAW_STR_RE = re.compile(r'b?r(#*)"')
-CHAR_RE = re.compile(r"'(?:\\[^']{1,10}|[^\\'\n])'")
-
-
-def strip_rust(src, comments=None):
-    """Blank Rust comments, strings and char literals (lifetimes stay); append each
-    comment's (start, end) to `comments`."""
-    out = list(src)
-    comments = [] if comments is None else comments
-    i, n = 0, len(src)
-
-    def wipe(a, b):
-        for k in range(a, b):
-            if out[k] != "\n":
-                out[k] = " "
-
-    while i < n:
-        if src.startswith("//", i):
-            j = src.find("\n", i)
-            j = n if j < 0 else j
-            comments.append((i, j))
-            wipe(i, j)
-            i = j
-        elif src.startswith("/*", i):
-            depth, j = 1, i + 2
-            while j < n and depth:
-                if src.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
-                elif src.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
-                else:
-                    j += 1
-            comments.append((i, j))
-            wipe(i, j)
-            i = j
-        else:
-            m = RAW_STR_RE.match(src, i) if src[i] in "br" else None
-            if m and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
-                end = src.find('"' + m.group(1), m.end())
-                end = n if end < 0 else end
-                wipe(m.end(), end)
-                i = end + 1 + len(m.group(1))
-            elif src[i] == '"':
-                j = i + 1
-                while j < n and src[j] != '"':
-                    j += 2 if src[j] == "\\" else 1
-                wipe(i + 1, min(j, n))
-                i = j + 1
-            else:
-                m = CHAR_RE.match(src, i) if src[i] == "'" else None
-                if m:
-                    wipe(i + 1, m.end() - 1)
-                    i = m.end()
-                else:
-                    i += 1
-    return "".join(out)
-
-
 def match_pairs(code, open_ch, close_ch):
     """Return ({open: close}, {close: open}) or raise ParseError when unbalanced."""
     fwd, back, stack = {}, {}, []
@@ -289,28 +226,19 @@ def match_pairs(code, open_ch, close_ch):
     return fwd, back
 
 
-def enclosing_parens(code, paren_back, pos, brace_back=None, stop=-1):
-    """Unclosed '(' before pos, innermost first, up to the enclosing brace; with brace_back,
-    across closed and enclosing braces down to offset stop (a block or match as an argument)."""
+def enclosing_parens(code, paren_back, pos):
+    """Unclosed '(' before pos, innermost first, up to the enclosing brace."""
     found, i = [], pos - 1
-    while i > stop:
+    while i >= 0:
         c = code[i]
         if c == ")":
             i = paren_back[i]
         elif c == "(":
             found.append(i)
         elif c in "{}":
-            if brace_back is None:
-                break
-            if c == "}":
-                i = brace_back[i]
+            break
         i -= 1
     return found
-
-
-def inside_call(code, paren_back, pos, name, brace_back=None, stop=-1):
-    return any(re.search(r"\b" + name + r"\s*$", code[max(0, o - 64):o])
-               for o in enclosing_parens(code, paren_back, pos, brace_back, stop))
 
 
 class CFile:
@@ -443,7 +371,8 @@ class CFile:
         return None
 
     def inside_call(self, pos, name):
-        return inside_call(self.code, self.paren_back, pos, name)
+        return any(re.search(r"\b" + name + r"\s*$", self.code[max(0, o - 64):o])
+                   for o in self.enclosing_parens(pos))
 
     def tracked_until(self, var, home, start, limit):
         """Where `var`, assigned in block `home`, stops holding that value on every path, and the
@@ -555,7 +484,7 @@ def _bypassable(wait_name, var, text):
     return len(_split_top(text, ("&&",))) > 1
 
 
-def scan_c(path, src):
+def scan_c(src):
     """Findings of every preprocessor branch variant, each once."""
     found = []
     for pick, polarity in scan_configs(src):
@@ -655,37 +584,10 @@ def _scan_c(f):
     return findings
 
 
-EXPORT_RE = re.compile(
-    r"#\[(?:unsafe\()?no_mangle\)?\]\s*(?:#\[[^\]]*\]\s*)*pub\s+(?:unsafe\s+)?extern\s+\"[^\"]*\"\s+fn\s+"
-    r"(nv_rs_\w+)\s*(?:<[^>]*>\s*)?\(")
-# The literal may be parenthesized once; `(-1, 0)` is a tuple.
-NEG_LITERAL_RE = re.compile(
-    r"(?:\breturn\b\s*|=>\s*|\{\s*|^\s*)(\(\s*)?-\s*\d+\b(?(1)\s*\))(?!\s*[-+*/%.])", re.M)
-
-
-def scan_rust(path, src):
-    code = strip_rust(src)
-    braces, brace_back = match_pairs(code, "{", "}")
-    parens, paren_back = match_pairs(code, "(", ")")
-    findings = []
-    for m in EXPORT_RE.finditer(code):
-        tail = re.compile(r"\s*->\s*i32\s*\{").match(code, parens[m.end() - 1] + 1)
-        if not tail:
-            continue
-        body_open = tail.end() - 1
-        for n in NEG_LITERAL_RE.finditer(code, body_open, braces[body_open]):
-            ln = code.count("\n", 0, n.end()) + 1
-            # A block or match result passed to ffi_status is routed; an early return in it is not.
-            across = (None, -1) if n.group(0).startswith("return") else (brace_back, body_open)
-            if not inside_call(code, paren_back, n.end(), "ffi_status", *across):
-                findings.append((ln, "R4", f"{m.group(1)} returns a literal errno not through ffi_status()"))
-    return findings
-
-
-def silent_ok_lines(src, rust):
+def silent_ok_lines(src):
     """Line -> number of `silent-ok: <reason>` markers in comments on it."""
     comments = []
-    (strip_rust if rust else _strip_c_lexical)(src, comments)
+    _strip_c_lexical(src, comments)
     ok = collections.Counter()
     for a, b in comments:
         for m in SILENT_OK_RE.finditer(src, a, b):
@@ -696,7 +598,7 @@ def silent_ok_lines(src, rust):
 
 def default_paths():
     paths = []
-    for g in C_GLOBS + RS_GLOBS:
+    for g in C_GLOBS:
         for p in sorted(glob.glob(os.path.join(ROOT, g))):
             rel = os.path.relpath(p, ROOT)
             if not rel.endswith(".mod.c") and rel not in EXCLUDE:
@@ -720,10 +622,10 @@ def scan(paths):
         with open(path, encoding="utf-8", errors="replace") as fh:
             src = fh.read()
         try:
-            found = scan_rust(path, src) if path.endswith(".rs") else scan_c(path, src)
+            found = scan_c(src)
         except ParseError as e:
             raise ParseError(f"{display(path)}: cannot parse: {e}") from None
-        ok = silent_ok_lines(src, path.endswith(".rs"))
+        ok = silent_ok_lines(src)
         lines = src.split("\n")
         for ln, rule, msg in sorted(found):
             hit = next((k for k in (ln - 1, ln) if ok[k] > 0), None)
@@ -736,8 +638,7 @@ def scan(paths):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("paths", nargs="*", help="files to scan (default: the C shims and Rust FFI exports)")
-    ap.add_argument("--strict", action="store_true", help="make R4 fatal")
+    ap.add_argument("paths", nargs="*", help="files to scan (default: the C shims)")
     ap.add_argument("--warn-only", action="store_true", help="report findings and parse errors, but exit 0")
     ap.add_argument("--baseline", help="accept findings listed in this JSON file")
     ap.add_argument("--write-baseline", help="write the current findings to this JSON file and exit 0")
@@ -760,7 +661,6 @@ def main(argv=None):
     if args.baseline:
         with open(args.baseline, encoding="utf-8") as fh:
             accepted.update((e["file"], e["rule"], e["text"]) for e in json.load(fh))
-    fatal_rules = FATAL | ({"R4"} if args.strict else set())
     counts, baselined = collections.Counter(), 0
     for f, ln, rule, msg, text in findings:
         if accepted[(f, rule, text)] > 0:
@@ -768,10 +668,9 @@ def main(argv=None):
             baselined += 1
             continue
         counts[rule] += 1
-        level = "" if rule in fatal_rules else " (warning)"
-        print(f"{f}:{ln}: {rule}{level} {msg}")
-    fatal = sum(n for r, n in counts.items() if r in fatal_rules)
-    summary = ", ".join(f"{r}={counts[r]}" for r in ("R1", "R2", "R3", "R4"))
+        print(f"{f}:{ln}: {rule} {msg}")
+    fatal = sum(counts.values())
+    summary = ", ".join(f"{r}={counts[r]}" for r in ("R1", "R2", "R3"))
     extra = f", {baselined} baselined, {sum(accepted.values())} stale baseline entries" if args.baseline else ""
     print(f"silent errors: {summary}; {fatal} fatal{extra}")
     return 1 if fatal and not args.warn_only else 0
