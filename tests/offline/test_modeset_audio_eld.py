@@ -44,6 +44,7 @@ class ModesetAudioEldTests(unittest.TestCase):
         harness = (
             r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -374,6 +375,14 @@ int main(void)
     assert(call_count == 1 && calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
     assert(dev.heads[1].hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
     assert(dev.heads[1].hw_audio_cleanup_dpy_id == 0x00000100U);
+
+    /* During a system sleep the HDA function cannot be woken: the ELD is sent, and no reference is given back. */
+    pm_get_rc = -EACCES;
+    call_count = 0;
+    hda_puts = 0;
+    assert(kms_set_eld_audio_caps_gsp(&dev, 0x00000100U, NULL, 0U, 0U, 0U, 0U) == 0U);
+    assert(call_count == 1 && pm_refcount == 0 && hda_puts == 1);
+    pm_get_rc = -19;
 
     /* 9. Video handoff to another head WITHOUT eligible ELD still drains or adopts
      *    leftover display-scoped audio cleanup from the old head. */

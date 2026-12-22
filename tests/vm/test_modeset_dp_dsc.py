@@ -2244,7 +2244,13 @@ CLOSE_CHANNEL_FIELDS = r"""
 
 def close_device(source):
     signature = "static void kms_put_device_locked(struct nv_rs_kms_device *dev)\n{"
-    return extract_function(source, signature) + "\n" + extract_function(source, "static void kms_close_device(")
+    return "\n".join((
+        extract_function(source, "static void kms_unregister_irqs("),
+        extract_function(source, "static void kms_stop_fe_pbclient("),
+        extract_function(source, "static void kms_free_display_channels("),
+        extract_function(source, signature),
+        extract_function(source, "static void kms_close_device("),
+    ))
 
 
 def close_dependencies(source):
@@ -3266,6 +3272,7 @@ struct nv_rs_kms_device {{
     bool rm_disp_ready, hw_channels_ready;
     bool has_physical_connectors;
     bool connector_probe_ok;
+    bool session_down;
     u32 num_heads;
     struct {{ u32 max_sors; }} caps;
     u32 dsc_teardown_sink_mask;
@@ -3306,6 +3313,7 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
     }}
     pthread_mutex_lock(m);
 }}
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
 /* as the default virtual_display=1 */
@@ -3538,7 +3546,8 @@ int main(void) {{
         adopt_fn = extract_function(source, "static void kms_dp_adopt_retained_cleanups_locked(")
         cancel_pwr_fn = extract_function(source, "static void kms_dp_cancel_pending_power_off_locked(")
         has_closing_fn = extract_function(source, "static bool kms_has_closing_device(")
-        open_fn = extract_function(source, "static int kms_open_device(")
+        open_fn = "\n".join(extract_function(source, name) for name in (
+            "static bool kms_core_session_complete(", "static void kms_register_irqs(", "static int kms_open_device("))
         close_fn = close_device(source)
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them), up to
@@ -4454,6 +4463,7 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static bool nvdisp_win_wait_off(")}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+static int kms_prepare_scanout(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{ (void)d; (void)m; return 0; }}
 {extract_function(source, "static int kms_commit_head(")}
 
 int main(void) {{

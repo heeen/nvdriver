@@ -9294,17 +9294,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_gpu(&mut self, gpu_id: u32) {
         self.remove_gpu_except(gpu_id, |_| false);
     }
-    pub fn remove_gpu_except(
-        &mut self,
-        gpu_id: u32,
-        mut should_skip_client: impl FnMut(u32) -> bool,
-    ) {
+    pub fn remove_gpu_except(&mut self, gpu_id: u32, mut keep: impl FnMut(&Entry) -> bool) {
         if gpu_id == 0 {
             return;
         }
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
-                if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
+                if entry.gpu_id == gpu_id && !keep(&entry) {
                     let _ = self.entries.clear_slot(idx);
                     self.entry_index.remove(entry.client, entry.handle, idx);
                     if entry.kind == Kind::Device {

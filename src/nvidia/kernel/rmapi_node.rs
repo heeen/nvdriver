@@ -2374,6 +2374,31 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     }
 }
 
+/// A system suspend begins: the teardown of the GSP-RM session keeps the display module's device and framebuffers.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and no reference to the node.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn keep_modeset_devices_locked(gpu_id: u32) {
+    // SAFETY: the caller's contract
+    if let Some(node) = unsafe { live_rmapi_node_mut() } {
+        node.gpus.set_display_asleep(gpu_id, true);
+    }
+}
+
+/// The resume: [`crate::gsp_route::restore_modeset_devices`] on the live node.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and no reference to the node.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn restore_modeset_devices_locked(gpu_id: u32) {
+    // SAFETY: the caller's contract
+    if let Some(node) = unsafe { live_rmapi_node_mut() } {
+        node.gpus.set_display_asleep(gpu_id, false);
+        crate::gsp_route::restore_modeset_devices(node, gpu_id);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
     // SAFETY: the caller holds the node lock throughout GPU and retained client teardown.
@@ -2386,8 +2411,15 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
             (&mut *ptr).gpu_nice.clear_gpu_scheduling(gpu_id);
             let node = &mut *ptr;
             let server = &node.server;
-            node.classes.remove_gpu_except(gpu_id, |client| {
-                client_device_pinned(gpu_id, client, server.client_owner(client))
+            // Across a system sleep the display module keeps what it does not allocate again: its framebuffers, and the
+            // device and subdevice that `gsp_route::restore_modeset_devices` gives to the next GSP-RM session.
+            let asleep = node.gpus.display_asleep(gpu_id);
+            node.classes.remove_gpu_except(gpu_id, |entry| {
+                let owner = server.client_owner(entry.client);
+                (asleep
+                    && owner == Some(nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER)
+                    && matches!(entry.kind, gpu::Kind::Device | gpu::Kind::Subdevice | gpu::Kind::Memory))
+                    || client_device_pinned(gpu_id, entry.client, owner)
             });
             reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
         }
@@ -6825,6 +6857,106 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
     assert!(!node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
     // SAFETY: the fixture holds the test engine lock across the reset.
     unsafe { nv_rs_test_fast_nonstall_reset() };
+    crate::gsp_route::test_clear_fast_nonstall_state();
+}
+
+/// A system sleep ends the GSP-RM session: a program's device goes, the display module's device and framebuffers stay,
+/// and the resume gives its client, device and subdevice to the new GSP-RM, once. Any other end of a session keeps
+/// nothing.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn display_client_survives_gsp_teardown_and_is_restored() {
+    use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+    use nv_rs_core::rmapi::{escape, server::KERNEL_MODESET_OWNER, status};
+
+    let _lock = lock_test_engine_pool();
+    crate::gsp_route::test_clear_fast_nonstall_state();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 7, 0x2684, 0x1920_00a1);
+    // SAFETY: test_node owns this initialized node exclusively under the test engine lock.
+    let node = unsafe { &mut *test_node.node };
+    node.gpu_open(0).unwrap();
+
+    const DISPLAY: u32 = 0xc100_4601;
+    const PROGRAM: u32 = 0xc100_4602;
+    const DEV: u32 = 0x0008_0001;
+    const SUB: u32 = 0x0008_0002;
+    for (owner, client) in [(KERNEL_MODESET_OWNER, DISPLAY), (0xdead_4602, PROGRAM)] {
+        for (parent, object, class, params) in
+            [(0, client, 0x41u32, 0usize), (client, DEV, 0x80, 56), (DEV, SUB, 0x2080, 4)]
+        {
+            let call = Call {
+                caller: Caller { owner, pid: 4600, admin: true, gpu_access: u32::MAX, pinned: false },
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            let mut top = [0u8; 48];
+            for (at, word) in [(0, client), (4, parent), (8, object), (12, class)] {
+                top[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            if params != 0 {
+                top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
+            }
+            let mut block = std::vec![0u8; params];
+            let rc = node.execute_full(
+                &mut nv_rs_core::rmapi::memory::NoOs,
+                &mut nv_rs_core::rmapi::channel::NoEngine,
+                &call,
+                &mut top,
+                &mut block,
+                &mut [],
+                &mut UserWrites::default(),
+            );
+            assert_eq!((rc, u32::from_le_bytes(top[40..44].try_into().unwrap())), (0, status::OK.0));
+        }
+    }
+
+    // a framebuffer, and an object that nobody would give to the next GSP-RM
+    const FRAMEBUFFER: u32 = 0x0009_0001;
+    const SURFACE: u32 = 0x000b_0001;
+    for (handle, kind) in [(FRAMEBUFFER, gpu::Kind::Memory), (SURFACE, gpu::Kind::SemaphoreSurface)] {
+        let entry = node.classes.find(DISPLAY, SUB).unwrap();
+        node.classes.insert_entry(gpu::Entry { handle, kind, ..entry }).unwrap();
+    }
+
+    // SAFETY: the test engine lock stands for the node lock, and `node` is not used across the calls.
+    unsafe {
+        crate::modeset_ffi::nv_rs_modeset_notify_suspend(gpu_id);
+        on_gsp_gpu_teardown(gpu_id);
+    }
+    // SAFETY: as above
+    let node = unsafe { &mut *test_node.node };
+    let kept = [DEV, SUB, FRAMEBUFFER, SURFACE].map(|handle| node.classes.find(DISPLAY, handle).is_some());
+    assert_eq!(kept, [true, true, true, false]);
+    assert!(node.classes.find(PROGRAM, DEV).is_none());
+
+    let ok = [0u8; RM_ALLOC_HEADER_BYTES];
+    let alloc = nv_rs_core::gpu::ga10x_gsp::function::GSP_RM_ALLOC;
+    crate::ga10x_gsp::with_test_rm_replies(&[(alloc, &ok), (alloc, &ok), (alloc, &ok)], |gsp| {
+        crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+            // SAFETY: as above
+            unsafe {
+                crate::modeset_ffi::nv_rs_modeset_notify_resume(gpu_id);
+                crate::modeset_ffi::nv_rs_modeset_notify_resume(gpu_id);
+            }
+        });
+        assert_eq!(gsp.test_cmdq_writes(), 3);
+        for (page, words) in
+            [(0, [DISPLAY, 0, DISPLAY, 0]), (1, [DISPLAY, DISPLAY, DEV, 0x80]), (2, [DISPLAY, DEV, SUB, 0x2080])]
+        {
+            let sent = gsp.test_cmdq_payload(page, 16);
+            let word = |i: usize| u32::from_le_bytes(sent[4 * i..4 * i + 4].try_into().unwrap());
+            assert_eq!([word(0), word(1), word(2), word(3)], words, "alloc {page}");
+        }
+    });
+
+    // SAFETY: as above
+    unsafe { on_gsp_gpu_teardown(gpu_id) };
+    // SAFETY: as above
+    let node = unsafe { &*test_node.node };
+    for handle in [DEV, SUB, FRAMEBUFFER] {
+        assert!(node.classes.find(DISPLAY, handle).is_none());
+    }
     crate::gsp_route::test_clear_fast_nonstall_state();
 }
 

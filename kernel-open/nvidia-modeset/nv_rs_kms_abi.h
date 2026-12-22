@@ -341,6 +341,7 @@ struct nv_rs_kms_ops {
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
+bool nv_rs_kms_head_lit(struct nv_rs_kms_device *dev, u32 head);
 
 #define NV_RS_KMS_ABI_VERSION      3U
 
