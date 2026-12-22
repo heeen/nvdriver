@@ -14,7 +14,7 @@
  *   3. pread the same range (normal path) and cuMemcpyDtoH the VRAM: they must be equal
  *
  * Read-only. P2P needs read access to the block device (root or group disk). The file must not change during
- * the run (its extents are mapped once). A 120 s watchdog fails the run (exit 124) if a call stalls.
+ * the run (its extents are mapped once). A watchdog fails the run (exit 124) if a step takes more than 120 s.
  *
  * Build: gcc -O2 -Wall -Wextra -o target/p2p_nvme_vram_smoke tools/p2p_nvme_vram_smoke.c -ldl
  * Run:   p2p_nvme_vram_smoke <libcuda.so.1> <block device> [-f file] [-m mib=64] [-o offset_mib=0|1024]
@@ -98,6 +98,12 @@ static void on_alarm(int sig)
     _exit(124);
 }
 
+/* (re)starts the watchdog; called before each step that can stall */
+static void watchdog(void)
+{
+    alarm(120);
+}
+
 static double now(void)
 {
     struct timespec t;
@@ -170,6 +176,7 @@ static int reap(struct ring *r, unsigned submit, unsigned wait, const struct seg
 {
     unsigned head, n = 0, left = submit;
 
+    watchdog();
     while (left) {
         long got = syscall(__NR_io_uring_enter, r->fd, left, 0, 0, NULL, 0);
 
@@ -356,7 +363,7 @@ usage:
     if (off > UINT64_MAX - size)
         goto usage;
     signal(SIGALRM, on_alarm);
-    alarm(120);
+    watchdog();
 
     lib = dlopen(argv[optind], RTLD_NOW);
     if (!lib) {
@@ -438,6 +445,7 @@ usage:
             unsigned got = 0;
 
             cnt = nseg - first < qd ? nseg - first : qd;
+            watchdog();
             if (b >= 2)
                 CK(p_cuEventSynchronize(ev[b & 1])); /* the copy out of this half has finished */
             for (i = 0; i < cnt; i++)
@@ -447,10 +455,12 @@ usage:
                 ;
             if (res < 0)
                 return 1;
+            watchdog();
             CK(p_cuMemcpyHtoDAsync_v2(d + segs[first].dst, half, (size_t)(segs[first + cnt - 1].dst - segs[first].dst) +
                                       segs[first + cnt - 1].len, stream));
             CK(p_cuEventRecord(ev[b & 1], stream));
         }
+        watchdog();
         CK(p_cuCtxSynchronize());
         what = "bounce";
     }
@@ -466,15 +476,18 @@ usage:
     for (done = 0; done < size; done += CHUNK) {
         size_t len = size - done < CHUNK ? size - done : CHUNK;
 
+        watchdog();
         if (pread(src, host + done, len, off + done) != (ssize_t)len) {
             fprintf(stderr, "FAIL: pread at +%llu MiB: %s\n", (unsigned long long)(done / MiB), strerror(errno));
             return 1;
         }
     }
+    watchdog();
     CK(p_cuMemcpyDtoH_v2(vram, d, size));
+    watchdog();
     for (done = 0; done < size; done++) {
         if (host[done] != vram[done]) {
-            printf("RESULT: FAIL (first mismatch at byte %llu)\n", (unsigned long long)done);
+            printf("RESULT: FAIL (first mismatch at source byte %llu)\n", (unsigned long long)(off + done));
             return 1;
         }
         nonfill += host[done] != 0xA5;
