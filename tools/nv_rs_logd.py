@@ -89,8 +89,9 @@ def make_private_dir(path):
 
 
 def open_private(path, mode="a"):
-    """Open `path` for writing with mode 0600, including an existing file that was more open."""
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
+    """Open `path` for writing with mode 0600, including an existing file that was more open. A symlink planted
+    in a --root that others can write is an error (ELOOP), not a way to write its target."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if "a" in mode else os.O_TRUNC)
     fd = os.open(path, flags, FILE_MODE)
     os.fchmod(fd, FILE_MODE)
     return os.fdopen(fd, mode)
@@ -215,6 +216,13 @@ class Segments:
         self.f.close()
 
 
+def intact_from(size, put, put_after):
+    """Oldest qword below `put` that was still in a ring of `size` bytes when `put_after` was read. In a live ring
+    firmware may also have overwritten one record's worth in flight, before it publishes `put`."""
+    cap = size // 8 - 1
+    return g.log_intact_from(0, put, put_after, cap) if g.ring_is_live(size) else max(0, put_after - cap)
+
+
 class Gpu:
     """One gsp_logs file and its decode state."""
 
@@ -260,23 +268,22 @@ class Gpu:
             i += n
         return bytes(out)
 
-    def cursor(self, name, ring_off, cap, put):
+    def cursor(self, name, ring_off, size, put):
         """The ring's cursor. It goes on from the last `put` read (this run, or saved by an earlier one) only while
         the timestamp before that `put` is unchanged; otherwise GSP-RM booted again since and it starts over. A
-        `put` that the mirror has lapped since cannot be checked and is kept (the qwords count as skipped)."""
+        `put` that the ring has lapped since cannot be checked and is kept (the qwords count as skipped)."""
         cur = self.cursors.setdefault(name, g.RingCursor())
         saved = self.state.get(name) or self.saved.get(name)
         if not saved:
             cur.seen = 0
         elif saved[0] > put:
             cur.seen = 0
-        elif saved[0] >= 1 and saved[0] <= put and saved[0] - 1 >= max(0, put - cap):
-            # the timestamp slot itself must still be in the mirror; `saved[0]` alone is not enough
-            ts = struct.unpack("<Q", self.pread(8, ring_off + g.slot(saved[0] - 1, cap)))[0]
-            cur.seen = saved[0] if ts == saved[1] else 0
         else:
-            # timestamp slot already overwritten, or `put` has lapped `saved[0]`: keep the saved position
-            cur.seen = saved[0]
+            # the timestamp slot must still be intact after it was read; if not, keep the saved position
+            ts = struct.unpack("<Q", self.pread(8, ring_off + g.slot(saved[0] - 1, size // 8 - 1)))[0]
+            put_after = struct.unpack("<Q", self.pread(8, ring_off))[0]
+            lapped = saved[0] - 1 < intact_from(size, put, put_after)
+            cur.seen = saved[0] if lapped or ts == saved[1] else 0
         return cur
 
     def poll(self):
@@ -304,7 +311,7 @@ class Gpu:
             if lost > self.lost.get(name, lost):
                 notes.append(f"{name} # {lost - self.lost[name]} qwords lost: GSP-RM overwrote them before the driver copied them")
             self.lost[name] = lost
-            cur = self.cursor(name, ring_off, cap, put)
+            cur = self.cursor(name, ring_off, size, put)
             seen = cur.seen
             floor = max(0, put - cap)
             lo = max(floor, seen - LOOKBACK)
@@ -317,10 +324,7 @@ class Gpu:
             q = lambda i: struct.unpack_from("<Q", data, 8 * (i - lo))[0] if lo <= i < put else 0
             self.state[name] = [put, q(put - 1)]
             try:
-                # Host mirror: slots below put_after - cap were lapped while we read them.
-                # Live ring: firmware may also overwrite one in-flight record before publishing `put`.
-                lap = (g.log_intact_from(0, put, put_after, cap) if g.ring_is_live(size)
-                       else max(0, put_after - cap))
+                lap = intact_from(size, put, put_after)
                 # Clamp to the `put` this poll is committing so a later lap is charged on the next poll.
                 batch, skipped, spans = cur.advance(q, put, min(put, max(lo, lap)), lost)
             except Exception as e:
