@@ -1,0 +1,197 @@
+use super::*;
+extern crate std;
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+/// A core with a 1 KiB ring in DMEM at 0x2400.
+struct Core {
+    regs: BTreeMap<u32, u32>,
+    ring: Vec<u64>,
+    readable: bool,
+}
+
+impl Io for Core {
+    fn rd(&mut self, reg: u32) -> u32 {
+        self.regs.get(&reg).copied().unwrap_or(0)
+    }
+    fn wr(&mut self, reg: u32, value: u32) {
+        self.regs.insert(reg, value);
+    }
+    fn word(&mut self, aperture: u32, at: u64) -> Option<u64> {
+        assert_eq!(aperture, aperture::DMEM);
+        self.readable.then(|| self.ring[(at - 0x2400) as usize / 8])
+    }
+}
+
+/// Aperture DMEM, unit 1 KiB, one unit, offset 0x2400.
+const L1: u32 = 0x2400 | 1 << 3 | aperture::DMEM;
+
+const fn header(kind: u64, words: u64) -> u64 {
+    0xdead | 1 << 16 | (words - 1) << 22 | kind << 32
+}
+
+const fn report(implementer: u64, containment: u64, cause: u64, pc: u64) -> [u64; 8] {
+    [
+        header(0, 7),
+        implementer,
+        0,
+        0,
+        0x0502_0001,
+        containment << 4 | cause,
+        pc,
+        0xd,
+    ]
+}
+
+impl Core {
+    fn new(group: u32) -> Self {
+        let base = scratch_group(group).unwrap().0;
+        Self {
+            regs: BTreeMap::from([(WAYFINDER, 0xdead | 1 << 16 | group << 20), (base, L1)]),
+            ring: std::vec![0; 128],
+            readable: true,
+        }
+    }
+    /// Writes `words` at the word `at` of the ring, around its end.
+    fn put(&mut self, at: usize, words: &[u64]) {
+        for (i, w) in words.iter().enumerate() {
+            self.ring[(at + i) % 128] = *w;
+        }
+    }
+}
+
+fn pc_of(f: Option<Found>) -> u64 {
+    match f {
+        Some(Found::Report(r)) => r.pc,
+        other => panic!("{other:x?}"),
+    }
+}
+
+#[test]
+fn nothing_is_read_before_the_firmware_signs_the_wayfinder() {
+    for l0 in [0, 0x5441_4343, u32::MAX] {
+        let mut core = Core::new(2);
+        core.regs.insert(WAYFINDER, l0);
+        assert_eq!(Reader::default().next(&mut core), None);
+    }
+}
+
+#[test]
+fn reports_are_taken_one_by_one_with_their_packets_and_around_the_end() {
+    let mut core = Core::new(3);
+    // two reports from word 120: the first with a register packet behind it, which wraps
+    core.put(120, &report(LIBOS3, 0xf, 2, 0x100));
+    core.put(0, &[header(1, 3), 1, 2, 3]);
+    core.put(4, &report(LIBOS3, 3, 0, 0x200));
+    core.regs.extend([(0x318, 12 * 8), (0x31c, 120 * 8)]);
+    let mut r = Reader::default();
+    let Some(Found::Report(first)) = r.next(&mut core) else {
+        panic!()
+    };
+    assert_eq!(
+        (first.pc, first.data, first.source_id, first.cause()),
+        (0x100, 0xd, 0x0502_0001, 2)
+    );
+    assert!(first.impacts_firmware() && !first.is_watchdog());
+    assert_eq!(core.regs[&0x31c], 4 * 8);
+    let Some(Found::Report(second)) = r.next(&mut core) else {
+        panic!()
+    };
+    assert_eq!(second.pc, 0x200);
+    assert!(!second.impacts_firmware()); // contained in user mode
+    assert_eq!((core.regs[&0x31c], r.next(&mut core)), (12 * 8, None));
+}
+
+#[test]
+fn only_libos3_says_how_far_a_crash_reaches() {
+    for (containment, bad) in [
+        (0, false),
+        (1, true),
+        (2, false),
+        (3, false),
+        (4, true),
+        (0xf, true),
+    ] {
+        let of = |implementer| Report {
+            implementer,
+            source_id: 0,
+            source_cause: containment << 4,
+            pc: 0,
+            data: 0,
+        };
+        assert_eq!(of(LIBOS3).impacts_firmware(), bad);
+        assert!(!of(0x4c49_424f_5332_2e30).impacts_firmware()); // "LIBOS2.0"
+    }
+}
+
+/// With the mailboxes as the group, they become put and get, and the firmware is told by the cleared location.
+#[test]
+fn a_group_of_two_registers_is_handed_back_for_the_pointers() {
+    let mut core = Core::new(1);
+    let mut r = Reader::default();
+    assert_eq!(r.next(&mut core), None);
+    assert_eq!(
+        (core.regs[&0x40], core.regs[&0x44], core.regs[&WAYFINDER]),
+        (0, 0, 0x1_dead)
+    );
+    core.put(0, &report(LIBOS3, 4, 0, 0x300));
+    core.regs.insert(0x40, 64);
+    assert_eq!(pc_of(r.next(&mut core)), 0x300);
+    assert_eq!(core.regs[&0x44], 64);
+}
+
+#[test]
+fn a_ring_without_a_report_is_skipped_and_a_bad_one_said_once() {
+    let mut core = Core::new(2);
+    core.put(0, &[0x1234; 9]);
+    core.regs.insert(0x308, 72);
+    let mut r = Reader::default();
+    assert_eq!(r.next(&mut core), Some(Found::Skipped(0x1234)));
+    assert_eq!((core.regs[&0x30c], r.next(&mut core)), (72, None));
+    // pointers outside the ring (a GPU off the bus reads all ones)
+    core.regs.insert(0x308, u32::MAX);
+    assert_eq!(r.next(&mut core), None);
+
+    for (reg, value) in [
+        (WAYFINDER, 0x2dead | 2 << 20),
+        (WAYFINDER, 0x1dead | 7 << 20),
+        (0x300, 0x2402),
+    ] {
+        let mut core = Core::new(2);
+        core.regs.insert(reg, value);
+        let mut r = Reader::default();
+        assert!(matches!(r.next(&mut core), Some(Found::NoRing(..))));
+        assert_eq!(r.next(&mut core), None);
+    }
+    let mut core = Core::new(2);
+    (core.readable, _) = (false, core.regs.insert(0x308, 64));
+    let mut r = Reader::default();
+    assert!(matches!(r.next(&mut core), Some(Found::NoRing(..))));
+    assert_eq!(r.next(&mut core), None);
+}
+
+/// Whatever the ring and the registers hold, the reader ends and never leaves the ring.
+#[test]
+fn junk_never_panics_or_loops() {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for _ in 0..4000 {
+        let mut core = Core::new(2);
+        for w in core.ring.iter_mut() {
+            *w = if rnd() % 3 == 0 {
+                rnd()
+            } else {
+                header(rnd() % 6, rnd() % 20 + 1)
+            };
+        }
+        core.regs
+            .extend([(0x308, rnd() as u32 % 1100), (0x30c, rnd() as u32 % 1100)]);
+        let mut r = Reader::default();
+        assert!((0..200).any(|_| r.next(&mut core).is_none()));
+    }
+}
