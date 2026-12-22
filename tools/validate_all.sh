@@ -47,6 +47,17 @@ skip77_step() {
         *) echo "FAIL $n (see $LOGS/$n.log)"; rc=1 ;;
     esac
 }
+# A heuristic check: PASS when its last output line contains CLEAN, WARN with that line otherwise. Never fails the run.
+warn_step() {
+    local n=$1 clean=$2 last
+    shift 2
+    "$@" >"$LOGS/$n.log" 2>&1
+    last=$(tail -n 1 "$LOGS/$n.log")
+    case $last in
+        *"$clean"*) echo "PASS $n" ;;
+        *) echo "WARN $n: ${last:-no output} (see $LOGS/$n.log)" ;;
+    esac
+}
 optional_step() {
     local n=$1
     shift
@@ -135,6 +146,8 @@ step qualification_cargo python3 tests/offline/test_qualification_cargo.py
 step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
+step check_silent_errors python3 tests/silent-errors/test_check_silent_errors.py
+warn_step silent_errors "; 0 fatal" python3 tools/check_silent_errors.py --warn-only
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
