@@ -36,6 +36,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <time.h>
@@ -193,34 +194,37 @@ static int reap(struct ring *r, unsigned submit, unsigned wait, const struct seg
     return n;
 }
 
-/* FIEMAP fe_physical is a device offset on these filesystems (linux-7.4
- * fs/ext4/extents.c:2270-2273, fs/iomap/fiemap.c:34-36, fs/f2fs/data.c:2400-2401).
- * Btrfs reports a filesystem-logical address (fs/btrfs/fiemap.c:784-786). */
-static int fiemap_is_device_offset(long type)
+/* Whether FIEMAP's fe_physical is an offset in the open block device `blk`. Only ext4 on that very device: Btrfs
+ * reports file-system-logical addresses (fs/btrfs/fiemap.c), and XFS realtime files and multi-device F2FS name
+ * another device's offsets. */
+static int fiemap_is_device_offset(int fd, int blk)
 {
-    return type == EXT4_SUPER_MAGIC || type == XFS_SUPER_MAGIC || type == F2FS_SUPER_MAGIC;
+    struct statfs fs;
+    struct stat file, dev;
+
+    if (fstatfs(fd, &fs) < 0 || fstat(fd, &file) < 0 || fstat(blk, &dev) < 0) {
+        fprintf(stderr, "FAIL: stat: %s\n", strerror(errno));
+        return 0;
+    }
+    if (fs.f_type != EXT4_SUPER_MAGIC || !S_ISBLK(dev.st_mode) || file.st_dev != dev.st_rdev) {
+        fprintf(stderr, "FAIL: the file must be on an ext4 file system directly on the given block device\n");
+        return 0;
+    }
+    return 1;
 }
 
 /* the file range [off, off + size) as block-device segments via FIEMAP; refuses extents whose device bytes
  * are not the file's data (unwritten, inline, encoded, delalloc, unknown) */
-static int map_file(int fd, uint64_t off, uint64_t size, struct seg *segs, unsigned max, unsigned *nseg)
+static int map_file(int fd, int blk, uint64_t off, uint64_t size, struct seg *segs, unsigned max, unsigned *nseg)
 {
     enum { NEXT = 512 };
     struct fiemap *fm = calloc(1, sizeof(*fm) + NEXT * sizeof(struct fiemap_extent));
-    struct statfs st;
     uint64_t pos = off, end = off + size;
     unsigned n = 0, i;
 
     if (!fm)
         return -1;
-    if (fstatfs(fd, &st) < 0) {
-        fprintf(stderr, "FAIL: fstatfs: %s\n", strerror(errno));
-        free(fm);
-        return -1;
-    }
-    if (!fiemap_is_device_offset(st.f_type)) {
-        fprintf(stderr, "FAIL: FIEMAP addresses on fs type %#lx are not device offsets\n",
-                (unsigned long)st.f_type);
+    if (!fiemap_is_device_offset(fd, blk)) {
         free(fm);
         return -1;
     }
@@ -255,8 +259,10 @@ static int map_file(int fd, uint64_t off, uint64_t size, struct seg *segs, unsig
                     len = CHUNK;
                 if (len > end - pos)
                     len = end - pos;
-                if (n == max)
+                if (n == max) {
+                    fprintf(stderr, "FAIL: more than %u segments\n", max);
                     return -1;
+                }
                 segs[n].dst = pos - off;
                 segs[n].src = e->fe_physical + (pos - e->fe_logical);
                 segs[n].len = len;
@@ -308,7 +314,7 @@ int main(int argc, char **argv)
     struct nv_regbuf_desc desc = { .type = NV_REGBUF_TYPE_DMABUF };
     struct rsrc_update2 up = { .offset = 0, .flags = NV_RSRC_UPDATE_EXTENDED, .nr = 1 };
     const char *file = NULL, *what;
-    unsigned qd = 1, nseg = 0, i, sent, inflight;
+    unsigned qd = 1, nseg = 0, max_segs, i, sent, inflight;
     int bounce = 0, dev, blk, src, dmabuf, res, opt;
     struct seg *segs;
     struct ring r;
@@ -339,7 +345,7 @@ int main(int argc, char **argv)
         else
             goto usage;
     }
-    if (argc - optind != 2 || !qd || qd > 32 || !size || (bounce && !file)) {
+    if (argc - optind != 2 || !qd || qd > 32 || !size || size / 1024 >= UINT32_MAX || (bounce && !file)) {
 usage:
         fprintf(stderr, "usage: %s <libcuda.so.1> <block device> [-f file] [-m mib] [-o offset_mib] [-q 1..32] "
                         "[-b (bounce, needs -f)]\n", argv[0]);
@@ -370,11 +376,12 @@ usage:
 
     SYS(blk = open(argv[optind + 1], O_RDONLY | O_DIRECT));
     SYS(src = file ? open(file, O_RDONLY | O_DIRECT) : blk);
-    segs = calloc(size / 4096 + 1, sizeof(*segs));
+    max_segs = size / 1024 + 1; /* ext4 blocks are at least 1 KiB */
+    segs = calloc(max_segs, sizeof(*segs));
     if (!segs)
         return 1;
     if (file && !bounce) {
-        if (map_file(src, off, size, segs, size / 4096 + 1, &nseg))
+        if (map_file(src, blk, off, size, segs, max_segs, &nseg))
             return 1;
     } else {
         for (done = 0; done < size; done += CHUNK, nseg++) {
@@ -464,18 +471,18 @@ usage:
         }
     }
     CK(p_cuMemcpyDtoH_v2(vram, d, size));
-    for (done = 0; done < size; done++)
-        nonfill += host[done] != 0xA5;
-    if (!nonfill) {
-        printf("RESULT: INCONCLUSIVE (the source range is all 0xA5, the fill pattern)\n");
-        return 3;
-    }
-    for (done = 0; done < size; done++)
+    for (done = 0; done < size; done++) {
         if (host[done] != vram[done]) {
             printf("RESULT: FAIL (first mismatch at byte %llu: source %#x, VRAM %#x)\n", (unsigned long long)done,
                    host[done], vram[done]);
             return 1;
         }
+        nonfill += host[done] != 0xA5;
+    }
+    if (!nonfill) {
+        printf("RESULT: INCONCLUSIVE (the source range is all 0xA5, the fill pattern)\n");
+        return 3;
+    }
     printf("RESULT: PASS (%llu MiB @ %llu MiB equal in VRAM and via pread)\n", (unsigned long long)(size / MiB),
            (unsigned long long)(off / MiB));
     return 0;
