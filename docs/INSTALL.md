@@ -468,6 +468,7 @@ Then load the module again; until it is reloaded it keeps refusing this GPU. Whe
 | `EIO` | Config space does not answer (before or after the reset), or WPR2 or the GSP core say after the reset that the firmware may still run. |
 | `ENOTTY` | The GPU did not come back from the FLR. |
 | `ETIMEDOUT` | After the reset a PCIe transaction stayed pending, the GSP falcon did not halt, or the GPU's own boot did not finish. |
+| `ENOSPC` | The GPU was reset, but the driver has no room to record that for the display buffers (more than 32 GPUs). |
 | others, such as `ENOMEM` | The GPU could not be woken, enabled or mapped, or the IOMMU refused the reset. |
 
 A second write tries again, with another reset if the first got that far. If it keeps failing, only a reboot helps. If a teardown worker gives up more memory later, the module is in use again: write once more, which resets the GPU once more. A clear WPR2 after the reset proves the reset only if WPR2 was set before it; otherwise it is a consistency check (`docs/STOCK_DIVERGENCES.md`, SD-49).

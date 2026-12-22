@@ -44,7 +44,7 @@ extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
-extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
+extern bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -360,7 +360,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
         /* A teardown that failed may have left the firmware able to keep writing through the
          * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
          * the allocator, including by the drain that runs when this module unloads. */
-        nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
+        (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
     }
 #ifndef NV_RS_PCI_TEST_EDU
     {
@@ -1251,11 +1251,12 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
     else
 #endif
         error = nv_rs_has_retained(dev) ? nv_rs_pci_flr_unbound(pdev) : -ENOENT;
-    if (!error) {
+    /* The display buffers parked for this GPU go back when the module unloads, as after a confirmed stop. Recorded
+     * before anything is freed, because a second write finds nothing kept and could not make up for it. */
+    if (!error && !nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true))
+        error = -ENOSPC;
+    if (!error)
         freed = nv_rs_free_retained(dev);
-        /* The display buffers parked for this GPU go back when the module unloads, as after a confirmed stop. */
-        nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true);
-    }
     pci_dev_unlock(pdev);
 out_put:
     pm_runtime_put_noidle(dev);
