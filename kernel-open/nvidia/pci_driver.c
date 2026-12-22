@@ -12,6 +12,7 @@
 #include <linux/string.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include "dma_adapter.h"
 #include "pci_adapter.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
@@ -1220,6 +1221,52 @@ static const struct pci_device_id nv_rs_ids[] = {
     {0}
 };
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
+/* `echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/release_retained`: resets an unbound GPU by FLR and then frees
+ * the memory that failed teardowns kept from it, whose module pins make rmmod fail (stock divergence SD-49). Root
+ * asks for it by name; the driver never resets a GPU for this on its own. The quarantine of the slot itself lasts
+ * until the module is reloaded. */
+static ssize_t release_retained_store(struct device_driver *driver, const char *buf, size_t count)
+{
+    struct device *dev = bus_find_device_by_name(&pci_bus_type, NULL, buf);
+    struct pci_dev *pdev;
+    unsigned int freed = 0;
+    int error;
+
+    if (!dev)
+        return -ENODEV;
+    pdev = to_pci_dev(dev);
+    /* With an upstream bridge that may sleep, nothing read from the GPU could be trusted. */
+    error = pm_runtime_resume_and_get(dev);
+    if (error)
+        goto out;
+    pci_dev_lock(pdev);
+#ifdef CONFIG_PCI_IOV
+    /* The FLR would take the virtual functions down with it. */
+    if (pci_num_vf(pdev) > 0 || nv_rs_sriov_teardown_pending(pdev))
+        error = -EBUSY;
+    else
+#endif
+        error = nv_rs_has_retained(dev) ? nv_rs_pci_flr_unbound(pdev) : -ENOENT;
+    if (!error) {
+        freed = nv_rs_free_retained(dev);
+        /* The display buffers parked for this GPU go back when the module unloads, as after a confirmed stop. */
+        nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true);
+    }
+    pci_dev_unlock(pdev);
+    pm_runtime_put_noidle(dev);
+out:
+    if (error)
+        dev_warn(dev, "nvidia_rs: release_retained refused or failed (%d); nothing was freed\n", error);
+    else
+        dev_info(dev, "nvidia_rs: FLR done, %u retained sets freed; reload nvidia_rs before binding this GPU again\n",
+                 freed);
+    put_device(dev);
+    return error ? error : count;
+}
+static DRIVER_ATTR_WO(release_retained);
+static struct attribute *nv_rs_driver_attrs[] = { &driver_attr_release_retained.attr, NULL };
+ATTRIBUTE_GROUPS(nv_rs_driver);
+
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
@@ -1228,6 +1275,7 @@ static struct pci_driver nv_rs_driver = {
 #endif
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
+    .groups = nv_rs_driver_groups,
 #ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,
 #endif

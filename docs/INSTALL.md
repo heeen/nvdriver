@@ -436,6 +436,40 @@ If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_u
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
 
+### `nvidia_rs` stays in use after `GSP-RM not confirmed stopped`
+
+When a teardown cannot prove that GSP-RM stopped, the driver keeps the memory the firmware may still write, logs `quarantined DMA context retaining N allocations`, and refuses to use the GPU again. The kept memory pins the module, so `rmmod nvidia_rs` says it is in use although nothing is. The driver can reset the GPU with a function-level reset (FLR) and then free the memory. It never does that by itself; as root, with nothing using the GPU:
+
+```sh
+sudo rmmod nvidia_rs_drm nvidia_rs_modeset   # if loaded
+echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind
+echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/release_retained
+sudo rmmod nvidia_rs
+```
+
+Before the `release_retained` line, also unbind the other functions of the card (audio, and on some cards USB and USB-C: `0000:01:00.1` to `.3`). The reset is only for function 0, but nobody has tested it with their drivers active. The driver does not check this:
+
+```sh
+for f in /sys/bus/pci/devices/0000:01:00.[1-7]; do [ -e "$f/driver" ] && basename "$f" | sudo tee "$f/driver/unbind"; done
+```
+
+Afterwards, `echo 0000:01:00.1 | sudo tee /sys/bus/pci/drivers_probe` binds a function again.
+
+Then load the module again; until it is reloaded it keeps refusing this GPU. When the write fails, nothing is freed. The kernel log has the error, and the GPU state before and after the reset if there was one:
+
+| Error | Meaning |
+|---|---|
+| `EBUSY` | The GPU still has a driver, or virtual functions that are enabled or being removed. Not reset. |
+| `ENOENT` | Nothing is kept for this GPU; something else holds the module. Not reset. |
+| `EOPNOTSUPP` | No FLR, a GPU from before Turing or from Hopper on, or a GPU in D3hot that loses its config space on the way out. Not reset. |
+| `ENODEV` | No PCI device with this address, or its registers read all ones (before or after the reset). |
+| `EIO` | Config space does not answer (before or after the reset), or WPR2 or the GSP core say after the reset that the firmware may still run. |
+| `ENOTTY` | The GPU did not come back from the FLR. |
+| `ETIMEDOUT` | After the reset a PCIe transaction stayed pending, the GSP falcon did not halt, or the GPU's own boot did not finish. |
+| others, such as `ENOMEM` | The GPU could not be woken, enabled or mapped, or the IOMMU refused the reset. |
+
+A second write tries again, with another reset if the first got that far. If it keeps failing, only a reboot helps. If a teardown worker gives up more memory later, the module is in use again: write once more, which resets the GPU once more. A clear WPR2 after the reset proves the reset only if WPR2 was set before it; otherwise it is a consistency check (`docs/STOCK_DIVERGENCES.md`, SD-49). Do not use this on a machine whose rules forbid GPU resets (AGENTS.md section 2).
+
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
 If you have an iGPU or second GPU and IOMMU enabled, test `nvdriver` inside a disposable QEMU/KVM VFIO VM instead of bare metal:
