@@ -1942,6 +1942,12 @@ static enum kms_lut_family kms_lut_family(const struct nv_rs_kms_device *dev)
 	return dev->caps.window_channel_class >= 0xc57eU ? KMS_LUT_C57 : KMS_LUT_C37;
 }
 
+/* C57E+ windows need the default LUT to compose; without it they are programmed for bypass. */
+static bool kms_windows_compose(const struct nv_rs_kms_device *dev)
+{
+	return kms_lut_family(dev) == KMS_LUT_C37 || dev->lut_mem[0];
+}
+
 static void kms_alloc_luts(struct nv_rs_kms_device *dev);
 struct nv_rs_kms_head_state;
 static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
@@ -5166,9 +5172,12 @@ static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
 }
 
 /* Stock UpdateWindowC3: both interlock words with every UPDATE, because the
- * channel keeps them.  The window is interlocked with itself, and with the core only when the core UPDATE of
- * the same commit interlocks with it; a stale core interlock would leave the window waiting for a core update
- * that does not come.  Every window UPDATE goes through here, as every core one through nvdisp_core_update. */
+ * channel keeps them.  The core flag is set only when the core UPDATE of the same commit interlocks with this
+ * window; a stale one would leave the window waiting for a core update that does not come.  The window mask
+ * always names the window itself, as stock's does for a flip on its own (nvEvoUpdateC3 passes every channel of
+ * the update that is not in noCoreInterlockMask).  Stock writes 0 for a window in that mask, that is, one whose
+ * owner changes in the same update; here no such window flips (SD-16).
+ * Every window UPDATE goes through here, as every core one through nvdisp_core_update. */
 static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, void __iomem *win_ctrl, bool win_off,
 				      bool core_interlocked)
 {
@@ -7060,7 +7069,9 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
 {
 	bool cur_valid = false;
 
-	if (commit->cursor_mem && commit->cursor_w > 0) {
+	/* The GPU refuses a core update that puts a cursor over a bypassed window (INVALID_STATE, code 0x43),
+	 * and a window interlocked with that update would wait for good. */
+	if (commit->cursor_mem && commit->cursor_w > 0 && kms_windows_compose(dev)) {
 		u32 sz_code = nvdisp_cursor_size_code(commit->cursor_w);
 		/* ENABLE=1 (bit 31) | SIZE (sz_code << 8, bits 9:8) | FORMAT=A8R8G8B8 (0xcf, bits 7:0). */
 		u32 cur_ctrl_val = 0x800000cfU | ((sz_code & 0x3U) << 8);
@@ -7903,7 +7914,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id, scanout_addr = 0ULL;
 	u32 crop_xy = 0U, crop_wh = 0U;
-	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface, scanout_vid = false;
+	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface, interlock, scanout_vid = false;
 	bool core_interlocked = false, color_deferred;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
@@ -8023,6 +8034,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			       (commit->primary_mem->vram_offset + commit->fb_offset) :
 			       (commit->primary_dma_addr + commit->fb_offset);
 	}
+	/* The core waits for the window it interlocks with, so a window update that the GPU refuses stops the
+	 * core channel for good.  A TU104 refuses a flip that shows system memory (INVALID_STATE, code 0x1d), as
+	 * the fbdev console and a buffer without a BAR1 window do; stock never sends one on a GPU with video
+	 * memory, whatever the class (stock divergence SD-68). */
+	interlock = will_flip && scanout_vid;
 	/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0.
 	 * Reject before any Core interlock so Core cannot wait on a Window update this
 	 * commit will not submit. */
@@ -8224,7 +8240,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		/* Colour never fails the commit, a modeset included: hs still names a complete state (the
 		 * default LUT until the first custom one), and a picture in old colours beats none. */
-		color_deferred = kms_prepare_head_color(dev, head, hs, commit, will_flip) != 0;
+		color_deferred = kms_prepare_head_color(dev, head, hs, commit, interlock) != 0;
 		if (secondary_tile > 0) {
 			u32 tile = (u32)secondary_tile;
 
@@ -8359,8 +8375,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		ca_independent_core_update(dev, head);
 		/* Stock nvEvoUpdateC3: a modeset that also flips interlocks core and window (the window's
 		 * owner is already armed, see above). */
-		nvdisp_core_update(dev, 0x1U, will_flip ? 1U << win : 0U);
-		core_interlocked = will_flip;
+		nvdisp_core_update(dev, 0x1U, interlock ? 1U << win : 0U);
+		core_interlocked = interlock;
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 
 		hs->hw_active = true;
@@ -8406,7 +8422,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 216U))
 				return -EBUSY;
 		}
-		color_deferred = kms_prepare_head_color(dev, head, hs, commit, will_flip) != 0;
+		color_deferred = kms_prepare_head_color(dev, head, hs, commit, interlock) != 0;
 		if (cursor_changed || hs->olut_dirty) {
 			/* Fast Core update for a cursor or OLUT change without modeset or link retrain.  An
 			 * OLUT change interlocks with this commit's window flip, which carries the matching
@@ -8417,8 +8433,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				kms_hw_push_cursor_core(dev, hbase, commit);
 			if (olut)
 				kms_push_head_olut(dev, hbase, hs);
-			nvdisp_core_update(dev, 0x1U, olut && will_flip ? 1U << win : 0U);
-			core_interlocked = olut && will_flip;
+			nvdisp_core_update(dev, 0x1U, olut && interlock ? 1U << win : 0U);
+			core_interlocked = olut && interlock;
 			nvdisp_pb_kickoff(core_ctrl, dev->core_put);
 			hs->hw_cursor_handle_id = cur_handle_id;
 			hs->hw_cursor_w = commit->cursor_w;
@@ -8479,7 +8495,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * src ONE / dst ZERO.  C57E+ need an ILUT (FP16 conversion) to compose at all: without
 		 * one only BYPASS is accepted (non-bypass is INVALID_STATE, code 0x2d), and a cursor
 		 * cannot blend over a bypassed window (core UPDATE INVALID_STATE, code 0x43). */
-		if (kms_lut_family(dev) == KMS_LUT_C37 || dev->lut_mem[0]) {
+		if (kms_windows_compose(dev)) {
 			kms_push_window_color(dev, head, hs);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMPOSITION_CONTROL, 8U << 4);
@@ -13577,8 +13593,8 @@ static struct nv_rs_kms_memory *kms_alloc_lut(struct nv_rs_kms_device *dev)
 /* Stock's LUT surfaces: pDevEvo->lut.defaultLut with EvoSetupIdentityBaseLutC5 (FP16 ILUT) and
  * EvoSetupIdentityOutputLutC5 (16-bit fixed-point OLUT), which C57E+ windows need to compose (and
  * the cursor needs a composited window), then three LUT buffers per head for DRM colour.  Failure
- * is reported: without the default LUT C57E+ windows stay in bypass and the hardware refuses every
- * cursor; without the buffers DRM colour state is not applied. */
+ * is reported: without the default LUT C57E+ windows stay in bypass and no cursor is enabled
+ * (kms_hw_push_cursor_core); without the buffers DRM colour state is not applied. */
 static void kms_alloc_luts(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_memory *mem;
@@ -13617,7 +13633,7 @@ static void kms_alloc_luts(struct nv_rs_kms_device *dev)
 		}
 	}
 	/* C57E+ window/head programming skips LUTs without the default surface. */
-	if (kms_lut_family(dev) != KMS_LUT_C37 && !dev->lut_mem[0])
+	if (!kms_windows_compose(dev))
 		return;
 	dev->color_ready = true;
 }
@@ -13724,19 +13740,20 @@ static bool kms_head_lut_retired(struct nv_rs_kms_device *dev, u32 head)
 }
 
 /* Programs the commit's colour state into hs, or fails and leaves hs and the LUTs in use as they were.
- * The ILUT and CSC live in the window, the OLUT in the head: without a flip only the OLUT could go out, and
- * the frame a window still scans out would mix two colour states.  Stock never does: a flip without a surface
- * turns the window off (EvoFlipC3Common).  Not a failure, so no warning; the next flip carries the colours. */
+ * The ILUT and CSC live in the window, the OLUT in the head: without a flip interlocked with the core only the
+ * OLUT is sure to go out, and the frame a window still scans out would mix two colour states and keep reading a
+ * LUT buffer that counts as free.  Stock never does: a flip without a surface turns the window off
+ * (EvoFlipC3Common).  Not a failure, so no warning; the next interlocked flip carries the colours. */
 static int kms_prepare_head_color(struct nv_rs_kms_device *dev, u32 head,
 				  struct nv_rs_kms_head_state *hs,
-				  const struct nv_rs_kms_head_commit *commit, bool will_flip)
+				  const struct nv_rs_kms_head_commit *commit, bool interlock)
 {
 	struct nv_rs_kms_memory *mem = NULL;
 	int rc = 0;
 
 	if (!commit->color_changed || !dev->color_ready)
 		return 0;
-	if (!will_flip)
+	if (!interlock)
 		return -EAGAIN;
 	if (commit->degamma || commit->gamma) {
 		mem = dev->lut_mem[1U + hs->head * 3U + hs->lut_next];

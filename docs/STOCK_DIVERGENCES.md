@@ -776,6 +776,25 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_set_head_color`, `kms_lut_fill_begin`, format usage bounds, `nv_rs_modeset_set_lut`).
 - **Status:** open.
 
+### SD-68: a framebuffer in system memory is flipped, not refused
+- **Stock:** on a GPU with video memory, nvidia-drm does not register a framebuffer in system memory with NVKMS
+  (620.85.02 `nvidia-drm-fb.c:167-238`) and fails a commit that shows it with `-EINVAL`
+  (`nvidia-drm-crtc.c:1241-1244`). NVKMS refuses such a surface from its own clients too (580.178.04
+  `nvkms-surface.c:376-453`, "cannot scan out sysmem"). Neither rule depends on the display class; only a display on
+  an SoC is exempt.
+- **nvdriver:** the fbdev console (`fbdev=1`), and a buffer that found no BAR1 window, live in system memory and are
+  flipped all the same, on every class without the core interlock. The commit reports success. DRM colour state
+  waits for the next flip from video memory, so a client that shows only system memory keeps the previous colours.
+- **Why:** the kernel console needs a CPU mapping, and system memory is what has one without BAR1. A TU104 refuses the
+  flip (`CMDre 1 200 1 5 1d`); a core update interlocked with it waits forever, and with it every later modeset.
+- **Stock's likely reason:** the display hardware cannot do it.
+- **Suspect it when:** the text console is black, or the previous picture stays after a switch to it, and each of
+  its flips logs `CMDre 1 200 1 5 1d`; or a gamma change has no effect.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_commit_head`, `interlock`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_dumb_create`).
+- **Status:** open. The console needs video memory with a CPU mapping. The refusal was seen on C57E only. A GPU
+  without video memory (GB20B), where stock allows system memory, has not driven a display with this driver.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
