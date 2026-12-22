@@ -2332,14 +2332,15 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
     }
 
-    /// Sends an owed `ECC_NOTIFIER_WRITE_ACK` now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard): the
-    /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send it.
+    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard):
+    /// after the RCs queued before their requests are handled, and in the deferred pass of a GPU whose events are off,
+    /// where no GSP slot is posted to send them.
     pub(crate) fn flush_ecc_ack(&self) {
         if !self.gsp.is_null() {
             // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
-            // to null. It is a separate allocation, not borrowed through `&self`, and the one caller
-            // (`ga10x_events::retry`, under `nv_rs_rmapi_node_lock`) holds no other reference to it, so the unique
-            // borrow `flush_async` takes lasts only for the call.
+            // to null. It is a separate allocation, not borrowed through `&self`, and the callers
+            // (`ga10x_events::retry`, `gsp_route::write_rc_notifiers`, under `nv_rs_rmapi_node_lock`) hold no other
+            // reference to it, so the unique borrow `flush_async` takes lasts only for the call.
             unsafe { (*self.gsp).flush_async() };
         }
     }
@@ -2353,6 +2354,12 @@ impl Ga10xGpu {
         nv_rs_core::gpu::gsp_engine_topology::EngineTopology::new(
             &self.runlist, &self.runlist_valid, &self.mem.info.engine_caps,
         )
+    }
+
+    /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
+    #[cfg(test)]
+    pub(crate) fn test_report_engine(&mut self, engine: usize) {
+        self.runlist_valid[engine] = true;
     }
 
     pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
