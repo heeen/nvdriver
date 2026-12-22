@@ -1709,7 +1709,7 @@ pub(crate) fn fail_user_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmA
     classes: Option<&nv_rs_core::rmapi::gpu::GpuClasses<N, A>>,
 ) {
     let gpu = g.gpu_id;
-    let (told, failed) = objs::rc_all_channels(
+    let (told, failed, unwoken) = objs::rc_all_channels(
         g,
         nv_rs_core::gpu::gsp_xid::XID_PREEMPTIVE_REMOVAL,
         |client| find_root(gpu, client).is_some_and(|r| r.owner == KERNEL_MODESET_OWNER),
@@ -1730,12 +1730,12 @@ pub(crate) fn fail_user_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmA
             0,
         );
     }
-    if failed != 0 {
+    if failed != 0 || unwoken != 0 {
         crate::ga10x_gsp::error(
             g.pci,
-            b"teardown: user channels ended without an error in their notifier, programs may miss the loss (count)\0",
+            b"teardown: programs may miss the loss of their channels (without an error in the notifier, not woken)\0",
             u64::from(failed),
-            0,
+            u64::from(unwoken),
             0,
             0,
         );

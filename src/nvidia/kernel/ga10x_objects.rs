@@ -3560,16 +3560,17 @@ const RC_ALL_BUSY_MS: u32 = 100;
 /// every live channel but those of clients that `skip` names gets `except_type` in its error notifier and its
 /// listeners woken, each with [`rc_triggered`] in the channel's own scope. Stock halts the channels first; here the
 /// caller frees them right after, so a busy notifier (an overlapping DMA unmap) is tried again here, for
-/// [`RC_ALL_BUSY_MS`] over all channels, and not in a later event pass. Returns how many channels were told and how
-/// many could not be, for want of a notifier or because its memory stayed busy.
+/// [`RC_ALL_BUSY_MS`] over all channels, and not in a later event pass. Returns how many channels were told, how many
+/// could not be, for want of a notifier or because its memory stayed busy, and how many of the told ones have a
+/// listener that could not be woken (stock ignores that).
 pub(crate) fn rc_all_channels(
     g: &mut Ga10xGpu,
     except_type: u32,
     skip: impl Fn(u32) -> bool,
     mut wake_ctxdma: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
     mut wake_channel: impl FnMut(&Ga10xGpu, u32, u32) -> u32,
-) -> (u32, u32) {
-    let (mut told, mut failed) = (0, 0);
+) -> (u32, u32, u32) {
+    let (mut told, mut failed, mut unwoken) = (0, 0, 0);
     let mut waits = RC_ALL_BUSY_MS;
     for i in 0..g.objs.chan_end {
         let ch = &g.objs.chan[i];
@@ -3584,20 +3585,34 @@ pub(crate) fn rc_all_channels(
             ..Default::default()
         };
         rc.engine = chan_engine_nv2080(g, i).unwrap_or(1);
+        let missed = core::cell::Cell::new(false);
+        let woken = |st: u32| {
+            missed.set(missed.get() || st != 0);
+            st
+        };
         loop {
-            match rc_triggered(g, &mut rc, &mut wake_ctxdma, &mut wake_channel) {
+            let outcome = rc_triggered(
+                g,
+                &mut rc,
+                |g, client, ctxdma, id| woken(wake_ctxdma(g, client, ctxdma, id)),
+                |g, client, channel| woken(wake_channel(g, client, channel)),
+            );
+            match outcome {
                 RcOutcome::Busy if waits != 0 => {
                     waits -= 1;
                     crate::ga10x_gsp::sleep_us(1000);
                     continue;
                 }
-                RcOutcome::NotifySubdevices => told += 1,
+                RcOutcome::NotifySubdevices => {
+                    told += 1;
+                    unwoken += u32::from(missed.get());
+                }
                 RcOutcome::Busy | RcOutcome::Stopped(_) => failed += 1,
             }
             break;
         }
     }
-    (told, failed)
+    (told, failed, unwoken)
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
@@ -5152,7 +5167,8 @@ mod tests {
     }
 
     /// Every live channel of a program gets the error and its listeners are woken; a client left out and a channel
-    /// retired on the host get nothing, and a channel without a notifier is counted as not told.
+    /// retired on the host get nothing, a channel without a notifier is counted as not told, and one whose listener
+    /// could not be woken as told but not woken.
     #[test]
     fn rc_all_channels_tells_each_live_user_channel() {
         unsafe extern "C" {
@@ -5198,10 +5214,10 @@ mod tests {
                     },
                     |_, _, channel| {
                         channels.push(channel);
-                        0
+                        ST_NO_MEMORY
                     },
                 );
-                assert_eq!(counts, (2, 1));
+                assert_eq!(counts, (2, 1, 1));
                 // as in stock, once by the writer and once by krcErrorNotifyClients
                 assert_eq!((ctxdmas, channels), (std::vec![0x2001, 0x2001], std::vec![0xc36f_0001]));
                 let read = |slot, at| g.mem.try_rd32(pa(slot) + at).unwrap();
