@@ -68,10 +68,10 @@ class ValidateSummaryTests(unittest.TestCase):
         self.assertIn("observed tests passed 2 failed 0", result.stdout)
 
     def test_silent_error_scan_shows_its_counts(self):
-        notes = "silent errors: R1=0, R2=0, R3=0, R4=1; 0 fatal"
+        notes = "silent errors: R1=0, R2=0, R3=0; 0 fatal"
         result = self.run_validation(PASS, 0, notes)
         self.assertIn(f"PASS silent_errors: {notes}\n", result.stdout)
-        fatal = "silent errors: R1=1, R2=0, R3=0, R4=0; 1 fatal"
+        fatal = "silent errors: R1=1, R2=0, R3=0; 1 fatal"
         result = self.run_validation(PASS, 0, fatal)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"WARN silent_errors: {fatal} (see ", result.stdout)
