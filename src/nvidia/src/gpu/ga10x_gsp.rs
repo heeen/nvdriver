@@ -1169,24 +1169,32 @@ const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy, or at once
+/// when the register reads all ones: the GPU is off the bus, where stock's poll stops too (`kern_mem_sys_gm107.c:130-137`,
+/// 620.85.02).
 pub fn fb_flush_wait(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
 ) -> bool {
+    // The wait's result once a read settles it, `None` while busy.
+    let mut settled = || match read() {
+        u32::MAX => Some(false),
+        v if v & FB_FLUSH_BUSY == 0 => Some(true),
+        _ => None,
+    };
     for _ in 0..FB_FLUSH_FAST_READS {
-        if read() & FB_FLUSH_BUSY == 0 {
-            return true;
+        if let Some(done) = settled() {
+            return done;
         }
     }
     let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
     loop {
-        if read() & FB_FLUSH_BUSY == 0 {
-            return true;
+        if let Some(done) = settled() {
+            return done;
         }
         if now_ns() > end {
-            return read() & FB_FLUSH_BUSY == 0;
+            return settled() == Some(true);
         }
         pause();
     }
@@ -4637,6 +4645,26 @@ mod tests {
     #[test]
     fn fb_flush_wait_treats_bit1_as_busy() {
         assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+    }
+
+    #[test]
+    fn fb_flush_wait_stops_at_once_on_bus_loss() {
+        assert_eq!(run_fb_flush_wait(u64::MAX, u32::MAX), (false, 1, 0));
+        // Lost while the timed wait was already running.
+        let mut reads = 0;
+        assert!(!fb_flush_wait(
+            || {
+                reads += 1;
+                if reads <= FB_FLUSH_FAST_READS {
+                    1
+                } else {
+                    u32::MAX
+                }
+            },
+            || 0,
+            || panic!("paused after bus loss"),
+        ));
+        assert_eq!(reads, FB_FLUSH_FAST_READS + 1);
     }
 
     #[test]
