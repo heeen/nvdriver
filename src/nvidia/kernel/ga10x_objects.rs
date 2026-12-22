@@ -3556,7 +3556,7 @@ pub(crate) fn rc_triggered(
 /// How often, 1 ms apart, [`rc_all_channels`] waits for busy notifier memory in all.
 const RC_ALL_BUSY_MS: u32 = 100;
 
-/// The notifications of `krcRcAndNotifyAllChannels_IMPL` (620.85.02 kernel_rc.c; 580.178.04 has no such function):
+/// The notifications of `kgspRcAndNotifyAllChannels_IMPL` (580.178.04; `krcRcAndNotifyAllChannels_IMPL` from 615.71.09):
 /// every live channel but those of clients that `skip` names gets `except_type` in its error notifier and its
 /// listeners woken, each with [`rc_triggered`] in the channel's own scope. Stock halts the channels first; here the
 /// caller frees them right after, so a busy notifier (an overlapping DMA unmap) is tried again here, for
