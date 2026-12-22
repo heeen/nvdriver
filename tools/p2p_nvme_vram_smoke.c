@@ -82,7 +82,7 @@ static CUresult (*p_cuEventRecord)(void *, void *);
 static CUresult (*p_cuEventSynchronize)(void *);
 
 #define LOAD(lib, n) do { p_##n = dlsym(lib, #n); if (!p_##n) { fprintf(stderr, "dlsym %s\n", #n); return 1; } } while (0)
-#define CK(e) do { CUresult r_ = (e); if (r_) { fprintf(stderr, "FAIL: %s -> CUresult=%d\n", #e, r_); return 1; } } while (0)
+#define CK(e) do { watchdog(); CUresult r_ = (e); if (r_) { fprintf(stderr, "FAIL: %s -> CUresult=%d\n", #e, r_); return 1; } } while (0)
 #define SYS(e) do { if ((e) < 0) { fprintf(stderr, "FAIL: %s: %s\n", #e, strerror(errno)); return 1; } } while (0)
 
 #define MiB (1ull << 20)
@@ -389,6 +389,7 @@ usage:
     if (!segs)
         return 1;
     if (file && !bounce) {
+        watchdog();
         if (map_file(src, blk, off, size, segs, max_segs, &nseg))
             return 1;
     } else {
@@ -401,6 +402,7 @@ usage:
     SYS(ring_init(&r));
 
     if (!bounce) {
+        watchdog();
         dmabuf = nv_rs_export_dmabuf(d, size, 0, &nv_status);
         if (dmabuf < 0) {
             fprintf(stderr, "FAIL: export: %s (NV_STATUS %#x)\n", strerror(errno), nv_status);
@@ -445,22 +447,19 @@ usage:
             unsigned got = 0;
 
             cnt = nseg - first < qd ? nseg - first : qd;
-            watchdog();
             if (b >= 2)
                 CK(p_cuEventSynchronize(ev[b & 1])); /* the copy out of this half has finished */
             for (i = 0; i < cnt; i++)
                 sqe_read(&r, IORING_OP_READ, src, segs[first + i].src, (uint64_t)(uintptr_t)(half + i * CHUNK),
                          segs[first + i].len, first + i);
-            for (res = reap(&r, cnt, cnt, segs); res >= 0 && (got += res) < cnt; res = reap(&r, 0, cnt - got, segs))
+            for (res = reap(&r, cnt, 1, segs); res >= 0 && (got += res) < cnt; res = reap(&r, 0, 1, segs))
                 ;
             if (res < 0)
                 return 1;
-            watchdog();
             CK(p_cuMemcpyHtoDAsync_v2(d + segs[first].dst, half, (size_t)(segs[first + cnt - 1].dst - segs[first].dst) +
                                       segs[first + cnt - 1].len, stream));
             CK(p_cuEventRecord(ev[b & 1], stream));
         }
-        watchdog();
         CK(p_cuCtxSynchronize());
         what = "bounce";
     }
@@ -482,7 +481,6 @@ usage:
             return 1;
         }
     }
-    watchdog();
     CK(p_cuMemcpyDtoH_v2(vram, d, size));
     watchdog();
     for (done = 0; done < size; done++) {
