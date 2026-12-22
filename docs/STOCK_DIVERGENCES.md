@@ -372,6 +372,22 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_capture_crc32`).
 - **Status:** open.
 
+### SD-57: a head whose update did not complete in time counts as still on
+- **Stock:** the heads-off update waits for the core notifier (`nvEvoUpdateAndKickOff` with `sync`). When the
+  notification does not come within 3 s and the channel has read its methods, `EvoCheckNotifier` (620.85.02
+  `nvkms-dma.c:191`) logs "Lost display notification", marks the notifier done and goes on. Every update that waits uses
+  notifier 0.
+- **nvdriver:** `kms_hw_detach_head_core` returns `-ETIMEDOUT` after 3 s. The head stays marked as pending and
+  the disable or the new mode fails in nvidia-modeset. nvidia-drm only logs it: the program's commit still succeeds.
+  After a lost notification the next update uses another notifier slot.
+- **Why:** freeing the channels of a head that is still on stalls GSP-RM. A late completion in a shared slot would pass
+  for the next update's.
+- **Stock's likely reason:** guess: a desktop that goes on after a lost notification is better than one that stops.
+- **Suspect it when:** dmesg has `disable commit failed (-110)`, or `flip commit failed (-110)` for a new mode (a window
+  channel that does not drain gives the same number). The monitor may already be off while the head counts as on.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
+- **Status:** open.
+
 ## RM API objects
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
