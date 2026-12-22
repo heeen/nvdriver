@@ -6898,3 +6898,28 @@ Existing entries keep their original numbers.
   the reset too, or with a unit that stays off. That a link that is up is seen is only unit tested. The check follows
   GSP-RM 620.73.04 (`0x4986c8c`): only a link out of reset has a state; if that cannot be read, nothing is reset.
   Evidence: `reports/gsp-620-nvlink-minion-rea/`.
+
+## Display across system sleep
+
+### SD-9999: the kernel saves and restores the display state; stock leaves that to a VT switch
+- **Stock:** `nv_drm_suspend_resume` (620.85.02 `nvidia-drm-drv.c:2449-2540`) only resets the DRM state: every head is
+  off after the resume. The driver asks for a VT switch before the suspend, and the client or fbdev sets its mode
+  again when it is switched back to. NVKMS turns all heads off and frees the display channels at the suspend, and
+  allocates them again at the resume (`nvkms.c:6819-6880`, `nvkms-evo.c:5530-5595`). Without a modeset owner it also
+  restores the console.
+- **nvdriver:** the same for the channels. DRM saves its atomic state before that and commits it again after it
+  (`drm_mode_config_helper_suspend` / `_resume`), as other kernel drivers do. There is no console restore. The outputs
+  are probed once before that commit, as `nvRmResumeDP` does (`nvkms-rm.c:2636`). A head that is dark after it gets an
+  error in the log and a bad `link-status`. The client gets a hotplug event at once: stock sends one only on SoC
+  products, 2 s later, so that no modeset runs while other devices still resume (`nvidia-drm-drv.c:2439-2447`).
+- **Why:** nvdriver has no `/proc/driver/nvidia/suspend` and asks for no VT switch, so user space is frozen before the
+  callback and nobody else would set the mode again. A compositor that is not told of the sleep keeps its picture.
+- **Stock's likely reason:** its suspend also runs from the `/proc` file while user space is still running.
+  A GPU that is lost before the suspend gets no display teardown: every call would time out, and it stays quarantined.
+- **Suspect it when:** after a sleep the monitor lights up with an old, black or garbled picture until something
+  redraws: the framebuffers' contents are not saved, only the mode and the buffer they were shown from. Or it stays
+  dark, with `is dark after the resume` in the log: the monitor was gone, or slower than the one probe.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_cb_gpu_suspend`, `nv_rs_drm_check_lit`,
+  `nv_rs_drm_cb_gpu_resume`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_suspend_session`, `kms_resume_session`).
+- **Status:** open.

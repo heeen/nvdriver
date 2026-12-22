@@ -819,8 +819,12 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return -EBUSY;
     }
 
-    nv_rs_modeset_notify_suspend(gpu_id);
+    /* The display's teardown talks to GSP-RM: not on a lost GPU, and the GPU can be gone after it. */
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    if (!lost) {
+        nv_rs_modeset_notify_suspend(gpu_id);
+        lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    }
     if (!lost) {
         unsigned long pm_deadline = jiffies + 10 * HZ;
         u64 pm_gen, rmapi_pm_gen, rmapi_runtime_seq = 0;
@@ -1825,8 +1829,9 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         nv_rs_gpu_pm_runtime_resume_finish(gpu);
         nv_rs_rmapi_restore_bar1_suspend(gpu_id);
         nv_rs_dmabuf_restore_pdev(pdev);
+        /* later: the task that woke the GPU can hold DRM's modeset locks, which the display's resume takes */
         if (flags & NV_RS_PM_RESUME_FROM_SYSTEM)
-            nv_rs_modeset_notify_resume(gpu_id);
+            nv_rs_pm_queue_modeset_resume(owner);
     }
     return 0;
 }

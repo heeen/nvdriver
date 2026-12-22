@@ -777,8 +777,10 @@ struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int f
 }
 void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; }
 
+static struct work_struct *mock_queued_work;
 bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
-    (void)wq; (void)w;
+    (void)wq;
+    mock_queued_work = w;
     M.queue_work_calls++;
     return true;
 }
@@ -1152,8 +1154,13 @@ void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *pdev) { (void)pdev; }
 void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *o, bool ok) { (void)o; (void)ok; }
 bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *o) { (void)o; return true; }
-void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (void)o; }
-bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (void)o; return false; }
+static bool modeset_resume_pending;
+void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (void)o; modeset_resume_pending = true; }
+bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *o) {
+    bool pending = modeset_resume_pending;
+
+    (void)o; modeset_resume_pending = false; return pending;
+}
 u64 nv_rs_rmapi_pm_bar1_begin(u32 gpu_id, u64 *runtime_seq_out) { (void)gpu_id; if (runtime_seq_out) *runtime_seq_out = 0; return 1; }
 void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
@@ -1885,11 +1892,19 @@ static void test_runtime_pm_suspend_resume(void)
     M.runtime_resume_flags = (1u << 1) | (1u << 2);
     M.is_suspended = true;
     M.has_resume_failed = true;
+    mock_queued_work = NULL;
+    modeset_resume_pending = false;
     assert(pm->runtime_resume(&pdev.dev) == 0);
     assert(M.userd_ready_calls == 1);
     assert(M.runtime_start_calls == 1);
     assert(M.runtime_resume_finish_calls == 1);
-    assert(M.modeset_resume_calls == 1);
+    /* The display follows from a worker: the task that woke the GPU can hold DRM's modeset locks. */
+    assert(M.modeset_resume_calls == 0 && modeset_resume_pending);
+    M.iter_dev = &pdev;
+    assert(mock_queued_work);
+    mock_queued_work->func(mock_queued_work);
+    assert(M.modeset_resume_calls == 1 && !modeset_resume_pending);
+    M.iter_dev = NULL;
     assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
 }

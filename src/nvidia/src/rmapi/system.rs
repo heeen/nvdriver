@@ -101,6 +101,8 @@ pub struct GpuTable {
     nvlink_ce_peers: [[AtomicU32; LCE_COUNT - GV100_FIRST_PEER_LCE]; MAX_GPUS],
     /// Per-GPU utilisation readings since the last activation (`0x20802096`).
     util_logs: [UtilLog; MAX_GPUS],
+    /// Per GPU: a system sleep is under way ([`GpuTable::set_display_asleep`]).
+    display_asleep: [bool; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -136,6 +138,7 @@ impl GpuTable {
                 [const { AtomicU32::new(INVALID_ID) }; LCE_COUNT - GV100_FIRST_PEER_LCE]
             }; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
+            display_asleep: [false; MAX_GPUS],
             imex_channels: 0,
             force_p2p: FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -176,6 +179,7 @@ impl GpuTable {
         self.power_logs[slot].clear();
         self.init_status[slot] = None;
         self.util_logs[slot].clear();
+        self.display_asleep[slot] = false;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -247,6 +251,20 @@ impl GpuTable {
             .iter()
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .map_or(0, |slot| self.kernel_clients[slot])
+    }
+    /// The display module was told of a system suspend (`true`) or of the resume that sets its objects up again.
+    pub fn set_display_asleep(&mut self, gpu_id: u32, asleep: bool) {
+        for (gpu, slot) in self.gpus.iter().zip(&mut self.display_asleep) {
+            if gpu.is_some_and(|gpu| gpu.card.gpu_id == gpu_id) {
+                *slot = asleep;
+            }
+        }
+    }
+    pub fn display_asleep(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .zip(&self.display_asleep)
+            .any(|(gpu, asleep)| *asleep && gpu.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
     }
     pub fn set_attached(&mut self, gpu_id: u32, attached: Option<AttachedGpu>) -> Result<(), i32> {
         let gpu = self

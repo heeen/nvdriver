@@ -231,7 +231,7 @@ struct nv_rs_kms_head_state {
     bool hw_audio_active;
     u32 hw_audio_cleanup_mask;
 };
-struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; };
+struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; struct nv_rs_kms_memory *primary_mem, *cursor_mem; };
 struct nv_rs_kms_device {
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     struct list_head vblank_sem_list;
@@ -294,6 +294,7 @@ static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev) 
 #define __iomem
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset)
 { (void)dev; (void)hs; (void)pre_modeset; }
+#define kms_prepare_scanout(dev, mem) ((void)(dev), (void)(mem), 0)
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *commit,
                               void **ctrl, u32 *put)
 {
