@@ -11,7 +11,7 @@ PASS = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered o
 
 
 class ValidateSummaryTests(unittest.TestCase):
-    def run_validation(self, log, status):
+    def run_validation(self, log, status, scan=""):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
@@ -22,13 +22,14 @@ class ValidateSummaryTests(unittest.TestCase):
             stub.write_text('#!/bin/sh\ncase "${0##*/}" in\n'
                             'cargo) if [ "$1" = test ]; then\n'
                             'printf "%s" "$STUB_LOG"\nexit "$STUB_STATUS"\nfi ;;\n'
+                            'python3) [ "$1" != tools/check_silent_errors.py ] || echo "$STUB_SCAN" ;;\n'
                             'esac\nexit 0\n')
             stub.chmod(0o755)
             for command in ("cargo", "python3", "sh", "bash", "env", "make", "sudo",
                             "sha256sum", "modinfo"):
                 (bins / command).symlink_to(stub)
             env = dict(os.environ, HOME=str(root / "home"), PATH=f"{bins}:/usr/bin:/bin",
-                       STUB_LOG=log, STUB_STATUS=str(status), NV_RS_SKIP_LIVE="1", REA_PYTHON="python3",
+                       STUB_LOG=log, STUB_STATUS=str(status), STUB_SCAN=scan, NV_RS_SKIP_LIVE="1", REA_PYTHON="python3",
                        NV_RS_STOCK_KMODS_DIR=str(root / "missing-stock"))
             for key in ("BASH_ENV", "ENV"):
                 env.pop(key, None)
@@ -65,6 +66,16 @@ class ValidateSummaryTests(unittest.TestCase):
         result = self.run_validation("diagnostic: test result: ok. 99 passed; 8 failed;\n" + PASS, 0)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("observed tests passed 2 failed 0", result.stdout)
+
+    def test_silent_error_scan_shows_its_counts(self):
+        notes = "silent errors: R1=0, R2=0, R3=0, R4=1; 0 fatal"
+        result = self.run_validation(PASS, 0, notes)
+        self.assertIn(f"PASS silent_errors: {notes}\n", result.stdout)
+        fatal = "silent errors: R1=1, R2=0, R3=0, R4=0; 1 fatal"
+        result = self.run_validation(PASS, 0, fatal)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"WARN silent_errors: {fatal} (see ", result.stdout)
+        self.assertNotIn("PASS silent_errors", result.stdout)
 
     def test_assertion_failure(self):
         result = self.run_validation(PASS.replace("ok. 2 passed; 0 failed", "FAILED. 1 passed; 1 failed"), 101)

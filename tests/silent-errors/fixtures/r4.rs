@@ -73,3 +73,23 @@ fn helper() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn nv_rs_bad() -> i32 { -22 } // expect R4
+
+#[no_mangle]
+pub extern "C" fn nv_rs_demo_grouped(x: i32) -> i32 {
+    if x == 0 {
+        return (-22); // expect R4
+    }
+    if x == 1 {
+        return ffi_status((-22));
+    }
+    let (_a, _b) = if x == 2 { (-1, 0) } else { (0, 0) };
+    ffi_status({
+        if x == 3 {
+            return (-5); // expect R4
+        }
+        (-16)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nv_rs_demo_grouped_tail() -> i32 { (-22) } // expect R4

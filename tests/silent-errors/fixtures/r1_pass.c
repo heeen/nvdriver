@@ -133,3 +133,44 @@ static int reassigned(wait_queue_head_t *wq, bool cond, bool cancel)
 		return -EIO;
 	return 0;
 }
+
+/* A member that shares the local's name is another value. */
+static int member_compare(wait_queue_head_t *wq, void __iomem *reg, struct demo_state *state,
+			  struct demo_state other, bool cond)
+{
+	u32 v;
+	long ret = wait_event_timeout(*wq, cond, HZ);
+	int rc;
+
+	if (state->ret == 0 || other.ret <= 0)
+		return -EIO;
+	rc = read_poll_timeout(readl, v, v & 1, 10, 1000, false, reg);
+	if (state->rc != 0 || other.rc < 0)
+		return -EIO;
+	return ret ? 0 : rc;
+}
+
+/* The handler shares the wait's block, so it covers the later test. */
+static int handled_beside_wait(wait_queue_head_t *wq, bool cond, bool enabled)
+{
+	long ret = 1;
+
+	if (enabled) {
+		ret = wait_event_timeout(*wq, cond, HZ);
+		if (!ret)
+			pr_warn("demo: expired\n");
+	}
+	if (!ret)
+		return -EIO;
+	return 0;
+}
+
+static int negated_success(wait_queue_head_t *wq, bool cond)
+{
+	long ret;
+
+	ret = wait_event_timeout(*wq, cond, HZ);
+	if (!(ret == 0))
+		return 0;
+	return NV_RS_FAIL(demo, -EIO, "expired");
+}

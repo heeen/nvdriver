@@ -47,14 +47,14 @@ skip77_step() {
         *) echo "FAIL $n (see $LOGS/$n.log)"; rc=1 ;;
     esac
 }
-# A heuristic check: PASS when its last output line contains CLEAN, WARN with that line otherwise. Never fails the run.
+# A heuristic check: PASS when its last output line contains CLEAN, WARN otherwise, both with that line. Never fails the run.
 warn_step() {
     local n=$1 clean=$2 last
     shift 2
     "$@" >"$LOGS/$n.log" 2>&1
     last=$(tail -n 1 "$LOGS/$n.log")
     case $last in
-        *"$clean"*) echo "PASS $n" ;;
+        *"$clean"*) echo "PASS $n: $last" ;;
         *) echo "WARN $n: ${last:-no output} (see $LOGS/$n.log)" ;;
     esac
 }
