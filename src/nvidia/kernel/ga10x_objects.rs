@@ -3116,6 +3116,17 @@ pub(crate) fn has_retained_channel_memory(g: &Ga10xGpu, client: u32) -> bool {
         .any(|c| c.handle != 0 && c.client == client && (c.userd_mem != 0 || c.err_mem != 0))
 }
 
+/// Channels with an error notifier each: in the client allocation `token`, or in video memory for 0.
+#[cfg(test)]
+pub(crate) fn test_seed_notifiers(g: &mut Ga10xGpu, channels: &[(u32, u64)]) {
+    for (slot, &(client, token)) in channels.iter().enumerate() {
+        g.objs.test_seed_chan(slot, client, 0, 0xc36f_0000 + slot as u32, 10 + slot as u32);
+        let ch = &mut g.objs.chan[slot];
+        (ch.err_mem, ch.err_size, ch.err) = (0x3000, 64, token);
+        (ch.err_vram, ch.err_pa) = (token == 0, 0x10_0000);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_seed_channel_userd(g: &mut Ga10xGpu, client: u32, handle: u32, userd_mem: u32) {
     g.objs.test_seed_chan(0, client, 0, handle, 0);
@@ -3126,6 +3137,9 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     #[cfg(test)]
     if g.mem.regs.0.is_null() {
         return 0;
+    }
+    if g.mem.hw_gone() {
+        return u64::MAX; // `tmrGetCurrentTimeEx_IMPL` of a GPU that is not attached
     }
     let r = g.mem.regs;
     loop {
@@ -3200,6 +3214,10 @@ fn write_notifier_slot(
                 tail_len,
             )
         };
+    }
+    // stock divergence SD-56; without video memory of its own the notifier is in system memory
+    if ch.err_vram && !g.mem.zero_fb && g.mem.hw_gone() {
+        return ST_INVALID_STATE;
     }
     if ch.err_vram
         && ch.err_pa != 0
