@@ -1285,18 +1285,23 @@ static void kms_dma_release(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
 		nv_rs_modeset_dma_park(buf, gpu_id, client_h);
 }
 
+/* 0 = NV_OK, 0x57 = NV_ERR_OBJECT_NOT_FOUND (object already absent). */
+static bool kms_rm_free_done(u32 st)
+{
+	return st == 0U || st == 0x57U;
+}
+
 static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 {
-	u32 st = kms_rm_free_status(h_root, h_parent, h_old);
-
-	/* 0 = NV_OK, 0x57 = NV_ERR_OBJECT_NOT_FOUND (object already absent). */
-	return st == 0U || st == 0x57U;
+	return kms_rm_free_done(kms_rm_free_status(h_root, h_parent, h_old));
 }
 
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
-	if (!kms_rm_free_confirmed(h_root, h_parent, h_old))
-		kms_fail(0, "RM free of 0x%x under 0x%x failed", h_old, h_parent);
+	u32 st = kms_rm_free_status(h_root, h_parent, h_old);
+
+	if (!kms_rm_free_done(st))
+		kms_fail(st, "RM free of 0x%x under 0x%x: RM status 0x%x", h_old, h_parent, st);
 }
 
 static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
@@ -1951,7 +1956,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				       dev->caps.disp_class, NULL);
 
 		if (ast != 0U)
-			kms_fail(0, "NvDisplay class 0x%x alloc: RM status 0x%x",
+			kms_fail(ast, "NvDisplay class 0x%x alloc: RM status 0x%x",
 				 dev->caps.disp_class, ast);
 	}
 	if (dev->caps.sf_user_class != 0) {
@@ -1959,7 +1964,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				       dev->caps.sf_user_class, NULL);
 
 		if (ast != 0U)
-			kms_fail(0, "SF user class 0x%x alloc: RM status 0x%x",
+			kms_fail(ast, "SF user class 0x%x alloc: RM status 0x%x",
 				 dev->caps.sf_user_class, ast);
 	}
 	KMS_MARK("display-class-objects");
@@ -5035,6 +5040,7 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool enable)
 {
 	u8 params[12];
+	u32 st;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return;
@@ -5042,9 +5048,11 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 	/* +0x00 u8 subDeviceInstance = 0, +0x04 u32 displayId, +0x08 u8 enable */
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	params[8] = enable ? 1U : 0U;
-	if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			   NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params)) != 0U)
-		kms_fail(0, "HDMI %s of display 0x%x failed", enable ? "enable" : "disable", dpy_id);
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+	if (st != 0U)
+		kms_fail(st, "HDMI %s of display 0x%x: RM status 0x%x",
+			 enable ? "enable" : "disable", dpy_id, st);
 }
 
 /* Locate the GPU's sibling function-1 HDA audio PCI device (if present) so
@@ -6292,7 +6300,7 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 			msleep(retry_ms);
 		}
 		if (st != 0U || fec_bad) {
-			kms_fail(0, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u refused st=0x%x err=0x%x; retrying with fallback",
+			kms_fail(st, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u refused st=0x%x err=0x%x; retrying with fallback",
 				 dpy_id, bw, lanes, st, err ? *err : 0U);
 			try_cmd |= NV0073_DP_CMD_FALLBACK_CONFIG;
 			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data, out_data, err, NULL);
