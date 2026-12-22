@@ -61,6 +61,9 @@ struct nv_rs_dmabuf_pin {
     u32 bar1_deferred; /* enum nv_rs_dmabuf_bar1 */
 };
 
+/* NVreg_GrdmaPciTopoCheckOverride */
+unsigned int nv_rs_dmabuf_topo_check_override(void);
+
 /* Export a single GPU BAR1/VRAM window as a mainline Linux dma-buf for P2PDMA
  * (ConnectX RDMA NICs, NVMe GPUDirect Storage / io_uring, PCIe FPGAs). */
 struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
