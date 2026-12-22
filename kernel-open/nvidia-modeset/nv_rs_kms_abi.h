@@ -255,7 +255,8 @@ struct nv_rs_kms_head_commit {
 };
 
 /* commit_head: the picture went out with the head's previous colour state because the new one could not be
- * programmed.  The caller sends color_changed again with a later commit. */
+ * programmed, or the commit had no picture to go with it.  The caller sends color_changed again with a later
+ * commit. */
 #define NV_RS_KMS_COMMIT_COLOR_DEFERRED 1
 
 struct nv_rs_kms_device;

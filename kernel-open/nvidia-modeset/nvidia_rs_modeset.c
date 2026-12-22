@@ -1949,7 +1949,7 @@ static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_he
 static bool kms_head_lut_retired(struct nv_rs_kms_device *dev, u32 head);
 static int kms_prepare_head_color(struct nv_rs_kms_device *dev, u32 head,
 				  struct nv_rs_kms_head_state *hs,
-				  const struct nv_rs_kms_head_commit *commit);
+				  const struct nv_rs_kms_head_commit *commit, bool will_flip);
 static u8 kms_head_program_lut_slot(const struct nv_rs_kms_head_state *hs);
 static void kms_push_head_olut(struct nv_rs_kms_device *dev, u32 hbase,
 			       struct nv_rs_kms_head_state *hs);
@@ -8223,7 +8223,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		/* Colour never fails the commit, a modeset included: hs still names a complete state (the
 		 * default LUT until the first custom one), and a picture in old colours beats none. */
-		color_deferred = kms_prepare_head_color(dev, head, hs, commit) != 0;
+		color_deferred = kms_prepare_head_color(dev, head, hs, commit, will_flip) != 0;
 		if (secondary_tile > 0) {
 			u32 tile = (u32)secondary_tile;
 
@@ -8405,7 +8405,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 216U))
 				return -EBUSY;
 		}
-		color_deferred = kms_prepare_head_color(dev, head, hs, commit) != 0;
+		color_deferred = kms_prepare_head_color(dev, head, hs, commit, will_flip) != 0;
 		if (cursor_changed || hs->olut_dirty) {
 			/* Fast Core update for a cursor or OLUT change without modeset or link retrain.  An
 			 * OLUT change interlocks with this commit's window flip, which carries the matching
@@ -13703,16 +13703,21 @@ static bool kms_head_lut_retired(struct nv_rs_kms_device *dev, u32 head)
 	return nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
 }
 
-/* Programs the commit's colour state into hs, or fails and leaves hs and the LUTs in use as they were. */
+/* Programs the commit's colour state into hs, or fails and leaves hs and the LUTs in use as they were.
+ * The ILUT and CSC live in the window, the OLUT in the head: without a flip only the OLUT could go out, and
+ * the frame a window still scans out would mix two colour states.  Stock never does: a flip without a surface
+ * turns the window off (EvoFlipC3Common).  Not a failure, so no warning; the next flip carries the colours. */
 static int kms_prepare_head_color(struct nv_rs_kms_device *dev, u32 head,
 				  struct nv_rs_kms_head_state *hs,
-				  const struct nv_rs_kms_head_commit *commit)
+				  const struct nv_rs_kms_head_commit *commit, bool will_flip)
 {
 	struct nv_rs_kms_memory *mem = NULL;
 	int rc = 0;
 
 	if (!commit->color_changed || !dev->color_ready)
 		return 0;
+	if (!will_flip)
+		return -EAGAIN;
 	if (commit->degamma || commit->gamma) {
 		mem = dev->lut_mem[1U + hs->head * 3U + hs->lut_next];
 		rc = kms_head_lut_retired(dev, head) ? kms_lut_fill_begin(dev, mem) : -EBUSY;

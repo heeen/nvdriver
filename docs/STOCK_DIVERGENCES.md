@@ -756,6 +756,8 @@ a new entry starts at SD-26.
   A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's
   life (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels
   not idle) the flip or modeset goes out with the head's previous colours and the next commit sends the LUT again.
+  A commit without a primary framebuffer leaves the window as it is (stock turns it off, `EvoFlipC3Common`), so
+  its colours wait for the next flip instead of changing the OLUT under the old frame.
 - **Why:** dither and bounds are cosmetic for 8 bpc RGB scanout; no NVKMS client sets LUTs yet. BAR1 windows are
   revoked at suspend here and are scarce on a 256 MiB BAR1, so a LUT must not depend on keeping one.
 - **Stock's likely reason (guess):** dither hides banding when the pipe is wider than the panel, and the LUT
