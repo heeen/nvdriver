@@ -13,7 +13,7 @@
  *   2. move <mib> MiB from <offset> into it, -q reads of 4 MiB in flight; print GB/s and CPU seconds
  *   3. pread the same range (normal path) and cuMemcpyDtoH the VRAM: they must be equal
  *
- * Read-only. Needs read access to the block device (root or group disk). The file must not change during
+ * Read-only. P2P needs read access to the block device (root or group disk). The file must not change during
  * the run (its extents are mapped once). A 120 s watchdog fails the run (exit 124) if a call stalls.
  *
  * Build: gcc -O2 -Wall -Wextra -o target/p2p_nvme_vram_smoke tools/p2p_nvme_vram_smoke.c -ldl
@@ -315,7 +315,7 @@ int main(int argc, char **argv)
     struct rsrc_update2 up = { .offset = 0, .flags = NV_RSRC_UPDATE_EXTENDED, .nr = 1 };
     const char *file = NULL, *what;
     unsigned qd = 1, nseg = 0, max_segs, i, sent, inflight;
-    int bounce = 0, dev, blk, src, dmabuf, res, opt;
+    int bounce = 0, dev, blk = -1, src, dmabuf, res, opt;
     struct seg *segs;
     struct ring r;
     CUdeviceptr d;
@@ -374,7 +374,8 @@ usage:
     CK(p_cuMemsetD8_v2(d, 0xA5, size));
     CK(p_cuCtxSynchronize());
 
-    SYS(blk = open(argv[optind + 1], O_RDONLY | O_DIRECT));
+    if (!bounce)
+        SYS(blk = open(argv[optind + 1], O_RDONLY | O_DIRECT));
     SYS(src = file ? open(file, O_RDONLY | O_DIRECT) : blk);
     max_segs = size / 1024 + 1; /* ext4 blocks are at least 1 KiB */
     segs = calloc(max_segs, sizeof(*segs));
@@ -473,8 +474,7 @@ usage:
     CK(p_cuMemcpyDtoH_v2(vram, d, size));
     for (done = 0; done < size; done++) {
         if (host[done] != vram[done]) {
-            printf("RESULT: FAIL (first mismatch at byte %llu: source %#x, VRAM %#x)\n", (unsigned long long)done,
-                   host[done], vram[done]);
+            printf("RESULT: FAIL (first mismatch at byte %llu)\n", (unsigned long long)done);
             return 1;
         }
         nonfill += host[done] != 0xA5;
