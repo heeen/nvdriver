@@ -25,8 +25,8 @@
 # Anything else is refused before anything is torn down.
 # Exit status: 0 the reload completed. A failure before the teardown changes nothing and exits 1. A failure after it
 # restores the removed modules and exits 1 when the stack (and a display manager that was running) is back, 2 when the
-# stack is incomplete, 3 when the stack is back but the display manager did not start. A completed load whose display
-# manager does not start exits 3 as well.
+# stack is incomplete, 3 when the stack is back but the display manager did not start; the installed module files are
+# put back too. A completed load whose display manager does not start exits 3 as well, with the new files installed.
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -83,10 +83,38 @@ STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 # desktop lock is held until the trap has run.
 # Set the path before installing the trap: even early failures must ignore an inherited cleanup path.
 UDEV_STOPPED=0
+INSTALLED=() # the module names this run replaced in MOD_DIR and puts back when it fails (put_back_installed)
 trap 'rm -f -- "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")" \
     "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_drm.ko")" \
     "${NV_RS_RUNNING_BRIDGE}.new"
+    put_back_installed || true
     rm -rf -- "${STAGE}"; [ "${UDEV_STOPPED}" = 0 ] || udevadm control --start-exec-queue; nv_rs_show_log' EXIT
+# A reload that fails after the publication leaves MOD_DIR with the set it found, whatever stack is live: the next boot
+# must not load a replacement that was just rejected, nor a mix of old and new modules. All copies are written beside
+# their targets before the first is renamed, so a write that fails leaves the new set whole.
+put_back_installed() {
+    local name failed=0
+    for name in "${INSTALLED[@]}"; do
+        if [ -f "${STAGE}/installed-${name}" ] &&
+            ! install -m 0644 "${STAGE}/installed-${name}" "$(nv_rs_staged "${MOD_DIR}/${name}")"; then
+            echo "error: cannot write the earlier ${name} into ${MOD_DIR}, which keeps the modules this reload" \
+                "installed; run tools/install_desktop_boot.sh before booting a desktop entry" >&2
+            failed=1
+            break
+        fi
+    done
+    for name in "${INSTALLED[@]}"; do
+        if [ "${failed}" -eq 1 ]; then
+            rm -f -- "$(nv_rs_staged "${MOD_DIR}/${name}")"
+        elif [ -f "${STAGE}/installed-${name}" ]; then
+            nv_rs_publish "${MOD_DIR}/${name}" 0644
+        else
+            rm -f -- "${MOD_DIR}/${name}"
+        fi || echo "error: could not put back ${MOD_DIR}/${name}: run tools/install_desktop_boot.sh before booting a" \
+            "desktop entry" >&2
+    done
+    INSTALLED=()
+}
 stage_module() { # stage_module SRC [NAME]: prints the private copy's path (NAME, else SRC's); fails when SRC is
     # missing or cannot be copied
     local name="${2:-$(basename -- "$1")}"
@@ -183,7 +211,13 @@ if [ -f "${MOD_DIR}/nvidia_rs.ko" ] && [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge
         fi
     fi
 fi
-# The installed Stage 2 modules: a failed teardown puts a running Stage 2 back from them.
+# The installed core and bridge, for put_back_installed.
+for name in nvidia_rs.ko nvidia_rs_modeset_bridge.ko; do
+    if [ -f "${MOD_DIR}/${name}" ]; then
+        stage_module "${MOD_DIR}/${name}" "installed-${name}" >/dev/null || exit 1
+    fi
+done
+# The installed Stage 2 modules (put back as well): a failed teardown puts a running Stage 2 back from them.
 STAGE2_MODESET_KO=""
 STAGE2_DRM_KO=""
 if [ -f "${MOD_DIR}/nvidia_rs_modeset.ko" ]; then
@@ -622,12 +656,26 @@ elif [ "${PUBLISHED}" -ne 0 ]; then
     fi
     exit 1
 fi
+# From here on a failure puts back the modules found installed (put_back_installed), unless they did not load together:
+# the new set does, so it stays then.
+if [ ! -f "${STAGE}/installed-nvidia_rs.ko" ] || [ ! -f "${STAGE}/installed-${SECOND}" ] ||
+    core_goes_with_installed "${STAGE}/installed-${SECOND}" "${STAGE}/installed-nvidia_rs.ko"; then
+    INSTALLED=(nvidia_rs.ko)
+    for ko in "${RELOAD_KOS[@]}"; do
+        INSTALLED+=("$(basename -- "${ko}")")
+    done
+else
+    echo "note: the modules found in ${MOD_DIR} did not load together; the new ones stay installed even if this reload" \
+        "fails" >&2
+fi
 # nvidia_rs_drm.ko of a Stage 2 reload, last: the pair above is in place
 for ko in "${RELOAD_KOS[@]:1}"; do
     if ! nv_rs_publish "${MOD_DIR}/$(basename -- "${ko}")" 0644; then
-        echo "error: cannot rename the new $(basename -- "${ko}") into ${MOD_DIR}, which holds the earlier one beside the" \
-            "new nvidia_rs.ko and ${SECOND}: the Stage 2 entry may not load. Nothing was torn down; run the reload again," \
-            "or tools/install_desktop_boot.sh, before rebooting" >&2
+        echo "error: cannot rename the new $(basename -- "${ko}") into ${MOD_DIR}; nothing was torn down" >&2
+        if [ "${#INSTALLED[@]}" -eq 0 ]; then
+            echo "       the earlier one is installed beside the new nvidia_rs.ko and ${SECOND}: the Stage 2 entry may" \
+                "not load. Run the reload again, or tools/install_desktop_boot.sh, before rebooting" >&2
+        fi
         exit 1
     fi
 done
@@ -645,7 +693,8 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             # this reload loaded, the bridge checked against it. The kernel refuses a bridge that does not load
             # against the core, which changes nothing, so the old core still gets the new bridge when its own fails.
             if [ "${OLD_CORE:-0}" -eq 1 ] && [ -n "${OLD_BRIDGE_KO:-}" ] && insmod "${OLD_BRIDGE_KO}"; then
-                # the installed bridge is the new one now: the next reload restores this one from its /run copy
+                # the installed bridge is the new one until the EXIT trap puts this one back, and stays the new one
+                # when it does not: the next reload restores this one from its /run copy then
                 if ! cp -- "${OLD_BRIDGE_KO}" "${NV_RS_RUNNING_BRIDGE}.new" ||
                     ! mv -fT -- "${NV_RS_RUNNING_BRIDGE}.new" "${NV_RS_RUNNING_BRIDGE}"; then
                     rm -f -- "${NV_RS_RUNNING_BRIDGE}.new"
@@ -784,8 +833,8 @@ rollback_teardown() { # rollback_teardown REASON: rebinds the GPU and restores e
     finish_recovery "${failed}"
 }
 
-# After the old core is removed, the removed modules are restored on the core this reload loads (the installed
-# files, as for a failed teardown): the Stage 1 modules loaded so far are unloaded first.
+# After the old core is removed, the removed modules are restored on the core this reload loads (Stage 2 from the copies
+# of the files that were installed, as for a failed teardown): the modules loaded so far are unloaded first.
 LOADED_MODS=()
 # A Stage 2 load goes through restore_module too, on the replacements; a recovery uses the installed ones' copies again.
 INSTALLED_STAGE2=("${STAGE2_MODESET_KO}" "${STAGE2_DRM_KO}")
@@ -938,6 +987,7 @@ else
     load_stage1 nvidia_rs_modeset
     load_stage1 nvidia_rs_drm
 fi
+INSTALLED=() # the replacements are loaded: they stay installed
 
 udevadm control --start-exec-queue
 UDEV_STOPPED=0

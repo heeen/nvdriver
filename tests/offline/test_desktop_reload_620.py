@@ -15,16 +15,26 @@ ROOT = Path(__file__).resolve().parents[2]
 RELEASE = "620.73.04"
 BDF = "0000:01:00.0"
 
-# LOADED: the modules lsmod lists. RMMOD_HANG: a module whose rmmod never returns. A module's build ID is its content.
+# LOADED: the modules lsmod lists. RMMOD_HANG: a module whose rmmod never returns. INSMOD_REJECT: the content of a
+# module file insmod refuses. INSTALL_FAIL: a file name install cannot copy. A module's build ID is its content.
 HOOKS = r'''
 for cmd in modprobe sv systemctl depmod udevadm chmod mknod; do
     eval "$cmd() { echo \"$cmd \$*\" >> /work/ops; }"
 done
 insmod() {
     echo "insmod $*" >> /work/ops
-    case "$1" in */nvidia_rs.ko) mkdir -p /sys/module/nvidia_rs/holders; echo 0 > /sys/module/nvidia_rs/refcnt ;; esac
+    [ "$(cat "$1")" != "${INSMOD_REJECT:-}" ] || return 1
+    local module
+    module="$(basename -- "$1" .ko)"
+    module="/sys/module/${module#installed-}"
+    mkdir -p "${module}/holders"
+    echo 0 > "${module}/refcnt"
 }
-install() { echo "install $*" >> /work/ops; command install "$@"; }
+install() {
+    echo "install $*" >> /work/ops
+    case "$*" in *"/${INSTALL_FAIL:-none} "*) return 1 ;; esac
+    command install "$@"
+}
 rmmod() {
     echo "rmmod $*" >> /work/ops
     if [ "$1" = "${RMMOD_HANG:-}" ]; then sleep 30; fi
@@ -57,7 +67,8 @@ OLD = {ko: f"old {ko}" for ko in STAGE2}
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class Reload620Tests(unittest.TestCase):
-    def reload(self, loaded, rmmod_hang="", pair_refused="", installed=OLD, running=OLD):
+    def reload(self, loaded, rmmod_hang="", pair_refused="", installed=OLD, running=OLD,
+               insmod_reject="", install_fail=""):
         """Reload with the build's modules, each holding its own name, over the files INSTALLED (name: content), while
         the loaded modules are the builds RUNNING. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -108,7 +119,8 @@ class Reload620Tests(unittest.TestCase):
                  "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",
                  "--setenv", "NV_RS_RMMOD_TIMEOUT", "1",
                  "--setenv", "LOADED", " ".join(loaded),
-                 "--setenv", "RMMOD_HANG", rmmod_hang,
+                 "--setenv", "RMMOD_HANG", rmmod_hang, "--setenv", "INSMOD_REJECT", insmod_reject,
+                 "--setenv", "INSTALL_FAIL", install_fail,
                  "--setenv", "PAIR_REFUSED", pair_refused,
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/reload_stage1.sh"],
@@ -181,8 +193,41 @@ class Reload620Tests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("rmmod nvidia_rs_modeset did not complete", result.stderr)
         self.assertFalse(any(op.startswith("insmod ") for op in ops), ops)
+        self.assertEqual(self.installed, OLD)
         # the EXIT trap starts udev's queue again
         self.assertEqual(ops[-1], "udevadm control --start-exec-queue", ops)
+
+    def test_a_rejected_replacement_is_neither_retried_nor_left_installed(self):
+        for reject in ("nvidia_rs_drm", "nvidia_rs_modeset"):
+            with self.subTest(reject=reject):
+                result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject=reject)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                # the running stack is the saved Stage 2 modules, and the next boot loads the set installed before
+                insmods = [op.split()[1] for op in ops if op.startswith("insmod ")]
+                self.assertRegex(insmods[-2], r"/installed-nvidia_rs_modeset\.ko$")
+                self.assertRegex(insmods[-1], r"/installed-nvidia_rs_drm\.ko$")
+                self.assertEqual(self.installed, OLD)
+
+    def test_a_rejected_module_that_was_not_installed_before_is_removed(self):
+        installed = {ko: old for ko, old in OLD.items() if ko != "nvidia_rs_drm"}
+        result, _ops = self.reload(["nvidia_rs_modeset", "nvidia_rs"], insmod_reject="nvidia_rs_drm",
+                                   installed=installed)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.installed, installed)
+
+    def test_an_installed_set_that_did_not_load_together_is_not_put_back(self):
+        result, _ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject="nvidia_rs_drm",
+                                   pair_refused="old nvidia_rs_modeset|old nvidia_rs")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not load together; the new ones stay installed", result.stderr)
+        self.assertEqual(self.installed, {ko: ko for ko in STAGE2})
+
+    def test_a_put_back_that_cannot_write_every_file_leaves_the_new_set_whole(self):
+        result, _ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject="nvidia_rs_drm",
+                                   install_fail="installed-nvidia_rs_drm.ko")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot write the earlier nvidia_rs_drm.ko", result.stderr)
+        self.assertEqual(self.installed, {ko: ko for ko in STAGE2})
 
 
 if __name__ == "__main__":
