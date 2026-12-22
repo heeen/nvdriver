@@ -174,3 +174,14 @@ static int negated_success(wait_queue_head_t *wq, bool cond)
 		return 0;
 	return NV_RS_FAIL(demo, -EIO, "expired");
 }
+
+static int assigned_and_reported(wait_queue_head_t *wq, bool cond)
+{
+	long ret;
+
+	if (!(ret = wait_event_timeout(*wq, cond, HZ)))
+		pr_warn("demo: expired\n");
+	if (!ret)
+		return -EIO;
+	return 0;
+}

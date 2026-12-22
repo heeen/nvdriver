@@ -201,3 +201,17 @@ static int guarded_handler(wait_queue_head_t *wq, bool cond, bool debug)
 		return -EIO;
 	return 0;
 }
+
+/* The first test is for a signal, so the wait result stays tracked. */
+static int assigned_in_condition(wait_queue_head_t *wq, bool cond)
+{
+	long ret;
+
+	if ((ret = wait_event_interruptible_timeout(*wq, cond, HZ)) < 0)
+		return ret;
+	if (!ret) /* expect R1 */
+		return -EIO;
+	if ((ret = wait_event_timeout(*wq, cond, HZ)) == 0) /* expect R1 */
+		return -EIO;
+	return 0;
+}
