@@ -89,6 +89,7 @@
 #endif
 
 #include "nv_rs_kms_abi.h"
+#include "nv_rs_kms_lut.h"
 
 #ifdef NV_RS_HAVE_MODULE_IMPORT_NS_STR
 MODULE_IMPORT_NS("DMA_BUF");
@@ -4346,13 +4347,13 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		return 0;
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
-	/* Stock color_mgmt_config_copy_lut: a LUT must have exactly NVKMS_LUT_ARRAY_SIZE entries. */
+	/* Smaller LUTs are resampled to the published size (kms_lut_sample, stock divergence SD-17). */
 	if (crtc_state->color_mgmt_changed &&
 	    ((crtc_state->degamma_lut &&
-	      drm_color_lut_size(crtc_state->degamma_lut) != NV_RS_KMS_LUT_SIZE) ||
+	      drm_color_lut_size(crtc_state->degamma_lut) > NV_RS_KMS_LUT_SIZE) ||
 	     (crtc_state->gamma_lut &&
-	      drm_color_lut_size(crtc_state->gamma_lut) != NV_RS_KMS_LUT_SIZE))) {
-		drm_dbg_atomic(crtc->dev, "[CRTC:%d] LUT size is not %u\n", crtc->base.id,
+	      drm_color_lut_size(crtc_state->gamma_lut) > NV_RS_KMS_LUT_SIZE))) {
+		drm_dbg_atomic(crtc->dev, "[CRTC:%d] LUT has more than %u entries\n", crtc->base.id,
 			       NV_RS_KMS_LUT_SIZE);
 		return -EINVAL;
 	}
@@ -4627,6 +4628,8 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		commit.degamma = crtc_state->degamma_lut ? crtc_state->degamma_lut->data : NULL;
 		commit.ctm = crtc_state->ctm ? crtc_state->ctm->data : NULL;
 		commit.gamma = crtc_state->gamma_lut ? crtc_state->gamma_lut->data : NULL;
+		commit.degamma_len = commit.degamma ? drm_color_lut_size(crtc_state->degamma_lut) : 0;
+		commit.gamma_len = commit.gamma ? drm_color_lut_size(crtc_state->gamma_lut) : 0;
 
 		/* Resolve active connector's dpy_id, signal type, and SOR index. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
@@ -5015,6 +5018,17 @@ static const struct drm_mode_config_helper_funcs nv_rs_mode_config_helper_funcs 
 	.atomic_commit_tail = nv_rs_atomic_commit_tail,
 };
 
+/* drm_mode_crtc_set_gamma_size fills the legacy ramp with `i << 8`, which is right for 256 entries and starts
+ * over at every 256th of our 1024.  A client that reads the ramp and later writes it back would show that;
+ * stock leaves it so (stock divergence SD-17). */
+static void nv_rs_crtc_linear_gamma_store(struct drm_crtc *crtc)
+{
+	u32 n = crtc->gamma_size, i;
+
+	for (i = 0; i < 3U * n; i++)
+		crtc->gamma_store[i] = nv_rs_lut_lerp(0, 0xffffU, i % n, n);
+}
+
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_device *dev = nv_dev->dev;
@@ -5100,6 +5114,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE);
 			if (ret)
 				goto err_cleanup;
+			nv_rs_crtc_linear_gamma_store(&nv_dev->crtcs[i].base);
 		}
 	}
 

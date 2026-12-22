@@ -5165,19 +5165,20 @@ static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
 			addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0, 0U);
 }
 
+/* Stock UpdateWindowC3: both interlock words with every UPDATE, because the
+ * channel keeps them.  The window is interlocked with itself, and with the core only when the core UPDATE of
+ * the same commit interlocks with it; a stale core interlock would leave the window waiting for a core update
+ * that does not come.  Every window UPDATE goes through here, as every core one through nvdisp_core_update. */
 static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, void __iomem *win_ctrl, bool win_off,
 				      bool core_interlocked)
 {
 	struct nv_rs_kms_head_state *hs = &dev->heads[head];
 
 	/* stock divergence SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a surface comes or goes. */
-	/* Stock UpdateWindowC3: interlocked with itself, and with the core when this commit's
-	 * core UPDATE interlocks with it. */
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_SET_INTERLOCK_FLAGS,
 			core_interlocked ? 1U : 0U);
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_SET_WINDOW_INTERLOCK_FLAGS, 1U << head);
-	/* UPDATE is the trigger for this window, not the tearing selector; a 0 here asks for
-	 * no update at all, and nouveau always writes 1 | interlock (wndwc37e.c). */
+	/* RELEASE_ELV (bit 0), as every stock window update sets it (UpdateWindowC3 asserts it), tearing or not. */
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
 	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
 	/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
@@ -13523,6 +13524,22 @@ static u64 kms_lut_entry(u64 r, u64 g, u64 b)
 	return r | (g << 16) | (b << 32);
 }
 
+/* Entry `i` of the NV_RS_KMS_LUT_SIZE the hardware ramp has, from a DRM LUT of `len` entries.  The DRM
+ * documentation has drivers publish the largest size and resample smaller LUTs; stock 580 refuses them
+ * (stock divergence SD-17). */
+static struct drm_color_lut kms_lut_sample(const struct drm_color_lut *lut, u32 len, u32 i)
+{
+	u32 pos = i * (len - 1U), k = pos / (NV_RS_KMS_LUT_SIZE - 1U), rem = pos % (NV_RS_KMS_LUT_SIZE - 1U);
+	struct drm_color_lut e = lut[k];
+
+	if (rem != 0U) {
+		e.red = nv_rs_lut_lerp(e.red, lut[k + 1U].red, rem, NV_RS_KMS_LUT_SIZE);
+		e.green = nv_rs_lut_lerp(e.green, lut[k + 1U].green, rem, NV_RS_KMS_LUT_SIZE);
+		e.blue = nv_rs_lut_lerp(e.blue, lut[k + 1U].blue, rem, NV_RS_KMS_LUT_SIZE);
+	}
+	return e;
+}
+
 /* C97E+ SURFACE_ADDRESS_HI/LO of a vidmem LUT: ADDRESS_LO 31:4, TARGET 3:2 PHYSICAL_NVM, ENABLE. */
 static void kms_push_lut_address(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 hi_method,
 				 u32 lo_method, const struct nv_rs_kms_memory *mem, u32 off)
@@ -13646,22 +13663,23 @@ static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_he
 			u64 b = 0, o = 0;
 
 			if (de && i >= hdr && i < hdr + NV_RS_KMS_LUT_SIZE) {
-				const struct drm_color_lut *e = &de[i - hdr];
+				struct drm_color_lut e = kms_lut_sample(de, commit->degamma_len, i - hdr);
 
-				b = c37 ? kms_lut_entry(nv_rs_lut_unorm16_to_evo14(e->red),
-							nv_rs_lut_unorm16_to_evo14(e->green),
-							nv_rs_lut_unorm16_to_evo14(e->blue))
-					: kms_lut_entry(nv_rs_lut_unorm16_to_fp16(e->red),
-							nv_rs_lut_unorm16_to_fp16(e->green),
-							nv_rs_lut_unorm16_to_fp16(e->blue));
+				b = c37 ? kms_lut_entry(nv_rs_lut_unorm16_to_evo14(e.red),
+							nv_rs_lut_unorm16_to_evo14(e.green),
+							nv_rs_lut_unorm16_to_evo14(e.blue))
+					: kms_lut_entry(nv_rs_lut_unorm16_to_fp16(e.red),
+							nv_rs_lut_unorm16_to_fp16(e.green),
+							nv_rs_lut_unorm16_to_fp16(e.blue));
 			}
 			if (ga && i >= hdr && i <= hdr + NV_RS_KMS_LUT_SIZE) {
-				const struct drm_color_lut *e = &ga[min(i - hdr, NV_RS_KMS_LUT_SIZE - 1U)];
+				struct drm_color_lut e = kms_lut_sample(ga, commit->gamma_len,
+									min(i - hdr, NV_RS_KMS_LUT_SIZE - 1U));
 
-				o = c37 ? kms_lut_entry(nv_rs_lut_unorm16_to_evo14(e->red),
-							nv_rs_lut_unorm16_to_evo14(e->green),
-							nv_rs_lut_unorm16_to_evo14(e->blue))
-					: kms_lut_entry(e->red, e->green, e->blue);
+				o = c37 ? kms_lut_entry(nv_rs_lut_unorm16_to_evo14(e.red),
+							nv_rs_lut_unorm16_to_evo14(e.green),
+							nv_rs_lut_unorm16_to_evo14(e.blue))
+					: kms_lut_entry(e.red, e.green, e.blue);
 			}
 			kms_lut_store(mem, i * 8U, b);
 			kms_lut_store(mem, NVDISP_LUT_OUTPUT_OFF + i * 8U, o);
@@ -13671,10 +13689,12 @@ static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_he
 	if (commit->ctm) {
 		u32 x, y;
 
-		/* stock ctm_to_csc: the 3x3 CTM fills columns 0..2, the offset column is 0 */
+		/* stock ctm_to_csc: the 3x3 CTM fills columns 0..2, the offset column is 0.  C37E takes 19 bit
+		 * coefficients (below 4.0), later windows 21 bit ones (below 16.0). */
 		for (y = 0; y < 3U; y++) {
 			for (x = 0; x < 3U; x++)
-				hs->csc[y * 4U + x] = nv_rs_lut_ctm_to_csc(commit->ctm->matrix[y * 3U + x]);
+				hs->csc[y * 4U + x] = nv_rs_lut_ctm_to_csc(commit->ctm->matrix[y * 3U + x],
+							      c37 ? 19U : 21U);
 			hs->csc[y * 4U + 3U] = 0;
 		}
 	} else {
