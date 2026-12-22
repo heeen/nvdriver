@@ -17,9 +17,9 @@ void nv_rs_trace_kms_flip(u32 kind, u32 head, u64 a, u64 b, s32 status)
 }
 EXPORT_SYMBOL(nv_rs_trace_kms_flip);
 
-void nv_rs_trace_rm_op(u32 client, u32 escape, u32 id, u32 status, u64 dur_ns)
+void nv_rs_trace_rm_op(u32 client, u32 escape, u32 id, u32 status)
 {
-	trace_rm_op(client, escape, id, status, dur_ns);
+	trace_rm_op(client, escape, id, status);
 }
 EXPORT_SYMBOL(nv_rs_trace_rm_op);
 

@@ -12170,7 +12170,7 @@ copy_top:
         u32 id, st;
 
         if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st) && st != 0)
-            nv_rs_trace_rm_op(*(u32 *)top, request.command, id, st, 0);
+            nv_rs_trace_rm_op(*(u32 *)top, request.command, id, st);
     }
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */

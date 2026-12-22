@@ -101,26 +101,24 @@ TRACE_EVENT(kms_flip,
 		  __entry->a, __entry->b, __entry->status)
 );
 
-/* An RM operation that failed or took longer than NV_RS_TRACE_SLOW_RM_NS. */
+/* An RM_ALLOC or RM_CONTROL ioctl that ended with an RM error: id = class or command. */
 TRACE_EVENT(rm_op,
-	TP_PROTO(u32 client, u32 escape, u32 id, u32 status, u64 dur_ns),
-	TP_ARGS(client, escape, id, status, dur_ns),
+	TP_PROTO(u32 client, u32 escape, u32 id, u32 status),
+	TP_ARGS(client, escape, id, status),
 	TP_STRUCT__entry(
 		__field(u32, client)
 		__field(u32, escape)
 		__field(u32, id)
 		__field(u32, status)
-		__field(u64, dur_ns)
 	),
 	TP_fast_assign(
 		__entry->client = client;
 		__entry->escape = escape;
 		__entry->id = id;
 		__entry->status = status;
-		__entry->dur_ns = dur_ns;
 	),
-	TP_printk("client=0x%x escape=0x%x id=0x%x status=0x%x dur_ns=%llu", __entry->client,
-		  __entry->escape, __entry->id, __entry->status, __entry->dur_ns)
+	TP_printk("client=0x%x escape=0x%x id=0x%x status=0x%x", __entry->client,
+		  __entry->escape, __entry->id, __entry->status)
 );
 
 /* A reported failure (NV_RS_FAIL / NV_RS_CHECK / NV_RS_WAIT_TIMEOUT): where and the value. */
