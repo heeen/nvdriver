@@ -1239,7 +1239,11 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
     error = pm_runtime_resume_and_get(dev);
     if (error)
         goto out;
-    pci_dev_lock(pdev);
+    /* Not pci_dev_lock(): Linux 5.15 does not export it. */
+    if (!pci_dev_trylock(pdev)) {
+        error = -EBUSY;
+        goto out_put;
+    }
 #ifdef CONFIG_PCI_IOV
     /* The FLR would take the virtual functions down with it. */
     if (pci_num_vf(pdev) > 0 || nv_rs_sriov_teardown_pending(pdev))
@@ -1253,6 +1257,7 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
         nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true);
     }
     pci_dev_unlock(pdev);
+out_put:
     pm_runtime_put_noidle(dev);
 out:
     if (error)

@@ -38,7 +38,10 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *p) { (void)p; ret
 #define put_device(d) (--(d)->refs)
 #define dev_warn(d, ...) ((void)(d), (void)snprintf(NULL, 0, __VA_ARGS__))
 #define dev_info dev_warn
-static void pci_dev_lock(struct pci_dev *p) { assert(p->dev.pm && !p->dev.locked); p->dev.locked = true; }
+static bool lock_busy;
+static int pci_dev_trylock(struct pci_dev *p) {
+    assert(p->dev.pm && !p->dev.locked); p->dev.locked = !lock_busy; return !lock_busy;
+}
 static void pci_dev_unlock(struct pci_dev *p) { assert(p->dev.locked); p->dev.locked = false; }
 static bool nv_rs_has_retained(struct device *d) { assert(d->locked); return kept; }
 static int nv_rs_pci_flr_unbound(struct pci_dev *p) { assert(p->dev.locked); ++resets; return reset_error; }
@@ -63,6 +66,7 @@ int main(void) {
     assert(run(name, true, -EBUSY) == -EBUSY && !freed);
     assert(run(name, true, -ENOTTY) == -ENOTTY && resets == 1 && !freed);
     resume_error = -EINVAL; assert(run(name, true, 0) == -EINVAL && !resets && !freed); resume_error = 0;
+    lock_busy = true; assert(run(name, true, 0) == -EBUSY && !resets && !freed); lock_busy = false;
     vfs = 1; assert(run(name, true, 0) == -EBUSY && !resets && !freed); vfs = 0;
     sriov_pending = true; assert(run(name, true, 0) == -EBUSY && !resets && !freed); sriov_pending = false;
     assert(run(name, true, 0) == (ssize_t)strlen(name) && resets == 1 && freed);

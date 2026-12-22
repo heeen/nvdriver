@@ -438,19 +438,21 @@ Binding the connected function to `nvidia_rs` retries the drain during PCI probe
 
 ### `nvidia_rs` stays in use after `GSP-RM not confirmed stopped`
 
-When a teardown cannot prove that GSP-RM stopped, the driver keeps the memory the firmware may still write, logs `quarantined DMA context retaining N allocations`, and refuses to use the GPU again. The kept memory pins the module, so `rmmod nvidia_rs` says it is in use although nothing is. The driver can reset the GPU with a function-level reset (FLR) and then free the memory. It never does that by itself; as root, with nothing using the GPU:
+When a teardown cannot prove that GSP-RM stopped, the driver keeps the memory the firmware may still write, logs `quarantined DMA context retaining N allocations`, and refuses to use the GPU again. The kept memory pins the module, so `rmmod nvidia_rs` says it is in use although nothing is. The driver can reset the GPU with a function-level reset (FLR) and then free the memory. It never does that by itself. **Do not do this on a machine whose rules forbid GPU resets, such as geodd03 (AGENTS.md section 2).**
+
+First unload the display modules and unbind the GPU and the other functions of the card (audio, and on some cards USB and USB-C: `0000:01:00.1` to `.3`). The reset is only for function 0, but nobody has tested it with their drivers active, and the driver does not check this. As root, with nothing using the GPU:
 
 ```sh
 sudo rmmod nvidia_rs_drm nvidia_rs_modeset   # if loaded
-echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind
-echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/release_retained
-sudo rmmod nvidia_rs
+for f in /sys/bus/pci/devices/0000:01:00.[0-7]; do [ -e "$f/driver" ] && basename "$f" | sudo tee "$f/driver/unbind"; done
+ls -d /sys/bus/pci/devices/0000:01:00.*/driver   # must find nothing; otherwise stop here
 ```
 
-Before the `release_retained` line, also unbind the other functions of the card (audio, and on some cards USB and USB-C: `0000:01:00.1` to `.3`). The reset is only for function 0, but nobody has tested it with their drivers active. The driver does not check this:
+Then reset the GPU, which frees the memory, and unload the module:
 
 ```sh
-for f in /sys/bus/pci/devices/0000:01:00.[1-7]; do [ -e "$f/driver" ] && basename "$f" | sudo tee "$f/driver/unbind"; done
+echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/release_retained
+sudo rmmod nvidia_rs
 ```
 
 Afterwards, `echo 0000:01:00.1 | sudo tee /sys/bus/pci/drivers_probe` binds a function again.
@@ -459,8 +461,8 @@ Then load the module again; until it is reloaded it keeps refusing this GPU. Whe
 
 | Error | Meaning |
 |---|---|
-| `EBUSY` | The GPU still has a driver, or virtual functions that are enabled or being removed. Not reset. |
-| `ENOENT` | Nothing is kept for this GPU; something else holds the module. Not reset. |
+| `EBUSY` | The GPU still has a driver, virtual functions that are enabled or being removed, or another PCI operation is under way (try again). Not reset. |
+| `ENOENT` | Nothing that this switch can free is kept for this GPU. Something else holds the module, for example a buffer whose PCI lease could not be released (`PCIe DMA quiesce failed, keeping PCI lease` in the kernel log), which this switch neither resets nor frees. Not reset. |
 | `EOPNOTSUPP` | No FLR, a GPU from before Turing or from Hopper on, or a GPU in D3hot that loses its config space on the way out. Not reset. |
 | `ENODEV` | No PCI device with this address, or its registers read all ones (before or after the reset). |
 | `EIO` | Config space does not answer (before or after the reset), or WPR2 or the GSP core say after the reset that the firmware may still run. |
@@ -468,7 +470,7 @@ Then load the module again; until it is reloaded it keeps refusing this GPU. Whe
 | `ETIMEDOUT` | After the reset a PCIe transaction stayed pending, the GSP falcon did not halt, or the GPU's own boot did not finish. |
 | others, such as `ENOMEM` | The GPU could not be woken, enabled or mapped, or the IOMMU refused the reset. |
 
-A second write tries again, with another reset if the first got that far. If it keeps failing, only a reboot helps. If a teardown worker gives up more memory later, the module is in use again: write once more, which resets the GPU once more. A clear WPR2 after the reset proves the reset only if WPR2 was set before it; otherwise it is a consistency check (`docs/STOCK_DIVERGENCES.md`, SD-49). Do not use this on a machine whose rules forbid GPU resets (AGENTS.md section 2).
+A second write tries again, with another reset if the first got that far. If it keeps failing, only a reboot helps. If a teardown worker gives up more memory later, the module is in use again: write once more, which resets the GPU once more. A clear WPR2 after the reset proves the reset only if WPR2 was set before it; otherwise it is a consistency check (`docs/STOCK_DIVERGENCES.md`, SD-49).
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

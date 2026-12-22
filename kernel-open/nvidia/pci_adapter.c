@@ -1717,7 +1717,7 @@ static void nv_rs_pci_finish_witness(struct pci_dev *pdev, void __iomem *scratch
  * set before it; otherwise it is a consistency check, because the registers may have read the same before. The config
  * checks alone prove nothing: they held before the reset too, and firmware that survived would write to its old
  * addresses as soon as the next driver turns mastering on. FLR only: pci_reset_function() may fall back to a bus
- * reset. The caller holds pci_dev_lock() and keeps the function runtime-resumed. */
+ * reset. The caller holds the device lock (pci_dev_trylock()) and keeps the function runtime-resumed. */
 int nv_rs_pci_flr_unbound(struct pci_dev *pdev)
 {
     void __iomem *bar0, *scratch;
