@@ -215,3 +215,38 @@ static int assigned_in_condition(wait_queue_head_t *wq, bool cond)
 		return -EIO;
 	return 0;
 }
+
+/* Two unrelated guards: the report is compiled without the timeout and the timeout without the report. */
+int unrelated_guards(void)
+{
+#if defined(A)
+	pr_warn("enabled\n");
+#else
+	;
+#endif
+#if defined(B)
+	return -ETIMEDOUT; /* expect R1 */
+#else
+	return 0;
+#endif
+}
+
+int spliced_comment(void)
+{
+	if (!wait_event_timeout(wq, ready, HZ)) { /* expect R1 */ // note \
+		pr_warn("expired");
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+int bypassable_report(int debug)
+{
+	long ret;
+
+	if (!(ret = wait_event_timeout(wq, ready, HZ)) && debug)
+		pr_warn("expired\n");
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
