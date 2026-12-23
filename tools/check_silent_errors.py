@@ -58,6 +58,7 @@ GUARD_RE = re.compile(
     r"#\s*(ifdef|ifndef)\s+([A-Za-z_]\w*)"
     r"|#\s*if\s+(!\s*)?defined\s*\(?\s*([A-Za-z_]\w*)\s*\)?\s*$")
 STATUS_NAME_RE = re.compile(r"(?:\w*_status|kms_rm_\w*|nv_rs_rmapi_\w*|\w*_rm_control|\w*_rm_free\w*)")
+MAX_NESTED = 256  # refuse a file whose #if nesting needs more variants than this (the tree's largest needs 16)
 FULL_PRODUCT = 64  # scan every combination of #if arms of a file that has at most this many
 SILENT_OK_RE = re.compile(r"silent-ok:(.*?)(?:\*/|$)", re.M)
 
@@ -149,6 +150,9 @@ def scan_configs(src):
     widest = collections.defaultdict(lambda: 1)
     for g in branched.values():
         widest[g["depth"]] = max(widest[g["depth"]], g["branches"])
+    nested = math.prod(widest.values()) << len(macros)
+    if nested > MAX_NESTED:
+        raise ParseError(f"#if nesting needs {nested} variants, more than {MAX_NESTED}")
     configs = []
 
     def add(pick, pol):

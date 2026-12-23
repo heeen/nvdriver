@@ -85,6 +85,14 @@ class CliTests(unittest.TestCase):
             self.assertEqual(warned.returncode, 0)
             self.assertIn("not checked", warned.stderr)
 
+    def test_too_deep_nesting_is_parse_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            deep = pathlib.Path(d) / "deep.c"
+            deep.write_text("".join(f"#if defined(M{i})\n" for i in range(24)) + "#else\n#endif\n" * 24)
+            r = run(str(deep))
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn("#if nesting needs", r.stderr)
+
     def test_one_macro_at_two_depths_parses(self):
         with tempfile.TemporaryDirectory() as d:
             src = pathlib.Path(d) / "two_depths.c"
