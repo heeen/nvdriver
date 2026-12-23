@@ -1388,6 +1388,9 @@ pub(crate) struct Ga10xGsp {
     /// `KernelGsp::bFatalError` (`PMU_HALTED`, `FORCED_DRIVER_SHUTDOWN`, too many RPC timeouts): no RPC is sent any more
     /// (`_kgspRpcSanityCheck` returns `NV_ERR_RESET_REQUIRED`).
     pub fatal: bool,
+    /// An RPC timed out and none was answered since: GSP-RM may be stuck, and a further RPC would wait up to
+    /// `RPC_TIMEOUT_MS` again. Other errors say nothing about it ([`Self::note_rpc_outcome`]).
+    pub rpc_timed_out: bool,
     /// The recovery state `RECOVERY_ACTION` sets (`_kgspRpcGspEventRecoveryAction`), by the member name the release
     /// gives the type: GPU_DRAIN_P2P, then GPU_REBOOT (580.178.04) / GPU_BUS_RESET (615.71.09+), SYS_REBOOT
     /// (580.178.04) / SYS_OS_REBOOT, SYS_SYSTEM_REBOOT (615.71.09+); and the number of REFRESH requests.
@@ -4302,6 +4305,15 @@ impl Ga10xGsp {
         drained
     }
 
+    /// Keeps [`Self::rpc_timed_out`]: a timeout sets it, a reply clears it, another error leaves it.
+    fn note_rpc_outcome(&mut self, error: Option<i32>) {
+        match error {
+            None => self.rpc_timed_out = false,
+            Some(ETIMEDOUT) => self.rpc_timed_out = true,
+            Some(_) => {}
+        }
+    }
+
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).
     #[inline(never)]
     pub fn rpc(&mut self, function: u32, tx: &[u8], rx: &mut [u8]) -> Result<(u32, usize), i32> {
@@ -4315,8 +4327,12 @@ impl Ga10xGsp {
         }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, tx, seq)?;
+        if let Err(e) = self.push(function, tx, seq) {
+            self.note_rpc_outcome(Some(e));
+            return Err(e); // no `flush_async`: it would wait for room once more
+        }
         let r = self.wait(function, seq, rx, RPC_TIMEOUT_MS);
+        self.note_rpc_outcome(r.as_ref().err().copied());
         self.flush_async();
         r
     }
@@ -4363,6 +4379,7 @@ impl Ga10xGsp {
                     .map_err(|e| (e, true)),
             }
         };
+        self.note_rpc_outcome(r.as_ref().err().map(|e| e.0));
         // an `ECC_NOTIFIER_WRITE_ACK` a record read during the wait raised (`_issueRpcAsync` from the handler)
         self.flush_async();
         r
@@ -7570,6 +7587,15 @@ pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10x
 
 #[cfg(test)]
 impl Ga10xGsp {
+    pub(crate) fn set_test_boot42(&mut self, boot42: u32) {
+        self.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot42, boot42);
+    }
+
+    /// A full command queue: the next RPC waits for room and times out.
+    pub(crate) fn set_test_cmdq_full(&mut self, full: bool) {
+        self.shm_wr32(self.queues.cmdq_read_ptr(), u32::from(full)).unwrap();
+    }
+
     /// Number of CMDQ pages written since test transport initialization.
     pub(crate) fn test_cmdq_writes(&self) -> u32 {
         self.shm_rd32(self.queues.cmdq_write_ptr())
