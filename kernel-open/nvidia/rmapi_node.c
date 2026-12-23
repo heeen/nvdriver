@@ -8581,11 +8581,13 @@ EXPORT_SYMBOL(nv_rs_rmapi_register_kms_pages);
 int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
-                                     u64 *out_pin_token);
+                                     u64 *out_pin_token,
+                                     bool allow_uncached, u8 *out_cache);
 int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
-                                     u64 *out_pin_token)
+                                     u64 *out_pin_token,
+                                     bool allow_uncached, u8 *out_cache)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct page **pages;
@@ -8610,10 +8612,15 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
         ret = -ENOENT;
         goto out_unlock;
     }
-    if (alloc->external_dma || alloc->coherent_cpu || alloc->kernel_uc || !alloc->writable) {
+    /* An uncached kernel mapping is only consistent when the linear map itself was made
+     * uncached; pinned user pages keep a cached linear map whatever their user mappings are. */
+    if (alloc->external_dma || alloc->coherent_cpu || !alloc->writable ||
+        (alloc->kernel_uc && (!allow_uncached || alloc->user_pinned))) {
         ret = -EOPNOTSUPP;
         goto out_unlock;
     }
+    if (out_cache)
+        *out_cache = alloc->kernel_wc ? 2 : alloc->kernel_uc;
     if (alloc->count < (u64)nr_pages) {
         ret = -EINVAL;
         goto out_unlock;
@@ -10849,6 +10856,21 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 {
     return nv_rs_rmapi_fd_owner(descriptor, true);
+}
+
+/* Owner token of a retained `/dev/nvidiactl` export file, or 0 when `filp` is not one.
+ * The caller already holds a reference, so this does not fget. */
+u64 nv_rs_rmapi_os_file_owner(struct file *filp);
+u64 nv_rs_rmapi_os_file_owner(struct file *filp)
+{
+    struct nv_rs_rmapi_file *context;
+
+    if (!filp)
+        return 0;
+    context = filp->private_data;
+    if (filp->f_op == &nv_rs_rmapi_operations && context && context->gpu < 0)
+        return context->owner;
+    return 0;
 }
 
 /* The init-namespace TGID `pid` as the calling task's PID namespace sees it

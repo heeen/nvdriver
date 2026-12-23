@@ -7,11 +7,14 @@ Verifies 100% binary ABI parity across three boundaries:
    - Compiles two independent C probes with `gcc` against kernel UAPI `<drm/drm.h>`:
      one including stock `nvidia-drm-ioctl.h` (`-DNV_LINUX`) and one compiling
      the exact UAPI block extracted from `kernel-open/nvidia-drm/nvidia_rs_drm.c`.
-   - Verifies all 24 `DRM_IOCTL_NVIDIA_*` ioctls (command indices `0x00`..`0x18`,
+   - Verifies all 24 stock `DRM_IOCTL_NVIDIA_*` ioctls (command indices `0x00`..`0x18`,
      encoded `unsigned long` `_IO`/`_IOW`/`_IOWR` ioctl numbers, `sizeof`,
      `_Alignof`, and `offsetof` + field `sizeof` for every field of every struct,
      including nested helper structs and shared constants/enums), plus completeness
      against stock headers and `nv_rs_drm_ioctls[]` registration.
+   - The stock probe stays limited to 580. The RS probe also covers the 620
+     additions `0x1d` and `0x1e`, whose command indices, ioctl numbers and
+     binary layouts are checked against the 620 `nv_drm_common_ioctl.h`.
 2. `kernel-open/nvidia-modeset/nv_rs_kms_abi.h` vs stock
    `/usr/src/nvidia-580.178.04/nvidia-modeset/nvkms-ioctl.h`:
    - Verifies `NV_RS_NVKMS_IOCTL_MAGIC == NVKMS_IOCTL_MAGIC`,
@@ -45,6 +48,23 @@ STOCK_NVIDIA_SRC = Path(os.environ.get("STOCK_NVIDIA_SRC", "/usr/src/nvidia-580.
 STOCK_DRM_IOCTL_H = STOCK_NVIDIA_SRC / "nvidia-drm" / "nvidia-drm-ioctl.h"
 STOCK_NVKMS_IOCTL_H = STOCK_NVIDIA_SRC / "nvidia-modeset" / "nvkms-ioctl.h"
 STOCK_COMMON_INC = STOCK_NVIDIA_SRC / "common" / "inc"
+
+
+def stock_620_drm_ioctl_h() -> Path | None:
+    """620 DRM UAPI header used as the independent layout oracle for the 620 additions."""
+    env = os.environ.get("STOCK_620_DRM_IOCTL_H")
+    candidates = (
+        (Path(env),)
+        if env
+        else (
+            Path("/usr/src/nvidia-620.85.02/nvidia-drm/nv_drm_common_ioctl.h"),
+            Path("/usr/src/nvidia-620.73.04/nvidia-drm/nv_drm_common_ioctl.h"),
+        )
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 RS_DRM_C = ROOT / "kernel-open" / "nvidia-drm" / "nvidia_rs_drm.c"
 RS_KMS_ABI_H = ROOT / "kernel-open" / "nvidia-modeset" / "nv_rs_kms_abi.h"
@@ -217,11 +237,24 @@ DRM_IOCTL_SPECS: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
     ),
 )
 
-# 620 additions registered by nvidia_rs_drm.c but absent from the stock 580 header, checked against
-# nvidia_rs_drm.c only. Empty until nvidia_rs_drm.c implements one (0x1d SEMSURF_EXPORT_TO_SYNCOBJ_POINT and
-# 0x1e SYNCOBJ_GET_SYNCFD come with the 620 explicit-sync change); decode_nv_drm.py names the others from
-# the stock 620 header when it is installed.
-DRM_IOCTL_SPECS_620: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = ()
+# 620 additions registered by nvidia_rs_drm.c but absent from the stock 580 header.
+# The stock probe stays 580-only; these entries are checked against the 620 header
+# (0x19..0x1c, the ROI CRC ioctls, are not implemented).
+DRM_IOCTL_SPECS_620: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
+    (
+        "SEMSURF_EXPORT_TO_SYNCOBJ_POINT",
+        0x1D,
+        "drm_nvidia_semsurf_export_to_syncobj_point_params",
+        ("fence_context_handle", "syncobj_handle", "wait_value", "syncobj_point"),
+    ),
+    (
+        "SYNCOBJ_GET_SYNCFD",
+        0x1E,
+        "drm_nvidia_syncobj_get_syncfd_params",
+        ("syncobj_handle", "fd", "syncobj_point"),
+    ),
+)
+
 
 DRM_HELPER_STRUCTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("drm_nvidia_crtc_crc32", ("value", "supported", "__pad0", "__pad1")),
@@ -549,7 +582,8 @@ def verify_drm_ioctl_abi() -> dict:
         '#include "nvidia-drm-ioctl.h"\n\n'
         + probe_body
     )
-    rs_probe_src = rs_drm_probe_source()
+    rs_specs = DRM_IOCTL_SPECS + DRM_IOCTL_SPECS_620
+    rs_probe_src = rs_drm_probe_source(rs_specs)
 
     stock_data = compile_and_run_c(
         stock_probe_src,
@@ -623,6 +657,82 @@ def verify_drm_ioctl_abi() -> dict:
                 "diffs": entry_diffs,
             }
         )
+
+    stock_620_h = stock_620_drm_ioctl_h()
+    if stock_620_h is None:
+        diffs.append({"check": "stock_620_drm_ioctl_h", "missing": True})
+    else:
+        stock_620_src = (
+            "#include <stdio.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stddef.h>\n"
+            f'#include "{stock_620_h.resolve()}"\n\n'
+            + build_drm_probe_body(DRM_IOCTL_SPECS_620)
+        )
+        stock_620_data = compile_and_run_c(
+            stock_620_src,
+            [f"-I{stock_620_h.parent}"],
+            "stock_620_drm_ioctl",
+        )
+        for suffix, expected_idx, struct_name, fields in DRM_IOCTL_SPECS_620:
+            s_entry = stock_620_data["ioctls"][suffix]
+            r_entry = rs_data["ioctls"][suffix]
+            entry_diffs = []
+            if r_entry["cmd_index"] != expected_idx or s_entry["cmd_index"] != expected_idx:
+                entry_diffs.append(
+                    {
+                        "item": f"DRM_NVIDIA_{suffix}.cmd_index",
+                        "expected": expected_idx,
+                        "stock_620": s_entry["cmd_index"],
+                        "rs": r_entry["cmd_index"],
+                    }
+                )
+            if s_entry["ioctl_nr"] != r_entry["ioctl_nr"]:
+                entry_diffs.append(
+                    {
+                        "item": f"DRM_IOCTL_NVIDIA_{suffix}.ioctl_nr",
+                        "stock_620": hex(s_entry["ioctl_nr"]),
+                        "rs": hex(r_entry["ioctl_nr"]),
+                    }
+                )
+            if s_entry["struct_size"] != r_entry["struct_size"]:
+                entry_diffs.append(
+                    {
+                        "item": f"sizeof(struct {struct_name})",
+                        "stock_620": s_entry["struct_size"],
+                        "rs": r_entry["struct_size"],
+                    }
+                )
+            if s_entry["struct_align"] != r_entry["struct_align"]:
+                entry_diffs.append(
+                    {
+                        "item": f"_Alignof(struct {struct_name})",
+                        "stock_620": s_entry["struct_align"],
+                        "rs": r_entry["struct_align"],
+                    }
+                )
+            for field in fields:
+                if s_entry["fields"][field] != r_entry["fields"][field]:
+                    entry_diffs.append(
+                        {
+                            "item": f"struct {struct_name}.{field}",
+                            "stock_620": s_entry["fields"][field],
+                            "rs": r_entry["fields"][field],
+                        }
+                    )
+            diffs.extend(entry_diffs)
+            ioctl_results.append(
+                {
+                    "name": f"DRM_IOCTL_NVIDIA_{suffix}",
+                    "cmd_index": r_entry["cmd_index"],
+                    "ioctl_nr": r_entry["ioctl_nr"],
+                    "struct_name": struct_name,
+                    "struct_size": r_entry["struct_size"],
+                    "field_count": len(fields),
+                    "passed": len(entry_diffs) == 0,
+                    "diffs": entry_diffs,
+                }
+            )
 
     helper_results: list[dict] = []
     for struct_name, fields in DRM_HELPER_STRUCTS:

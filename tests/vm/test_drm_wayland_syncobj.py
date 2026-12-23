@@ -461,6 +461,7 @@ int main(void) {
                 extract_function(source, "static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_sem("),
                 extract_function(source, "static void nv_rs_prime_poll_work("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_prime_fence("),
+                extract_function(source, "static bool nv_rs_gem_is_semsurf_ctx("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wcb_if_queued("),
@@ -1352,6 +1353,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_force_complete("),
                 extract_function(source, "static void nv_rs_semsurf_timeout_work("),
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
+                extract_function(source, "static bool nv_rs_gem_is_semsurf_ctx("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wcb_if_queued("),
@@ -2133,6 +2135,85 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_export_to_syncobj_point_checks_the_context_type_first(self) -> None:
+        """Stock 620 nv_drm_semsurf_export_to_syncobj_point_ioctl: a GEM object that is no semsurf
+        context is -EINVAL, also when the syncobj handle is bad (-ENOENT)."""
+        source = DRM_SOURCE.read_text(encoding="utf-8")
+        harness = (
+            r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint32_t u32; typedef uint64_t u64;
+#define IS_ERR(p) ((intptr_t)(p) < 0 && (intptr_t)(p) > -4096)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+enum { NV_RS_GEM_DUMB, NV_RS_GEM_FENCE_CTX };
+struct drm_gem_object { int refs; };
+struct nv_rs_gem_object { struct drm_gem_object base; int kind; void *semsurf; };
+#define to_nv_gem(o) ((struct nv_rs_gem_object *)(o))
+struct drm_device { int d; };
+struct drm_file { struct drm_gem_object *gem; struct drm_syncobj *syncobj; };
+struct drm_syncobj { int refs, points; };
+struct dma_fence_chain { int c; };
+struct dma_fence { int refs; };
+struct drm_nvidia_semsurf_export_to_syncobj_point_params {
+    u32 fence_context_handle, syncobj_handle; u64 wait_value, syncobj_point;
+};
+static int entered, chains;
+static struct dma_fence fence;
+static bool drm_dev_enter(struct drm_device *d, int *idx) { (void)d; *idx = 0; entered++; return true; }
+static void drm_dev_exit(int idx) { (void)idx; entered--; }
+static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *f, u32 h) {
+    (void)h; if (f->gem) f->gem->refs++; return f->gem;
+}
+static void drm_gem_object_put(struct drm_gem_object *o) { o->refs--; }
+static struct drm_syncobj *drm_syncobj_find(struct drm_file *f, u32 h) {
+    (void)h; if (f->syncobj) f->syncobj->refs++; return f->syncobj;
+}
+static void drm_syncobj_put(struct drm_syncobj *s) { s->refs--; }
+static struct dma_fence_chain *dma_fence_chain_alloc(void) { chains++; return malloc(sizeof(struct dma_fence_chain)); }
+static void dma_fence_chain_free(struct dma_fence_chain *c) { chains--; free(c); }
+static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *g, u64 v, u32 ms) {
+    (void)g; (void)v; (void)ms; fence.refs++; return &fence;
+}
+static void dma_fence_put(struct dma_fence *f) { f->refs--; }
+static void drm_syncobj_add_point(struct drm_syncobj *s, struct dma_fence_chain *c, struct dma_fence *f, u64 p) {
+    (void)f; (void)p; s->points++; dma_fence_chain_free(c);
+}
+"""
+            + extract_function(source, "static bool nv_rs_gem_is_semsurf_ctx(")
+            + extract_function(source, "static int nv_rs_ioctl_semsurf_export_to_syncobj_point(")
+            + r"""
+int main(void) {
+    struct nv_rs_gem_object gem = { .kind = NV_RS_GEM_DUMB, .semsurf = &gem };
+    struct drm_syncobj syncobj = { 0 };
+    struct drm_nvidia_semsurf_export_to_syncobj_point_params p = { 1, 2, 3, 4 };
+    struct drm_file f = { 0 };
+    struct drm_device dev = { 0 };
+#define EXPORT() nv_rs_ioctl_semsurf_export_to_syncobj_point(&dev, &p, &f)
+    assert(EXPORT() == -EINVAL);          /* no such GEM handle */
+    f.gem = &gem.base;
+    assert(EXPORT() == -EINVAL);          /* not a fence context, no such syncobj */
+    gem.kind = NV_RS_GEM_FENCE_CTX;
+    gem.semsurf = NULL;
+    assert(EXPORT() == -EINVAL);
+    gem.semsurf = &gem;
+    assert(EXPORT() == -ENOENT);          /* only the syncobj is missing */
+    f.syncobj = &syncobj;
+    assert(EXPORT() == 0 && syncobj.points == 1);
+    assert(!entered && !chains && !gem.base.refs && !syncobj.refs && !fence.refs);
+    return 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "t"
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                           input=harness, text=True, check=True)
+            subprocess.run([str(exe)], check=True, timeout=30)
+
     def test_semsurf_lock_decoupled_fast_path_invariants(self) -> None:
         """Verify 0x00da hot paths bypass global RM locks (NO_API_LOCK|NO_GPUS_LOCK) and drain safely on teardown."""
         root = DRM_SOURCE.parents[2]
@@ -2264,6 +2345,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
+                extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
                 extract_function(source, "static int kms_scanout_refuse_locked("),
                 extract_function(source, "static int kms_prepare_scanout("),
@@ -2340,6 +2422,8 @@ static inline void mutex_init(struct mutex *m) { m->locked = 0; m->lock_count = 
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
 static inline void mutex_lock(struct mutex *m) { m->locked++; m->lock_count++; }
 static inline void mutex_unlock(struct mutex *m) { m->locked--; }
+#define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 
 struct ida { uint64_t bits[1024]; };
 static int live_ida_slots = 0;
@@ -2389,7 +2473,7 @@ struct nv_rs_kms_bar1_revoker {
 };
 struct nv_rs_kms_memory {
     u64 handle_id; u64 size; u32 page_count;
-    u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout;
+    u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout; u8 kernel_cache;
     u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_zap_done;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
@@ -2397,6 +2481,8 @@ struct nv_rs_kms_memory {
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
     struct page **pages; void *kmap_addr; u64 sysmem_pin_token; u32 refcount;
 };
+struct sg_table { int dummy; };
+struct device { int dummy; };
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
@@ -2404,9 +2490,9 @@ struct nv_rs_kms_mem_entry {
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
     bool exported;
-    void *sysmem_dma_sgt;
-    void *sysmem_dma_dev;
     bool disowned;
     bool dma_unconfirmed;
     bool rm_pending;
@@ -2446,6 +2532,14 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     }
     return 1;
 }
+struct file { int dummy; };
+static int nv_rs_modeset_import_rm_file(u32 h_client, struct file *filp, u32 h_parent,
+                                        u32 *h_object) {
+    (void)h_client; (void)filp; (void)h_parent; (void)h_object;
+    if (fail_import_ctrl) return -22;
+    live_mem_handles++;
+    return 0;
+}
 static int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out) {
     (void)h_client; (void)h_memory;
@@ -2459,8 +2553,11 @@ static int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
 static int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
-                                                 u64 *out_size, u64 *out_token) {
+                                                 u64 *out_size, u64 *out_token,
+                                                 u8 allow_uncached, u8 *out_cache) {
     (void)h_client; (void)h_mem; (void)out_pages; (void)out_cnt; (void)out_size; (void)out_token;
+    (void)allow_uncached;
+    if (out_cache) *out_cache = 0;
     return fail_sysmem_rc;
 }
 static void nv_rs_rmapi_os_release_kms_pages(u64 token) { (void)token; }

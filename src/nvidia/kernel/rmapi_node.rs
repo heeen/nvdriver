@@ -546,6 +546,8 @@ unsafe extern "C" {
         out_pages: *mut *mut core::ffi::c_void,
         out_page_count: *mut u32,
         out_pin_token: *mut u64,
+        allow_uncached: bool,
+        out_cache: *mut u8,
     ) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_acpi_nvpcf_present() -> bool;
@@ -557,6 +559,8 @@ unsafe extern "C" {
         out_buf: *mut u8,
         inout_len: *mut u16,
     ) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_file_owner(filp: *mut core::ffi::c_void) -> u64;
 }
 
 /// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
@@ -8712,6 +8716,49 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
     }
 }
 
+/// Imports export slot 0 of a retained `/dev/nvidiactl` file into modeset client `h_client`.
+/// `h_object` is the requested handle (0 lets RM pick) and is updated on success.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn import_modeset_rm_file(
+    h_client: u32,
+    filp: *mut core::ffi::c_void,
+    h_parent: u32,
+    h_object: &mut u32,
+) -> i32 {
+    // SAFETY: caller holds `nv_rs_rm_api_lock` then `nv_rs_rmapi_lock`; `filp` is a
+    // retained `/dev/nvidiactl` file whose owner token C resolves without `fget`.
+    unsafe {
+        if h_client == 0 || filp.is_null() || h_parent == 0 {
+            return -22; // -EINVAL
+        }
+        let fd_owner = nv_rs_rmapi_os_file_owner(filp);
+        if fd_owner == 0 {
+            return -22; // -EINVAL
+        }
+        let Some(node) = live_rmapi_node_mut() else {
+            return -19; // -ENODEV
+        };
+        let caller = Caller {
+            owner: nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let st = node.import_object_from_export_owner(
+            &caller, fd_owner, h_client, h_parent, h_object,
+        );
+        if st == nv_rs_core::rmapi::status::OK {
+            0
+        } else {
+            -22 // -EINVAL
+        }
+    }
+}
+
 /// Resolves a client-owned RM video memory object (`0x0040` / `0x00003d06` imported FD)
 /// into its VRAM offset, BAR1 physical address, size, and `pte_kind` so `nvidia_rs_modeset.ko`
 /// can bind host-side `NV01_CONTEXT_DMA` descriptors for Ada/Ampere scanout.
@@ -8788,7 +8835,10 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
     out_page_count: *mut u32,
     out_size: *mut u64,
     out_pin_token: *mut u64,
+    allow_uncached: bool,
+    out_cache: *mut u8,
 ) -> i32 {
+    // SAFETY: caller holds nv_rs_rmapi_lock; out pointers were checked non-null.
     unsafe {
         if out_pages.is_null()
             || out_page_count.is_null()
@@ -8832,6 +8882,8 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
             out_pages,
             out_page_count,
             out_pin_token,
+            allow_uncached,
+            out_cache,
         );
         if rc == 0 {
             *out_size = bytes;

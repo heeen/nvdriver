@@ -197,6 +197,7 @@ struct nv_rs_kms_memory {
 	/* Vidmem of an in-kernel DRM client (fbdev): it may hold a kernel BAR1 vmap, so the
 	 * runtime BAR1 revoke keeps its mapping; GPU removal unplugs the client first. */
 	u8  kernel_map;
+	u8  kernel_cache;	/* sysmem kernel linear map: 0 write-back, 1 uncached, 2 write-combined */
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;
