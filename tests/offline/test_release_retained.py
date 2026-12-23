@@ -28,9 +28,9 @@ static struct device *bus_find_device_by_name(int *bus, struct device *start, co
     ++gpu.dev.refs; return &gpu.dev;
 }
 #define to_pci_dev(d) ((struct pci_dev *)(d))
-static int resume_error, vfs;
+static int resume_error, resumes, vfs;
 static bool sriov_pending;
-static int pm_runtime_resume_and_get(struct device *d) { if (!resume_error) ++d->pm; return resume_error; }
+static int pm_runtime_resume_and_get(struct device *d) { ++resumes; if (!resume_error) ++d->pm; return resume_error; }
 static int pci_num_vf(struct pci_dev *p) { (void)p; return vfs; }
 static bool nv_rs_sriov_teardown_pending(const struct pci_dev *p) { (void)p; return sriov_pending; }
 #define CONFIG_PCI_IOV 1
@@ -43,7 +43,8 @@ static int pci_dev_trylock(struct pci_dev *p) {
     assert(p->dev.pm && !p->dev.locked); p->dev.locked = !lock_busy; return !lock_busy;
 }
 static void pci_dev_unlock(struct pci_dev *p) { assert(p->dev.locked); p->dev.locked = false; }
-static bool nv_rs_has_retained(struct device *d) { assert(d->locked); return kept; }
+static bool gone_before_lock;
+static bool nv_rs_has_retained(struct device *d) { return kept && !(d->locked && gone_before_lock); }
 static int nv_rs_pci_flr_unbound(struct pci_dev *p) { assert(p->dev.locked); ++resets; return reset_error; }
 static unsigned int nv_rs_free_retained(struct device *d) {
     assert(d->locked && resets && !reset_error && quiesced); freed = true; return 3;
@@ -65,7 +66,9 @@ static ssize_t run(const char *name, bool has, int error) {
 int main(void) {
     const char *name = "0000:01:00.0\n";
     assert(run("0000:02:00.0\n", true, 0) == -ENODEV && !resets && !freed);
-    assert(run(name, false, 0) == -ENOENT && !resets && !freed);
+    /* a function nothing was kept for is not even woken; the answer under the device lock is the one that counts */
+    assert(run(name, false, 0) == -ENOENT && !resumes && !resets && !freed);
+    gone_before_lock = true; assert(run(name, true, 0) == -ENOENT && resumes == 1 && !resets && !freed); gone_before_lock = false;
     assert(run(name, true, -EBUSY) == -EBUSY && !freed);
     assert(run(name, true, -ENOTTY) == -ENOTTY && resets == 1 && !freed);
     resume_error = -EINVAL; assert(run(name, true, 0) == -EINVAL && !resets && !freed); resume_error = 0;

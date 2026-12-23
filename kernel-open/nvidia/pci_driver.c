@@ -1235,6 +1235,12 @@ static ssize_t release_retained_store(struct device_driver *driver, const char *
     if (!dev)
         return -ENODEV;
     pdev = to_pci_dev(dev);
+    /* Any PCI function can be named here: one that nothing was kept for, or another driver's, is not even woken.
+     * Asked again under the device lock. */
+    if (!nv_rs_has_retained(dev)) {
+        error = -ENOENT;
+        goto out;
+    }
     /* With an upstream bridge that may sleep, nothing read from the GPU could be trusted. */
     error = pm_runtime_resume_and_get(dev);
     if (error)
