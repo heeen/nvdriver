@@ -210,6 +210,41 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
+### SD-24: the Turing membar WAR is set on every client TLB invalidate, not only on downgrades
+- **Stock:** `kgmmuInvalidateTlb_GM107` (`kern_gmmu_gm107.c:230-235`, 620.85.02) calls
+  `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop). On Turing
+  (`kern_gmmu_tu102.c:181-182`) that sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in `MMU_INVALIDATE`. On Ampere and
+  later the callback does nothing.
+- **nvdriver:** `Ga10xMem::tlb_invalidate` sets both bits on every Turing client invalidate (`0x8000_00c1`, or
+  `0x8000_00c3` for all PDBs). Its callers do not say whether the change was a downgrade. Before this entry, both
+  bits were missing on every invalidate.
+- **Why:** without the barrier, an engine write already translated through a dropped entry can land after the pages
+  go back to the kernel. That is the leading suspect for the 2026-12-17 memory corruption, which showed
+  up once the PAT pool no longer held freed WC/UC pages back. Setting the bits on upgrades too costs a little
+  latency and is never wrong.
+- **Stock's likely reason:** guess: it skips the system membar on upgrades because nothing in flight can be using a mapping
+  that does not exist yet.
+- **Suspect it when:** map-heavy workloads (UVM, many small allocations) have noticeably higher latency on Turing
+  than stock. The fix is to pass a downgrade flag from the unmap callers.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`VfTlbInvalidate::MEMBAR_WAR`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`tlb_invalidate`).
+- **Status:** open.
+
+### SD-25: GPU-cacheable sysmem frees evict the L2 only on Turing, Ampere, Ada and GB20x
+- **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
+  before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
+  `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
+  Hopper and later use `kmemsysCacheOp_GH100`.
+- **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
+  its own sequence (`gb20x_evict_sysmem`, #1835). Hopper (GH100) and the native pre-GSP families still do nothing
+  there. Before these, no family did anything (the hook only counted).
+- **Why:** the GH100 sequence and the native families' register access were not derived for this change.
+- **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or pre-Turing GPUs.
+- **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
+  (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
+- **Status:** open (Turing, Ampere, Ada and GB20x closed).
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
