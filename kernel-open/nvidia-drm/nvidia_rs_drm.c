@@ -4491,6 +4491,9 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
+	struct nv_rs_gem_object *nv_gem;
+	bool no_scanout;
+	int idx;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
@@ -4504,8 +4507,11 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 	/* Stock refuses every sysmem fb here (pSurface NULL); we only refuse sysmem whose
 	 * ContextDma failed (stock divergence SD-23). */
-	if (to_nv_fb(new_state->fb)->nv_gem && to_nv_fb(new_state->fb)->nv_gem->kms_mem &&
-	    to_nv_fb(new_state->fb)->nv_gem->kms_mem->no_scanout) {
+	nv_gem = to_nv_fb(new_state->fb)->nv_gem;
+	no_scanout = nv_rs_kms_enter(to_nv_drm_dev(plane->dev), &idx) && nv_gem && nv_gem->kms_mem &&
+		     nv_gem->kms_mem->no_scanout;
+	nv_rs_kms_exit(idx);
+	if (no_scanout) {
 		pr_warn_ratelimited("nvidia_rs_drm: plane %u: fb %u memory cannot be scanned out\n",
 				    plane->base.id, new_state->fb->base.id);
 		return -EINVAL;
