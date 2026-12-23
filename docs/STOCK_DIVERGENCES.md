@@ -261,7 +261,9 @@ a new entry starts at SD-26.
     ends, or had a PCIe error while its diagnostic node was open. An ordinary frozen PCIe error goes through the normal
     teardown: code 45, with access to the GPU;
   - no Xid 79 line;
-  - a channel whose notifier is in video memory is neither written nor are its listeners woken;
+  - a notifier in video memory is not written; the channel's listeners are woken all the same;
+  - the driver's own copy channels (`uvm_kchan`, `ga10x_scrub`) get no code: nothing reads their notifiers, and a
+    quarantined GPU takes no more work;
   - callbacks of kernel clients are queued, and normally dropped with the GPU's event state before they run.
 - **Why**: the quarantine is the one place that knows of the loss and may not touch the GPU; callbacks cannot run under
   the RM API node lock, which it holds.
