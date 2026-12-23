@@ -3248,9 +3248,11 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 
 	drm_gem_object_get(ctx_obj);
 	ret = dma_fence_add_callback(in_fence, &wcb->cb, nv_rs_semsurf_wait_cb_fn);
-	/* obj = this context's fence context; b = the awaited in-fence as context:seqno. */
+	/* Two events: this context's fence context, then the awaited in-fence's, each with the in-fence's seqno. */
 	nv_rs_trace_semsurf(NV_RS_SEMSURF_WAIT_ARM, ctx_gem->fence_ctx_id, wcb->index,
-			    p->post_wait_value, (in_fence->context << 32) | (u32)in_fence->seqno, ret);
+			    p->post_wait_value, in_fence->seqno, ret);
+	nv_rs_trace_semsurf(NV_RS_SEMSURF_WAIT_ON, in_fence->context, wcb->index,
+			    p->post_wait_value, in_fence->seqno, ret);
 	if (ret == -ENOENT) {
 		/* Input fence is already signaled; flush any older queued
 		 * signals for this context first so inline completion stays ordered. */

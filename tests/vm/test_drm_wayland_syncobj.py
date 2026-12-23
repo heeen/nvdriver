@@ -48,7 +48,7 @@ def cc_cmd() -> list[str]:
 TRACE_STUBS = r"""
 enum {
     NV_RS_SEMSURF_FENCE_CREATE, NV_RS_SEMSURF_FENCE_SIGNAL, NV_RS_SEMSURF_FENCE_TIMEOUT,
-    NV_RS_SEMSURF_WAIT_ARM, NV_RS_SEMSURF_WAIT_FIRE, NV_RS_SEMSURF_ATTACH,
+    NV_RS_SEMSURF_WAIT_ARM, NV_RS_SEMSURF_WAIT_ON, NV_RS_SEMSURF_WAIT_FIRE, NV_RS_SEMSURF_ATTACH,
 };
 static inline void nv_rs_trace_semsurf(uint32_t kind, u64 obj, u64 index, u64 a, u64 b, int32_t status)
 { (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
