@@ -250,3 +250,16 @@ int bypassable_report(int debug)
 		return -EIO;
 	return 0;
 }
+
+/* The write in the condition is skipped when `debug` is false. */
+int short_circuit_write(int debug)
+{
+	long ret;
+
+	ret = wait_event_timeout(wq, ready, HZ);
+	if (debug && (ret = 1))
+		return -EINTR;
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}

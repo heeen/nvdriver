@@ -92,6 +92,23 @@ class CliTests(unittest.TestCase):
                            "#if defined(X)\n\treturn -ETIMEDOUT; /* expect R1 */\n}\n#else\n#endif\n")
             self.assertEqual(found(src), expected(src))
 
+    def check_source(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            src = pathlib.Path(d) / "guards.c"
+            src.write_text(text)
+            self.assertTrue(expected(src))
+            self.assertEqual(found(src), expected(src))
+
+    def test_groups_with_different_elifs_are_independent(self):
+        self.check_source("int f(void)\n{\n#if defined(A)\n\t;\n#elif defined(B)\n\tpr_warn(\"reported\");\n#else\n\t;\n"
+                          "#endif\n#if defined(A)\n\t;\n#elif defined(C)\n\treturn -ETIMEDOUT; /* expect R1 */\n#else\n"
+                          "\t;\n#endif\n\treturn 0;\n}\n")
+
+    def test_three_guards_meet_in_every_combination(self):
+        self.check_source("int f(void)\n{\n#if defined(A)\n\treturn -ETIMEDOUT; /* expect R1 */\n#else\n\t;\n#endif\n"
+                          "#if defined(B)\n\tpr_warn(\"b\");\n#else\n\t;\n#endif\n#if defined(C)\n"
+                          "\tpr_warn(\"c\");\n#else\n\t;\n#endif\n\treturn 0;\n}\n")
+
     def test_a_line_only_an_unbalanced_variant_keeps_is_parse_error(self):
         with tempfile.TemporaryDirectory() as d:
             bad = pathlib.Path(d) / "bad.c"

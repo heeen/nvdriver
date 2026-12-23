@@ -51,6 +51,11 @@ skip77_step() {
 warn_step() {
     local n=$1 clean=$2 last
     shift 2
+    # the log of an earlier run must not stand in for this one's; `true`, because a failed redirection of `:` ends dash
+    if ! true 2>/dev/null >"$LOGS/$n.log"; then
+        echo "WARN $n: cannot write $LOGS/$n.log"
+        return 0
+    fi
     "$@" >"$LOGS/$n.log" 2>&1
     last=$(tail -n 1 "$LOGS/$n.log")
     case $last in

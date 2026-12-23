@@ -11,11 +11,16 @@ PASS = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered o
 
 
 class ValidateSummaryTests(unittest.TestCase):
-    def run_validation(self, log, status, scan=""):
+    def run_validation(self, log, status, scan="", stale_log="", shell="/bin/bash"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tools").mkdir()
             shutil.copyfile(SCRIPT, root / "tools/validate_all.sh")
+            if stale_log:  # the scan's log is there and cannot be written
+                logs = root / "target/validate-logs"
+                logs.mkdir(parents=True)
+                (logs / "silent_errors.log").write_text(stale_log)
+                (logs / "silent_errors.log").chmod(0o444)
             bins = root / "bin"
             bins.mkdir()
             stub = bins / "stub"
@@ -33,7 +38,7 @@ class ValidateSummaryTests(unittest.TestCase):
                        NV_RS_STOCK_KMODS_DIR=str(root / "missing-stock"))
             for key in ("BASH_ENV", "ENV"):
                 env.pop(key, None)
-            return subprocess.run(["/bin/bash", str(root / "tools/validate_all.sh"),
+            return subprocess.run([shell, str(root / "tools/validate_all.sh"),
                                    "--offline"], env=env, capture_output=True,
                                   text=True, timeout=20)
 
@@ -76,6 +81,16 @@ class ValidateSummaryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"WARN silent_errors: {fatal} (see ", result.stdout)
         self.assertNotIn("PASS silent_errors", result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes a read-only file")
+    def test_a_stale_silent_error_log_is_not_a_pass(self):
+        notes = "silent errors: R1=0, R2=0, R3=0; 0 fatal"
+        for shell in ("/bin/bash", "/bin/sh"):  # the documented call is `sh tools/validate_all.sh`
+            with self.subTest(shell=shell):
+                result = self.run_validation(PASS, 0, notes, stale_log=notes + "\n", shell=shell)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("WARN silent_errors: cannot write ", result.stdout)
+                self.assertNotIn("PASS silent_errors", result.stdout)
 
     def test_assertion_failure(self):
         result = self.run_validation(PASS.replace("ok. 2 passed; 0 failed", "FAILED. 1 passed; 1 failed"), 101)
