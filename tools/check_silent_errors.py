@@ -437,10 +437,9 @@ class CFile:
                 continue  # a member of the same name
             b = self.block_of(r.start())
             cond = self.controlling_paren(r.start())
-            if cond is not None and re.search(r"&&|\|\||\?", self.code[cond:r.start()]):
+            if cond is not None and may_skip(self.code[cond + 1:r.start()]):
                 other.append((r.start(), self.branch_end(cond)))  # `if (a && (var = ...))` may skip the write
-            elif self.braceless_body(r.start()) or re.search(
-                    r"&&|\|\||\?", self.code[self.stmt_start(r.start()):r.start()]):
+            elif self.braceless_body(r.start()) or may_skip(self.code[self.stmt_start(r.start()):r.start()]):
                 other.append((r.start(), self.stmt_end(r.start())))  # `a && (var = ...);` may skip the write
             elif re.search(r"[\w*]\s*$", self.code[self.stmt_start(r.start()):r.start()]):
                 other.append((r.start(), self.braces[b] if b is not None else limit))  # a declaration
@@ -455,6 +454,28 @@ class CFile:
         while inner is not None and inner != o:
             inner = self.parent[inner]
         return inner == o
+
+
+def may_skip(before):
+    """Whether a `&&`, `||` or `?` in `before`, the text of an expression up to an operand, can skip that operand. One
+    inside closed parentheses, or before a comma of the same level, cannot."""
+    depth, passed_comma = 0, False
+    for i in reversed(range(len(before))):
+        c = before[i]
+        if c in ")]":
+            depth += 1
+        elif c in "([":
+            if depth:
+                depth -= 1
+            else:
+                passed_comma = False  # out into the enclosing expression
+        elif depth or passed_comma:
+            continue
+        elif c == ",":
+            passed_comma = True
+        elif c == "?" or before[i:i + 2] in ("&&", "||"):
+            return True
+    return False
 
 
 # wait_*/schedule_timeout helpers return 0 when the time ran out.

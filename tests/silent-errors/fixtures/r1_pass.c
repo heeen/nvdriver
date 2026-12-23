@@ -185,3 +185,14 @@ static int assigned_and_reported(wait_queue_head_t *wq, bool cond)
 		return -EIO;
 	return 0;
 }
+
+/* The comma ends the operand that `debug` guards: the write always runs. */
+int write_after_comma(int debug)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	debug && touch(), ret = 1;
+	if (!ret)
+		return -EIO;
+	return 0;
+}

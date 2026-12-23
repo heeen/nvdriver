@@ -297,3 +297,14 @@ int short_circuit_statement(int debug)
 		return -EIO;
 	return 0;
 }
+
+/* A comma inside the guarded operand does not make the write run. */
+int short_circuit_comma(int debug)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	debug && (touch(), ret = 1);
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
