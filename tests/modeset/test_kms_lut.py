@@ -440,6 +440,7 @@ struct nv_rs_drm_device { struct drm_device drm; u32 num_connectors; struct nv_r
 #define dma_sync_sgtable_for_device(d, s, dir) ((void)(d), (void)(s))
 #define sg_dma_address(s) ((s)->dma)
 #define usleep_range(a, b) ((void)0)
+#define nv_rs_trace_kms_flip(...) ((void)0)
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 static int armed, sent, commits, commit_rc_next;

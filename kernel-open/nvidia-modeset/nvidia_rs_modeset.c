@@ -2052,6 +2052,7 @@ static bool kms_windows_compose(const struct nv_rs_kms_device *dev)
 }
 
 static void kms_alloc_luts(struct nv_rs_kms_device *dev);
+static void kms_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 struct nv_rs_kms_head_state;
 static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs,
 			       const struct nv_rs_kms_head_commit *commit);
@@ -4039,6 +4040,7 @@ static void kms_end_session_locked(struct nv_rs_kms_device *dev)
 		hs->crc_notifier_ctxdma = 0;
 		hs->hw_active = false;
 		hs->hw_win_off = false;
+		hs->hw_win_off_unconfirmed = false;
 		hs->crc_stop_pending = false;
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
@@ -9139,9 +9141,7 @@ static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long lim
 			NV_KMS_H_SYNC_PB_CTX);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_CONTROL,
 			NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE | (slot << 4));
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_INTERLOCK_FLAGS, 0U);
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_WINDOW_INTERLOCK_FLAGS, 0U);
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0x1U);
+	nvdisp_core_update(dev, 0x1U, 0U);
 	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
 	finished = kms_notifier_wait(notifier, kms_core_notifier_finished, limit);
 	/* This update may still finish later and must not pass for the next one (stock always uses slot 0). */

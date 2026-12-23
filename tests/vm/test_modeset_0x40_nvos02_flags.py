@@ -59,6 +59,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_done("),
+                extract_function(source, "static void kms_rm_free("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                     extract_function(source, "static bool kms_alloc_bind_ctxdma("),
                     extract_function(source, "static void kms_init_mem_entry_sync("),
@@ -104,7 +105,6 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
 #define pr_warn_ratelimited(...) ((void)0)
-#define kms_fail(rc, fmt, ...) ({ (void)(fmt); (rc); })
 #define READ_ONCE(x) (x)
 static int kms_fail_calls;
 static u32 kms_fail_rc;

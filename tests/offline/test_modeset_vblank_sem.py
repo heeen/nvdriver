@@ -210,7 +210,8 @@ struct nv_rs_kms_head_state {
     u32 dpy_id, flip_seq;
     atomic64_t hw_vblank_seq;
 };
-struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; };
+struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; struct nv_rs_kms_memory *primary_mem, *cursor_mem; };
+#define kms_fail(rc, ...) (rc)
 struct nv_rs_kms_device {
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     struct list_head vblank_sem_list;
@@ -277,6 +278,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_k
     return 0;
 }
 static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) { (void)ctrl; (void)put; return true; }
+static int kms_prepare_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) { (void)dev; (void)mem; return 0; }
 static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void *ctrl) { (void)dev; (void)ctrl; return true; }
 
 static u8 map_buf[256];
