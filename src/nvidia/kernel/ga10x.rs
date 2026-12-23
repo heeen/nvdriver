@@ -4880,6 +4880,10 @@ impl Ga10xGpu {
                 Some(ArchFamily::Turing) => fb_heap_gmc::TURING_CONTEXT_RESERVE,
                 _ => 0,
             };
+            if arch == Some(ArchFamily::Turing) {
+                // The context reserve makes stock's reserved heap larger than the kernel-side pool of `init`.
+                self.mem.cap_client_to_stock_total();
+            }
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
