@@ -243,7 +243,7 @@ a new entry starts at SD-26.
   go back to the kernel. That is the leading suspect for the 2026-12-17 memory corruption, which showed
   up once the PAT pool no longer held freed WC/UC pages back. Setting the bits on upgrades too costs a little
   latency and is never wrong.
-- **Stock's likely reason:** skips the system membar on upgrades because nothing in flight can be using a mapping
+- **Stock's likely reason:** guess: it skips the system membar on upgrades because nothing in flight can be using a mapping
   that does not exist yet.
 - **Suspect it when:** map-heavy workloads (UVM, many small allocations) have noticeably higher latency on Turing
   than stock. The fix is to pass a downgrade flag from the unmap callers.
@@ -251,7 +251,7 @@ a new entry starts at SD-26.
   (`tlb_invalidate`).
 - **Status:** open.
 
-### SD-25: GPU-cacheable sysmem frees evict the L2 only on Turing, Ampere and Ada
+### SD-25: GPU-cacheable sysmem frees evict the L2 only on Turing, Ampere, Ada and GB20x
 - **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
   before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
   `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
@@ -260,7 +260,7 @@ a new entry starts at SD-26.
   its own sequence (`gb20x_evict_sysmem`, #1835). Hopper (GH100) and the native pre-GSP families still do nothing
   there. Before these, no family did anything (the hook only counted).
 - **Why:** the GH100 sequence and the native families' register access were not derived for this change.
-- **Stock's likely reason:** a dirty L2 line of a freed page is written back after the page is reused.
+- **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
 - **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or pre-Turing GPUs.
 - **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
   (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
