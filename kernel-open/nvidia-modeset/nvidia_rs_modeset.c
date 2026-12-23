@@ -7933,10 +7933,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	 * the fbdev console and a buffer without a BAR1 window do; stock never sends one on a GPU with video
 	 * memory, whatever the class (stock divergence SD-68). */
 	interlock = will_flip && scanout_vid;
-	/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0.
+	/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0, nor at a bare offset.
 	 * Reject before any Core interlock so Core cannot wait on a Window update this
 	 * commit will not submit. */
-	if (will_flip && dev->caps.window_channel_class >= 0xc97eU && scanout_addr == 0ULL)
+	if (will_flip && dev->caps.window_channel_class >= 0xc97eU &&
+	    (scanout_vid ? scanout_addr : commit->primary_dma_addr) == 0ULL)
 		return -EINVAL;
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
