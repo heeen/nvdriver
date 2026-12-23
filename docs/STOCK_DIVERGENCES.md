@@ -540,6 +540,78 @@ a new entry starts at SD-26.
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
 - **Status:** open.
 
+### SD-16: no WINIM channels, and windows not owned before a head is used
+- **Stock:** 580/620 `nvRMSetupEvoChannels` allocates every window immediate channel (C57B) next to each window
+  channel, and `EvoInitWindowMappingC3` assigns windows to heads (`win >> 1`) at init.
+- **nvdriver:** allocates window channels only, and gives a window an owner when its head is first modeset (in a
+  core update of its own, before the interlocked modeset update; see the comment at the `!hs->hw_active` push).
+- **Why:** nothing here uses immediate point-in updates; ownership at modeset was enough. Allocating WINIM and
+  assigning owners early did not change the cursor failure that led here (dumps in nv620-spike/dispdump-winim,
+  -owner).
+- **Stock's likely reason (guess):** WINIM exists for cursor-like point updates that do not wait for a flip, and
+  init-time ownership lets the first modeset interlock without a separate mapping update.
+- **Suspect it when:** a window update fails INVALID_STATE right after a head is enabled, or a window point-in
+  (cursor-like plane move) is needed.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_init_rm_display_session`, `kms_hw_commit_head`).
+- **Status:** open.
+
+### SD-17: colour pipeline: no dither, wider format bounds, no LUT notifier wait, NVKMS SET_LUT refused, LUTs and CTM adjusted
+- **Stock:** sets `HEAD_SET_DITHER_CONTROL` (0x221 on a TU104 8 bpc DP head) and core window format usage
+  bounds 0x7. `nvEvoSetLut` waits for the LUT notifier before reusing one of a head's three LUT buffers, and the
+  NVKMS `SET_LUT` ioctl programs client LUTs.
+- **nvdriver:** the default LUT, the three LUT buffers per head and the DRM `DEGAMMA_LUT` / `CTM` / `GAMMA_LUT`
+  properties follow stock per class (C37E: UNORM14 LUTs by ctxdma, no default LUT; C57E..C67E: FP16 ILUT / UNORM16
+  OLUT by ctxdma; C97E+: the same by vidmem address). Dither is left at 0, except 0x11 for a 10 bpc framebuffer on a
+  CA7D head with `ca_rgb8`. Format bounds are 0xe (the packed RGB formats the primary plane advertises), 0x3ffff on
+  C37D. The NVKMS `SET_LUT` ioctl still refuses real LUTs (`-ENODEV`); only DRM
+  drives them. No notifier wait: one commit per vblank per head is assumed, which
+  async flips do not keep. Only the C57E path has run on
+  hardware (TU104); C37E and C97E+ are built from stock's code and headers alone.
+  A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's life
+  (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels not
+  idle, no room in the core's ring) the flip or modeset goes out with the head's previous colours and the next flip
+  from video memory tries the LUT again; a flip from system memory cannot, because it is not interlocked with the core
+  (SD-68).
+  A DRM LUT with fewer than 1024 entries is resampled (580 `color_mgmt_config_copy_lut` refuses it with `-EINVAL`;
+  620.85.02 reads 1024 entries without checking). A `CTM` value outside the window's coefficient (4.0 on C37E, 16.0 on
+  later classes) is clamped; stock drops the high bits (`DRF_NUM` in `SetCscMatrixC3` and `SetCsc11MatrixC5`), and its
+  own `ctm_val_to_csc_val` notes that clamping would be better. The legacy gamma ramp starts as a straight line, where
+  stock keeps the DRM helper's `i << 8`, which starts over every 256 of the 1024 entries.
+  A commit without a primary framebuffer turns the window off, as stock does (`EvoFlipC3Common`), but that update is
+  not interlocked with the core either, so its colours also wait for the next flip from video memory.
+- **Why:** dither and bounds are cosmetic for 8 bpc RGB scanout; no NVKMS client sets LUTs yet. BAR1 windows are
+  revoked at suspend here and are scarce on a 256 MiB BAR1, so a LUT must not depend on keeping one. The DRM
+  documentation asks drivers to resample LUTs smaller than the published size (`drm_color_mgmt.c`).
+- **Stock's likely reason (guess):** dither hides banding when the pipe is wider than the panel, and the LUT
+  notifier is how stock knows a buffer is no longer scanned out.
+- **Suspect it when:** banding on 8 bpc panels; a format outside 0xe refused by the window; a gamma change that
+  tears or flashes during fast night-light transitions, or that shows up one commit late after `LUT not written` in
+  the log; on Volta or Blackwell, any `CMDre` at a LUT/CSC method
+  (C37: 0x2b0..0x2ec window, 0x20a4..0x20ac head; C97: 0x688/0x68c window, 0x2158/0x215c head) or a cursor
+  enable refused with `CMDre 0 200 1 5 43`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_set_head_color`, `kms_lut_fill_begin`, format usage bounds, `nv_rs_modeset_set_lut`).
+- **Status:** open.
+
+### SD-68: a framebuffer in system memory is flipped, not refused
+- **Stock:** on a GPU with video memory, nvidia-drm does not register a framebuffer in system memory with NVKMS
+  (620.85.02 `nvidia-drm-fb.c:167-238`) and fails a commit that shows it with `-EINVAL`
+  (`nvidia-drm-crtc.c:1241-1244`). NVKMS refuses such a surface from its own clients too (580.178.04
+  `nvkms-surface.c:376-453`, "cannot scan out sysmem"). Neither rule depends on the display class; only a display on
+  an SoC is exempt.
+- **nvdriver:** the fbdev console (`fbdev=1`), and a buffer that found no BAR1 window, live in system memory and are
+  flipped all the same, on every class without the core interlock. The commit reports success. Exception: from C97E
+  on, a dumb buffer in system memory has no DMA address here, and the commit fails with `-EINVAL`. DRM colour state
+  waits for the next flip from video memory, so a client that shows only system memory keeps the previous colours.
+- **Why:** the kernel console needs a CPU mapping, and system memory is what has one without BAR1. A TU104 refuses the
+  flip (`CMDre 1 200 1 5 1d`); a core update interlocked with it waits forever, and with it every later modeset.
+- **Stock's likely reason:** the display hardware cannot do it.
+- **Suspect it when:** the text console is black, or the previous picture stays after a switch to it, and each of
+  its flips logs `CMDre 1 200 1 5 1d`; or a gamma change has no effect.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_commit_head`, `interlock`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_dumb_create`).
+- **Status:** open. The console needs video memory with a CPU mapping. The refusal was seen on C57E only. A GPU
+  without video memory (GB20B), where stock allows system memory, has not driven a display with this driver.
+
 ## RM API objects
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
