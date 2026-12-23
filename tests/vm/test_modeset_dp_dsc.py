@@ -5003,6 +5003,17 @@ int main(void) {{
             assert(mock_core_win_mask == 0U && mock_win_interlock == 0U && mock_cursor_ctrl == 0x800001cfU);
         }}
 
+        /* C97E: system memory without a DMA address is refused before the core, at any offset into it. */
+        fb.is_vidmem = 0;
+        c.primary_mem = &fb;
+        c.primary_dma_addr = 0U;
+        for (k = 0; k < 2U; k++) {{
+            c.fb_offset = k * 0x1000U;
+            mock_core_win_mask = 0xffU;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EINVAL && mock_core_win_mask == 0xffU);
+        }}
+        c.fb_offset = 0U;
+
         /* Without the default LUT a C57E+ window is bypassed and the GPU refuses a core update with a cursor:
          * the interlocked window would wait for good, so the cursor stays off. */
         c.primary_mem = &fb;
