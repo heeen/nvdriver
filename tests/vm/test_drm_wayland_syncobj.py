@@ -2335,6 +2335,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
+                extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static bool kms_alloc_bind_ctxdma("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
