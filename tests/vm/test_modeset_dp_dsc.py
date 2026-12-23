@@ -4309,7 +4309,7 @@ static int mock_validate_mode_rc = 0;
 static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static u32 pwr_off_dpy_log[16];
 static u32 pwr_off_log_n = 0;
-static struct nv_rs_modeset_dma_buf *win_pb_watch;
+static struct nv_rs_modeset_dma_buf *win_pb_watch, *core_pb_watch; /* core: the one without room */
 static struct {{ u32 m, d; }} win_log[32];
 static u32 win_log_n = 0;
 
@@ -4341,7 +4341,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
     static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
 static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
-    (void)c; (void)put; (void)n; return mock_make_room_ok && (mock_win_room_ok || pb != win_pb_watch);
+    (void)c; (void)put; (void)n; return mock_make_room_ok && (mock_win_room_ok || pb != win_pb_watch) && (!core_pb_watch || pb != core_pb_watch);
 }}
 static u32 mock_win_interlock, mock_cursor_ctrl;
 static struct nv_rs_kms_device *mock_dev;
@@ -4902,6 +4902,17 @@ int main(void) {{
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
             assert(detach_kickoff_calls == kicks + 1U);
             mock_color_rc = 0;
+            /* no room in the core's ring: the flip goes out without the colours, a cursor change does not */
+            core_pb_watch = &dev.core_pb;
+            dev.color_ready = true;
+            kicks = detach_kickoff_calls;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
+            assert(detach_kickoff_calls == kicks + 1U);
+            c.cursor_w = 64U;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY && detach_kickoff_calls == kicks + 1U);
+            c.cursor_w = 0U;
+            core_pb_watch = NULL;
+            dev.color_ready = false;
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && mock_color_interlock);
         }}
         /* Without a framebuffer the colour step is told that no window interlocks, on the fast path
