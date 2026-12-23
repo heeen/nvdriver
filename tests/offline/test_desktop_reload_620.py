@@ -231,7 +231,7 @@ class Reload620Tests(unittest.TestCase):
         result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], rmmod_hang="nvidia_rs_modeset")
         # the hung rmmod (30 s) holds neither the log's pipe nor the caller's
         self.assertLess(time.monotonic() - start, 15)
-        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)  # the stack is incomplete
         self.assertIn("rmmod nvidia_rs_modeset did not complete", result.stderr)
         self.assertFalse(any(op.startswith("insmod ") for op in ops), ops)
         self.assertEqual(self.installed, OLD)
@@ -243,10 +243,14 @@ class Reload620Tests(unittest.TestCase):
             with self.subTest(reject=reject):
                 result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject=reject)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                # the running stack is the saved Stage 2 modules, and the next boot loads the set installed before
-                insmods = [op.split()[1] for op in ops if op.startswith("insmod ")]
-                self.assertRegex(insmods[-2], r"/installed-nvidia_rs_modeset\.ko$")
-                self.assertRegex(insmods[-1], r"/installed-nvidia_rs_drm\.ko$")
+                # the running stack is the saved set, its core included, and the next boot loads the same one
+                insmods = [Path(op.split()[1]).name for op in ops if op.startswith("insmod ")]
+                self.assertEqual(insmods[-3:], ["installed-nvidia_rs.ko", "installed-nvidia_rs_modeset.ko",
+                                                "installed-nvidia_rs_drm.ko"])
+                # udev has set up the restored devices before the desktop starts
+                start = next(i for i, op in enumerate(ops) if op.startswith("systemctl start "))
+                self.assertIn("udevadm control --start-exec-queue", ops[:start])
+                self.assertEqual(ops[start - 1], "udevadm settle --timeout=10")
                 self.assertEqual(self.installed, OLD)
 
     def test_a_rejected_core_is_replaced_by_the_one_installed_before(self):
@@ -268,6 +272,17 @@ class Reload620Tests(unittest.TestCase):
                          ["nvidia_rs.ko", "installed-nvidia_rs.ko", f"running/{BRIDGE}.ko", "nvidia-modeset.ko",
                           "nvidia-drm.ko"])
         self.assertEqual(self.installed, old)
+
+    def test_a_stage1_reload_keeps_the_new_core_when_the_installed_one_is_not_the_build_that_ran(self):
+        old = OLD | {BRIDGE: "old bridge"}
+        for running, cores in (("old nvidia_rs", ["nvidia_rs.ko", "installed-nvidia_rs.ko"]),
+                               ("another build", ["nvidia_rs.ko"])):
+            with self.subTest(running=running):
+                result, ops = self.reload(["nvidia_drm", "nvidia_modeset", BRIDGE, "nvidia_rs"],
+                                          insmod_reject=BRIDGE, installed=old, running=old | {"nvidia_rs": running})
+                loaded = [Path(op.split()[1]).name for op in ops if op.startswith("insmod ")]
+                self.assertEqual([ko for ko in loaded if ko.endswith("nvidia_rs.ko")], cores,
+                                 result.stdout + result.stderr)
 
     def test_a_running_core_that_is_not_installed_is_refused_before_anything_changes(self):
         installed = {ko: old for ko, old in OLD.items() if ko != "nvidia_rs"}
