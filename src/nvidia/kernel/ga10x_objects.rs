@@ -1273,7 +1273,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
 }
 
 /// Frees the tables of the kernel-managed space with root `root` (`free_tree`).
-fn free_space(g: &mut Ga10xGpu, root: u64) {
+pub(crate) fn free_space(g: &mut Ga10xGpu, root: u64) {
     let level = if g.mem.v3 { 4 } else { 3 };
     free_tree(g, root, level);
 }
