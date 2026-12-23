@@ -4939,6 +4939,17 @@ int main(void) {{
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
             assert(detach_kickoff_calls == kicks + 1U);
             mock_color_rc = 0;
+            /* no room in the core's ring: the flip goes out without the colours, a cursor change does not */
+            mock_core_room_ok = false;
+            dev.color_ready = true;
+            kicks = detach_kickoff_calls;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
+            assert(detach_kickoff_calls == kicks + 1U);
+            c.cursor_w = 64U;
+            assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY && detach_kickoff_calls == kicks + 1U);
+            c.cursor_w = 0U;
+            mock_core_room_ok = true;
+            dev.color_ready = false;
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0 && mock_color_interlock);
         }}
         /* Without a framebuffer the colour step is told that no window interlocks, on the fast path

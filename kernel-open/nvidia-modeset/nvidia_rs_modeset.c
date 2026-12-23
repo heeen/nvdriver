@@ -8416,13 +8416,16 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		kms_audio_enable_head(dev, head, hs, commit);
 	} else {
-		bool color_update = commit->color_changed && dev->color_ready;
+		bool need_core = cursor_changed || hs->olut_dirty;
+		bool core_room = true;
 
-		if (cursor_changed || hs->olut_dirty || color_update) {
-			if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 216U))
-				return -EBUSY;
-		}
-		color_deferred = kms_prepare_head_color(dev, head, hs, commit, interlock) != 0;
+		if (need_core || (commit->color_changed && dev->color_ready))
+			core_room = nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 216U);
+		if (!core_room && need_core)
+			return -EBUSY;
+		/* Colours alone wait for a later commit: the flip itself does not need the core. */
+		color_deferred = !core_room ||
+				 kms_prepare_head_color(dev, head, hs, commit, interlock) != 0;
 		if (cursor_changed || hs->olut_dirty) {
 			/* Fast Core update for a cursor or OLUT change without modeset or link retrain.  An
 			 * OLUT change interlocks with this commit's window flip, which carries the matching

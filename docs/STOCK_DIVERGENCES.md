@@ -749,14 +749,17 @@ a new entry starts at SD-26.
   NVKMS `SET_LUT` ioctl programs client LUTs.
 - **nvdriver:** the default LUT, the three LUT buffers per head and the DRM `DEGAMMA_LUT` / `CTM` / `GAMMA_LUT`
   properties follow stock per class (C37E: UNORM14 LUTs by ctxdma, no default LUT; C57E..C67E: FP16 ILUT / UNORM16
-  OLUT by ctxdma; C97E+: the same by vidmem address). Dither is left at 0. Format bounds are 0xe (the packed RGB
-  formats the primary plane advertises). The NVKMS `SET_LUT` ioctl still refuses real LUTs (`-ENODEV`); only DRM
-  drives them. No notifier wait: one commit per vblank per head is assumed. Only the C57E path has run on
+  OLUT by ctxdma; C97E+: the same by vidmem address). Dither is left at 0, except 0x11 for a 10 bpc framebuffer on a
+  CA7D head with `ca_rgb8`. Format bounds are 0xe (the packed RGB formats the primary plane advertises), 0x3ffff on
+  C37D. The NVKMS `SET_LUT` ioctl still refuses real LUTs (`-ENODEV`); only DRM
+  drives them. No notifier wait: one commit per vblank per head is assumed, which
+  async flips do not keep. Only the C57E path has run on
   hardware (TU104); C37E and C97E+ are built from stock's code and headers alone.
-  A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's
-  life (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels
-  not idle) the flip or modeset goes out with the head's previous colours and the next flip from video memory sends
-  the LUT again; a flip from system memory cannot, because it is not interlocked with the core (SD-68).
+  A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's life
+  (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels not
+  idle, no room in the core's ring) the flip or modeset goes out with the head's previous colours and the next flip
+  from video memory tries the LUT again; a flip from system memory cannot, because it is not interlocked with the core
+  (SD-68).
   A DRM LUT with fewer than 1024 entries is resampled (580 `color_mgmt_config_copy_lut` refuses it with `-EINVAL`;
   620.85.02 reads 1024 entries without checking). A `CTM` value outside the window's coefficient (4.0 on C37E, 16.0 on
   later classes) is clamped; stock drops the high bits (`DRF_NUM` in `SetCscMatrixC3` and `SetCsc11MatrixC5`), and its
@@ -784,7 +787,8 @@ a new entry starts at SD-26.
   `nvkms-surface.c:376-453`, "cannot scan out sysmem"). Neither rule depends on the display class; only a display on
   an SoC is exempt.
 - **nvdriver:** the fbdev console (`fbdev=1`), and a buffer that found no BAR1 window, live in system memory and are
-  flipped all the same, on every class without the core interlock. The commit reports success. DRM colour state
+  flipped all the same, on every class without the core interlock. The commit reports success. Exception: from C97E
+  on, a dumb buffer in system memory has no DMA address here, and the commit fails with `-EINVAL`. DRM colour state
   waits for the next flip from video memory, so a client that shows only system memory keeps the previous colours.
 - **Why:** the kernel console needs a CPU mapping, and system memory is what has one without BAR1. A TU104 refuses the
   flip (`CMDre 1 200 1 5 1d`); a core update interlocked with it waits forever, and with it every later modeset.
