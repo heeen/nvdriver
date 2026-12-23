@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Host tests for tools/gsp_log_decode.py's LibOS2 record split."""
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import unittest.mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gsp_log_decode as g  # noqa: E402
+
+SITE = 0x600_0000  # a metadata VA (LibOS2 writes it bare)
+
+
+def ring(cap, qwords):
+    """A ring of `cap` slots holding `qwords` from absolute index 0, `put` after the last."""
+    slots = [0] * cap
+    for i, v in enumerate(qwords):
+        slots[i % cap] = v
+    return struct.pack(f"<Q{cap}Q", len(qwords), *slots)
+
+
+class LibOS2Split(unittest.TestCase):
+    def test_first_record_of_a_loss_free_ring(self):
+        self.assertEqual(g.records(ring(16, [SITE, 1_000])), [(1_000, 0, SITE, [])])
+        self.assertEqual(len(g.records(ring(16, [7, SITE, 1_000, SITE + 8, 2_000]))), 2)
+
+    def test_lost_qwords_leave_the_start_unknown(self):
+        self.assertEqual(g.records(ring(16, [SITE, 1_000]), lost=4), [])
+
+    def test_hour_long_gap_between_records(self):
+        hour = 3_600_000_000_000
+        recs = g.records(ring(16, [SITE, 1_000, SITE + 8, 1_000 + 2 * hour]))
+        self.assertEqual([r[0] for r in recs], [1_000, 1_000 + 2 * hour])
+
+
+    def test_first_record_with_a_lost_argument_is_dropped(self):
+        self.assertEqual([r[0] for r in g.records(ring(16, [g.LOG_LOST_POISON, SITE, 1_000, SITE, 2_000]))], [2_000])
+
+
+class Capture(unittest.TestCase):
+    """The driver copies into a wrapped mirror between the chunks of one read."""
+
+    def capture(self, change, put=None, qwords=None):
+        cap, qwords = 64, qwords or [v for ts in range(1, 41) for v in (SITE, ts)]
+
+        def stream(qwords, put=None):
+            body = ring(cap, qwords)
+            body = body if put is None else struct.pack("<Q", put) + body[8:]
+            return b"LOGRM\0\0\0" + struct.pack("<QQ", len(body), 0) + body
+
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(stream(qwords))
+            f.flush()
+            real, reads = g._read_all, []
+
+            def read_all(stream_file):
+                if change and reads:  # between the two reads
+                    with open(f.name, "r+b") as w:
+                        w.write(stream(change(qwords), put))
+                reads.append(real(stream_file))
+                return reads[-1]
+
+            with unittest.mock.patch.object(g, "_read_all", read_all):
+                data = g.capture(f.name)
+            return data == stream(qwords), [r[0] for _, body, lost in g.rings(data) for r in g.records(body, lost)]
+
+    def test_a_capture_that_does_not_change_is_kept(self):
+        self.assertEqual(self.capture(None), (True, list(range(10, 41))))
+
+    def test_slots_refilled_during_the_read_are_lost(self):
+        same, got = self.capture(lambda q: q + [SITE, 41, SITE, 42])
+        self.assertFalse(same)
+        # qwords 16..42 are gone (84 written, one record of 22 in flight, 64 slots); 42 and 43 lack a predecessor
+        self.assertEqual(got, list(range(23, 41)))
+
+    def test_a_pipe_is_read_once(self):
+        r, w = os.pipe()
+        body = ring(4, [SITE, 10])
+        os.write(w, b"LOGRM\0\0\0" + struct.pack("<QQ", len(body), 0) + body)
+        os.close(w)
+        try:
+            self.assertEqual(g.capture(f"/dev/fd/{r}")[24:], body)
+        finally:
+            os.close(r)
+
+    def test_nothing_is_kept_when_gsp_rm_booted_again(self):
+        # the driver sets `put` to 0 and may leave the slot of the newest record as it was
+        self.assertEqual(self.capture(lambda q: q, put=0), (False, []))
+        for n in (0, 5, 40, 45):  # `put` below the old one, the same, and past it
+            self.assertEqual(self.capture(lambda q: [v for ts in range(n) for v in (SITE, 900 + ts)]), (False, []))
+
+
+    def test_a_boot_between_two_chunks_of_the_first_read_is_found(self):
+        # `put` and the newest timestamp are the new boot's in both reads; the oldest chunk holds the old boot's slots
+        new = [v for ts in range(1, 21) for v in (700 + ts, SITE, ts)]
+        mixed = [666] + new[1:]
+        same, got = self.capture(lambda _: new, qwords=mixed)
+        self.assertEqual((same, got), (False, list(range(2, 21))))
+
+
+class LibOS3Walk(unittest.TestCase):
+    def test_slots_refilled_after_put_was_read_end_the_walk(self):
+        meta = 3 << 56 | 2 << 48 | 0x1000  # task 3, 2 qwords (no arguments)
+        qwords = [v for ts in (10, 20, 30, 40) for v in (meta, ts)]
+        data = bytearray(ring(8, qwords))
+        struct.pack_into("<QQ", data, 8, meta, 50)  # a newer record lands in the oldest slots mid-capture
+        self.assertEqual([r[0] for r in g.records(bytes(data))], [20, 30, 40])
+
+
+class RefilledBelowPoison(unittest.TestCase):
+    def test_a_refilled_record_below_a_poison_gap_ends_the_walk(self):
+        poison = g.LOG_LOST_POISON
+        for meta, want in ((SITE, [40]), (3 << 56 | 2 << 48 | 0x1000, [30, 40])):
+            with self.subTest(meta=hex(meta)):
+                # the record at qwords 2-3 was refilled with one newer than those above the gap
+                recs = g.records(ring(16, [meta, 10, meta, 99, poison, poison, meta, 30, meta, 40]), lost=2)
+                self.assertEqual([r[0] for r in recs], want)
+
+
+class StreamLayout(unittest.TestCase):
+    def test_truncated_ring_is_rejected(self):
+        payload = ring(8, [v for ts in (10, 20, 30, 40, 50) for v in (SITE, ts)])
+        hdr = b"LOGRM\0\0\0" + struct.pack("<QQ", len(payload), 0)
+        truncated = hdr + payload[: 8 + 6 * 8]  # put plus six of eight slots
+        with self.assertRaises(g.TruncatedRing):
+            list(g.rings(truncated))
+        recs = g.records(ring(16, [SITE, 10, SITE, 20]))
+        self.assertEqual([r[0] for r in recs], [10, 20])
+
+
+class LibOS2CaptureRaces(unittest.TestCase):
+    def test_refilled_oldest_slots_are_an_overwritten_boundary(self):
+        qwords = [v for ts in (10, 20, 30, 40) for v in (SITE, ts)]
+        data = bytearray(ring(8, qwords))
+        struct.pack_into("<QQ", data, 8, SITE, 50)
+        # LibOS2 needs the previous pair; the refilled SITE/50 is newer than timestamp 20, so that record
+        # is dropped with the overwritten edge. 30 and 40 still decode.
+        self.assertEqual([r[0] for r in g.records(bytes(data))], [30, 40])
+
+    def test_poison_gap_is_not_read_as_zero_arguments(self):
+        poison = g.LOG_LOST_POISON
+        recs = g.records(ring(16, [SITE, 5, SITE, 10, poison, poison, SITE, 30]), lost=2)
+        self.assertEqual([(r[0], r[3]) for r in recs], [(10, [])])
+        self.assertFalse(any(r[0] == 30 for r in recs))
+
+    def test_legitimate_zero_arguments_survive(self):
+        recs = g.records(ring(16, [SITE, 10, 0, 0, SITE, 30]))
+        self.assertEqual([(r[0], r[3]) for r in recs], [(10, []), (30, [0, 0])])
+
+
+class LibOS3Poison(unittest.TestCase):
+    def packed(self, nargs, site=0x1000):
+        return 3 << 56 | nargs << 48 | site
+
+    def test_poison_inside_packed_arguments_is_rejected(self):
+        poison = g.LOG_LOST_POISON
+        meta = self.packed(4)
+        recs = g.records(ring(16, [poison, 7, meta, 30]), lost=1)
+        self.assertEqual(recs, [])
+
+    def test_packed_records_below_a_poison_gap_still_decode(self):
+        poison = g.LOG_LOST_POISON
+        older = self.packed(2)
+        newer = self.packed(4)
+        recs = g.records(ring(16, [older, 10, poison, 7, newer, 30]), lost=2)
+        self.assertEqual([r[0] for r in recs], [10])
+        self.assertEqual(recs[0][3], [])
+
+    def test_poisoned_tail_does_not_hide_packed_records(self):
+        poison = g.LOG_LOST_POISON
+        meta = self.packed(2)
+        recs = g.records(ring(16, [meta, 10, meta, 20, poison, poison]), lost=2)
+        self.assertEqual([r[0] for r in recs], [10, 20])
+
+    def test_packed_zero_arguments_survive(self):
+        meta = self.packed(4)
+        recs = g.records(ring(16, [0, 0, meta, 30]))
+        self.assertEqual([(r[0], r[3]) for r in recs], [(30, [0, 0])])
+
+    def test_packed_record_whose_arguments_cross_a_poison_gap_is_rejected(self):
+        poison = g.LOG_LOST_POISON
+        older = self.packed(2)
+        rec = self.packed(3)  # one argument, then metadata and timestamp
+        # Kernel poison of qwords 0-21 leaves qword 22 intact. A 3-qword packed record at 21-23
+        # then has an intact metadata/timestamp pair and a poisoned argument.
+        recs = g.records(ring(32, [poison] * 22 + [rec, 30]), lost=22)
+        self.assertEqual(recs, [])
+        recs = g.records(ring(32, [older, 10] + [poison] * 20 + [rec, 30]), lost=20)
+        self.assertEqual([r[0] for r in recs], [10])
+        self.assertEqual(recs[0][3], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
