@@ -1787,6 +1787,14 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    /* Slot reset turns memory decode off for a moment. nv_rs_aer_error_detected() sets this before it takes
+     * runtime_lock to stop the worker, so no boot starts behind its back. */
+    if (smp_load_acquire(&owner->aer_recovering)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
