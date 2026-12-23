@@ -18,8 +18,9 @@ brace blocks are tracked.  Rules:
       bypassable.  Every #if/#elif/#else branch is scanned, and complementary
       `#ifdef A` / `#ifndef A` guards are not both kept in one scan.
       Limits: a one-arm group without such a counterpart is always scanned with its body, so
-      a report in it hides the silent path of a build without it.  Conditions are matched
-      as text.  A `!(...)` group is ignored, so an expiry test written as one is missed;
+      a report in it hides the silent path of a build without it.  Of a file whose #if/#else
+      groups have more than FULL_PRODUCT combinations, only every pair of arms is met, not every
+      triple.  Conditions are matched as text.  A `!(...)` group is ignored, so an expiry test written as one is missed;
       an outer condition is never evaluated, so a report under `else if (!ret)` does not
       cover a later silent `!ret`.
   R2  (void) cast of an RM status helper (`*_status`, `kms_rm_*`, `nv_rs_rmapi_*`,
@@ -37,6 +38,7 @@ import collections
 import glob
 import itertools
 import json
+import math
 import os
 import re
 import sys
@@ -56,6 +58,7 @@ GUARD_RE = re.compile(
     r"#\s*(ifdef|ifndef)\s+([A-Za-z_]\w*)"
     r"|#\s*if\s+(!\s*)?defined\s*\(?\s*([A-Za-z_]\w*)\s*\)?\s*$")
 STATUS_NAME_RE = re.compile(r"(?:\w*_status|kms_rm_\w*|nv_rs_rmapi_\w*|\w*_rm_control|\w*_rm_free\w*)")
+FULL_PRODUCT = 64  # scan every combination of #if arms of a file that has at most this many
 SILENT_OK_RE = re.compile(r"silent-ok:(.*?)(?:\*/|$)", re.M)
 
 
@@ -97,7 +100,8 @@ def _simple_guard(text):
 
 
 def _groups(lines):
-    """Each #if group: start line, explicit branch count, nesting depth, whether it has #else/#elif, guard."""
+    """Each #if group: start line, the text of its #if and #elif lines, explicit branch count, nesting depth, whether
+    it has #else/#elif, guard."""
     groups, stack = {}, []
     directives = list(_directives(lines))
     by_first = {first: (last, word) for first, last, word in directives}
@@ -105,6 +109,7 @@ def _groups(lines):
         if word.startswith("if"):
             stack.append(first)
             groups[first] = {
+                "arms": [_directive_text(lines, first, last)],
                 "branches": 1,
                 "depth": len(stack) - 1,
                 "else": False,
@@ -113,6 +118,8 @@ def _groups(lines):
         elif word in ("elif", "else") and stack:
             groups[stack[-1]]["branches"] += 1
             groups[stack[-1]]["else"] = True
+            if word == "elif":
+                groups[stack[-1]]["arms"].append(_directive_text(lines, first, last))
         elif word == "endif" and stack:
             stack.pop()
     return groups, by_first
@@ -131,9 +138,10 @@ def scan_configs(src):
     """(pick, polarity) pairs; `pick` has a branch index for each #if group with an #else or #elif, by its line.
 
     The first set gives all groups of one nesting depth the same index, so every arm is met inside every outer
-    arm. The second takes every pair of arms of two unrelated guards at least once: each guard gets a number, and
-    for every two branch indices one variant per bit of that number, and its inverse, chooses between them.
-    A guard that repeats, also negated, takes the same side everywhere in the second set."""
+    arm. The second gives every guard its own index: all combinations when there are at most FULL_PRODUCT, else every
+    pair of arms of two unrelated guards at least once (each guard gets a number, and for every two branch indices one
+    variant per bit of that number, and its inverse, chooses between them). A guard that repeats, also negated, takes
+    the same side everywhere in the second set; groups with #elif are the same guard only if all their lines match."""
     lines = _strip_c_lexical(src).split("\n")
     groups, directives = _groups(lines)
     macros = _complementary_macros(groups)
@@ -154,15 +162,28 @@ def scan_configs(src):
             add({k: by_depth[g["depth"]] for k, g in branched.items()}, pol)
 
     def name(k):
-        guard = groups[k]["guard"]
-        return guard[0] if guard else _directive_text(lines, k, directives[k][0])
+        g = groups[k]
+        if len(g["arms"]) > 1:
+            return tuple(g["arms"])
+        return g["guard"][0] if g["guard"] else g["arms"][0]
 
-    number = {n: i for i, n in enumerate(dict.fromkeys([*macros, *(name(k) for k in branched)]))}
+    def negated(g):
+        return bool(len(g["arms"]) == 1 and g["guard"] and not g["guard"][1])
+
+    arms = {m: 2 for m in macros}
+    for k, g in branched.items():
+        arms[name(k)] = max(arms.get(name(k), 2), g["branches"])
+    if math.prod(arms.values()) <= FULL_PRODUCT:
+        for picks in itertools.product(*(range(n) for n in arms.values())):
+            side = dict(zip(arms, picks))
+            add({k: side[name(k)] ^ negated(g) for k, g in branched.items()}, {m: not side[m] for m in macros})
+        return configs
+    number = {n: i for i, n in enumerate(arms)}
     for low, high in itertools.combinations(range(max(widest.values(), default=1)), 2):
         for bit in range(len(number).bit_length()):
             for inverse in (0, 1):
                 side = {n: (i >> bit & 1) ^ inverse for n, i in number.items()}
-                add({k: high if side[name(k)] ^ bool(g["guard"] and not g["guard"][1]) else low
+                add({k: high if side[name(k)] ^ negated(g) else low
                      for k, g in branched.items()}, {m: not side[m] for m in macros})
     return configs
 
@@ -411,7 +432,10 @@ class CFile:
             if re.search(r"(?:\.|->)\s*$", self.code[max(0, r.start() - 8):r.start()]):
                 continue  # a member of the same name
             b = self.block_of(r.start())
-            if self.braceless_body(r.start()):
+            cond = self.controlling_paren(r.start())
+            if cond is not None and re.search(r"&&|\|\||\?", self.code[cond:r.start()]):
+                other.append((r.start(), self.branch_end(cond)))  # `if (a && (var = ...))` may skip the write
+            elif self.braceless_body(r.start()):
                 other.append((r.start(), self.stmt_end(r.start())))
             elif re.search(r"[\w*]\s*$", self.code[self.stmt_start(r.start()):r.start()]):
                 other.append((r.start(), self.braces[b] if b is not None else limit))  # a declaration
