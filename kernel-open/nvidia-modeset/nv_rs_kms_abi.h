@@ -190,7 +190,7 @@ struct nv_rs_kms_memory {
 	u8  compressible;
 	u8  is_vidmem;
 	u8  no_scanout;
-	u8  kernel_uncached;	/* sysmem pages whose kernel linear map is uncached */
+	u8  kernel_cache;	/* sysmem kernel linear map: 0 write-back, 1 uncached, 2 write-combined */
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;

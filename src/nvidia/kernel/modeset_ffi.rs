@@ -1732,7 +1732,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
 /// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem/user-pages
 /// handle (`Backing::System` or `Backing::UserPages`) imported via `0x00003d06`.
 /// Pages whose kernel linear map is uncached are refused unless `allow_uncached`;
-/// `out_uncached` (may be null) then reports whether they are.
+/// `out_cache` (may be null) then reports the caching: 0 write-back, 1 uncached, 2 write-combined.
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
 #[unsafe(no_mangle)]
@@ -1745,7 +1745,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
     out_size: *mut u64,
     out_pin_token: *mut u64,
     allow_uncached: u8,
-    out_uncached: *mut u8,
+    out_cache: *mut u8,
 ) -> i32 {
     // SAFETY: C callers pass writable out pointers or we return -EINVAL; the RM API
     // and node locks serialize the acquire for the duration of this call.
@@ -1769,12 +1769,12 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
                 out_size,
                 out_pin_token,
                 allow_uncached != 0,
-                out_uncached,
+                out_cache,
             )
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            let _ = (h_client, h_memory, allow_uncached, out_uncached);
+            let _ = (h_client, h_memory, allow_uncached, out_cache);
             *out_pages = ptr::null_mut();
             *out_page_count = 0;
             *out_size = 0;

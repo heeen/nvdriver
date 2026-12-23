@@ -2427,7 +2427,7 @@ struct nv_rs_kms_bar1_revoker {
 };
 struct nv_rs_kms_memory {
     u64 handle_id; u64 size; u32 page_count;
-    u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout; u8 kernel_uncached;
+    u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout; u8 kernel_cache;
     u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_zap_done;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
@@ -2512,10 +2512,10 @@ static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (vo
 static int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
                                                  u64 *out_size, u64 *out_token,
-                                                 u8 allow_uncached, u8 *out_uncached) {
+                                                 u8 allow_uncached, u8 *out_cache) {
     (void)h_client; (void)h_mem; (void)out_pages; (void)out_cnt; (void)out_size; (void)out_token;
     (void)allow_uncached;
-    if (out_uncached) *out_uncached = 0;
+    if (out_cache) *out_cache = 0;
     return fail_sysmem_rc;
 }
 static void nv_rs_rmapi_os_release_kms_pages(u64 token) { (void)token; }

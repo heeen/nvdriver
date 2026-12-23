@@ -547,7 +547,7 @@ unsafe extern "C" {
         out_page_count: *mut u32,
         out_pin_token: *mut u64,
         allow_uncached: bool,
-        out_uncached: *mut u8,
+        out_cache: *mut u8,
     ) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_acpi_nvpcf_present() -> bool;
@@ -8836,7 +8836,7 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
     out_size: *mut u64,
     out_pin_token: *mut u64,
     allow_uncached: bool,
-    out_uncached: *mut u8,
+    out_cache: *mut u8,
 ) -> i32 {
     // SAFETY: caller holds nv_rs_rmapi_lock; out pointers were checked non-null.
     unsafe {
@@ -8883,7 +8883,7 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
             out_page_count,
             out_pin_token,
             allow_uncached,
-            out_uncached,
+            out_cache,
         );
         if rc == 0 {
             *out_size = bytes;

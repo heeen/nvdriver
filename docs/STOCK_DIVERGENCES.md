@@ -498,7 +498,7 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ### SD-33: 620 clients cannot subscribe to NVKMS events
-- **Stock:** 620 `DECLARE_DYNAMIC_DPY_INTEREST` and `DECLARE_EVENT_INTEREST` select the events a file queues, and `GET_NEXT_EVENT` drains them.
+- **Stock:** 620 `DECLARE_EVENT_INTEREST` selects the events a file queues, and `GET_NEXT_EVENT` drains them. `DECLARE_DYNAMIC_DPY_INTEREST` succeeds without doing anything (620.85.02 `nvkms.c`: `DeclareEventInterest`, `GetNextEvent`, `DeclareDynamicDpyInterest`).
 - **nvdriver:** all three return `-EINVAL` to a client that allocated its device with a 620 version string. 580 clients are served.
 - **Why:** the 620 `GET_NEXT_EVENT` layout is not ported. If a subscription were accepted, the first hotplug would leave `poll()` readable for ever. For the same reason interest that a client declared before its first `ALLOC_DEVICE` queues nothing once that call selects the 620 ABI.
 - **Stock's likely reason:** not applicable, this is a missing port.

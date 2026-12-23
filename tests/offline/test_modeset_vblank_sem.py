@@ -42,6 +42,37 @@ def extract_function(source: str, name: str) -> str:
 
 
 class ModesetVblankSemTests(unittest.TestCase):
+    def test_sysmem_is_mapped_with_the_caching_of_its_linear_map(self) -> None:
+        rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
+        reported = re.search(r"\*out_cache = (.*);", rmapi).group(1)
+        code = f"""
+#include <assert.h>
+#include <stdbool.h>
+typedef unsigned char u8;
+typedef int pgprot_t;
+enum {{ PAGE_KERNEL = 10 }};
+#define pgprot_noncached(p) ((p) + 1)
+#define pgprot_writecombine(p) ((p) + 2)
+struct a {{ bool kernel_uc, kernel_wc; }};
+{extract_function(MODESET_C.read_text(encoding="utf-8"), "kms_sysmem_prot")}
+static pgprot_t prot(bool uc, bool wc)
+{{
+    struct a s = {{ uc, wc }}, *alloc = &s;
+    return kms_sysmem_prot({reported});
+}}
+int main(void)
+{{
+    assert(prot(false, false) == PAGE_KERNEL);
+    assert(prot(true, false) == pgprot_noncached(PAGE_KERNEL));
+    assert(prot(true, true) == pgprot_writecombine(PAGE_KERNEL));
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "t")
+            subprocess.run(["cc", "-Wall", "-Werror", "-x", "c", "-", "-o", exe], input=code, text=True, check=True)
+            subprocess.run([exe], check=True)
+
     def test_enable_disable_handle_ownership_and_stock_validate(self) -> None:
         source = MODESET_C.read_text(encoding="utf-8")
         fns = "\n\n".join(
@@ -167,7 +198,7 @@ struct nv_rs_kms_memory {
 typedef struct { long long v; } atomic64_t;
 static inline long long atomic64_read(const atomic64_t *a) { return a->v; }
 struct nv_rs_kms_head_state {
-    bool hw_win_off;
+    bool hw_win_off, hw_win_off_unconfirmed;
     struct nv_rs_kms_device *dev;
     u32 vblank_seq;
     u64 virt_vblank_seq;
@@ -181,6 +212,7 @@ struct nv_rs_kms_head_state {
 };
 struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; };
 struct nv_rs_kms_device {
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
     struct list_head vblank_sem_list;
     atomic_t vblank_sem_count;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];

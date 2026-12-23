@@ -8583,12 +8583,12 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
                                      u64 *out_pin_token,
-                                     bool allow_uncached, u8 *out_uncached);
+                                     bool allow_uncached, u8 *out_cache);
 int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
                                      struct page ***out_pages,
                                      u32 *out_page_count,
                                      u64 *out_pin_token,
-                                     bool allow_uncached, u8 *out_uncached)
+                                     bool allow_uncached, u8 *out_cache)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct page **pages;
@@ -8620,8 +8620,8 @@ int nv_rs_rmapi_os_acquire_kms_pages(u64 token, u64 expected_bytes,
         ret = -EOPNOTSUPP;
         goto out_unlock;
     }
-    if (out_uncached)
-        *out_uncached = alloc->kernel_uc;
+    if (out_cache)
+        *out_cache = alloc->kernel_wc ? 2 : alloc->kernel_uc;
     if (alloc->count < (u64)nr_pages) {
         ret = -EINVAL;
         goto out_unlock;

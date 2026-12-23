@@ -94,7 +94,7 @@ extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
 						 u32 *out_page_count,
 						 u64 *out_size,
 						 u64 *out_pin_token,
-						 u8 allow_uncached, u8 *out_uncached);
+						 u8 allow_uncached, u8 *out_cache);
 extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
 				      u64 index, u64 *out_value);
 extern int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
@@ -4535,8 +4535,8 @@ static struct nv_rs_kms_memory *kms_import_memory(struct nv_rs_kms_device *dev,
  * issues NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_FROM_FD (0x00003d06, 20 bytes)
  * so the imported memory object owns a real RM handle in `dev->h_client` and can
  * later be re-exported via `0x00003d05` (`EXPORT_OBJECT_TO_FD`) or bound to display. */
-/* allow_uncached: also take sysmem whose kernel linear map is uncached (mem->kernel_uncached);
- * its pages must then only be mapped uncached. */
+/* allow_uncached: also take sysmem whose kernel linear map is uncached or write-combined
+ * (mem->kernel_cache); its pages must then only be mapped with kms_sysmem_prot(). */
 static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device *dev,
 							u32 fd, struct file *rm_filp, u64 size,
 							u8 is_vidmem, bool allow_uncached,
@@ -4660,10 +4660,10 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 			u32 sys_page_count = 0;
 			u64 sys_size = 0;
 			u64 sys_pin_token = 0;
-			u8 sys_uncached = 0;
+			u8 sys_cache = 0;
 			int sys_rc = nv_rs_modeset_acquire_rm_sysmem_pages(
 				dev->h_client, h_mem, &sys_pages, &sys_page_count,
-				&sys_size, &sys_pin_token, allow_uncached, &sys_uncached);
+				&sys_size, &sys_pin_token, allow_uncached, &sys_cache);
 
 			if (sys_rc == 0) {
 				if (sys_size == 0 || aligned_size > sys_size) {
@@ -4686,7 +4686,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 				entry->mem.page_count = sys_page_count;
 				entry->mem.size = sys_size;
 				entry->mem.sysmem_pin_token = sys_pin_token;
-				entry->mem.kernel_uncached = sys_uncached;
+				entry->mem.kernel_cache = sys_cache;
 			} else if (sys_rc == -ENOMEM || sys_rc == -EBUSY) {
 				kms_destroy_mem_entry_sync(entry);
 				kfree(entry);
@@ -13499,6 +13499,19 @@ static long kms_vblank_sem_request(const struct nv_rs_kms_ioctl_params *p, u32 c
 	return 0;
 }
 
+/* Stock nv_alloc_kernel_mapping: the same caching as the linear map (mem->kernel_cache). */
+static pgprot_t kms_sysmem_prot(u8 kernel_cache)
+{
+	switch (kernel_cache) {
+	case 0:
+		return PAGE_KERNEL;
+	case 2:
+		return pgprot_writecombine(PAGE_KERNEL);
+	default:
+		return pgprot_noncached(PAGE_KERNEL);
+	}
+}
+
 /*
  * shortcut: stock imports a useFd surface's RM object at REGISTER_SURFACE
  * (`nvkms-surface.c:506-526`); here the retained export file is imported at
@@ -13519,10 +13532,8 @@ static struct nv_rs_kms_memory *kms_vblank_sem_map(struct nv_rs_kms_device *dev,
 		if (mem->is_vidmem && mem->bar1_phys)
 			mem->kmap_addr = (void __force *)ioremap_wc(mem->bar1_phys, mem->size);
 		else if (!mem->is_vidmem && mem->pages)
-			/* stock nv_alloc_kernel_mapping: same caching as the linear map */
 			mem->kmap_addr = vmap(mem->pages, mem->page_count, VM_MAP,
-					      mem->kernel_uncached ? pgprot_noncached(PAGE_KERNEL)
-								   : PAGE_KERNEL);
+					      kms_sysmem_prot(mem->kernel_cache));
 	}
 	if (!mem->kmap_addr) {
 		pr_warn_ratelimited("nvidia_rs_modeset: vblank sem surface not CPU-mappable (vidmem %u bar1 %d pages %d)\n",
