@@ -128,24 +128,49 @@ def _complementary_macros(groups):
 
 
 def scan_configs(src):
-    """(pick, polarity) pairs covering every #if arm and complementary one-arm guards; `pick`
-    has one branch index per nesting depth, so every arm is met inside every outer arm."""
+    """(pick, polarity) pairs; `pick` has a branch index for each #if group with an #else or #elif, by its line.
+
+    The first set gives all groups of one nesting depth the same index, so every arm is met inside every outer
+    arm. The second takes every pair of arms of two unrelated guards at least once: each guard gets a number, and
+    for every two branch indices one variant per bit of that number, and its inverse, chooses between them.
+    A guard that repeats, also negated, takes the same side everywhere in the second set."""
     lines = _strip_c_lexical(src).split("\n")
-    groups, _ = _groups(lines)
-    widest = collections.defaultdict(lambda: 1)
-    for g in groups.values():
-        widest[g["depth"]] = max(widest[g["depth"]], g["branches"])
-    picks = itertools.product(*(range(widest[d]) for d in range(max(widest, default=-1) + 1)))
+    groups, directives = _groups(lines)
     macros = _complementary_macros(groups)
+    branched = {k: g for k, g in groups.items() if g["else"]}
+    widest = collections.defaultdict(lambda: 1)
+    for g in branched.values():
+        widest[g["depth"]] = max(widest[g["depth"]], g["branches"])
+    configs = []
+
+    def add(pick, pol):
+        config = ({k: min(i, groups[k]["branches"] - 1) for k, i in pick.items()}, pol)
+        if config not in configs:
+            configs.append(config)
+
     polarities = [dict(zip(macros, bits)) for bits in itertools.product((False, True), repeat=len(macros))]
-    return [(pick, pol) for pick in picks for pol in polarities]
+    for by_depth in itertools.product(*(range(widest[d]) for d in range(max(widest, default=-1) + 1))):
+        for pol in polarities:
+            add({k: by_depth[g["depth"]] for k, g in branched.items()}, pol)
+
+    def name(k):
+        guard = groups[k]["guard"]
+        return guard[0] if guard else _directive_text(lines, k, directives[k][0])
+
+    number = {n: i for i, n in enumerate(dict.fromkeys([*macros, *(name(k) for k in branched)]))}
+    for low, high in itertools.combinations(range(max(widest.values(), default=1)), 2):
+        for bit in range(len(number).bit_length()):
+            for inverse in (0, 1):
+                side = {n: (i >> bit & 1) ^ inverse for n, i in number.items()}
+                add({k: high if side[name(k)] ^ bool(g["guard"] and not g["guard"][1]) else low
+                     for k, g in branched.items()}, {m: not side[m] for m in macros})
+    return configs
 
 
 def strip_c(src, pick, polarity=None):
     """Blank comments, string/char literals and preprocessor directives, keeping offsets.
 
-    Of each #if/#elif/#else group only branch `pick[depth]` (or the group's last branch when
-    it has fewer) is kept as code.  A one-arm group keeps its body unless `polarity` selects
+    Of each #if/#elif/#else group only branch `pick[line of its #if]` is kept as code.  A one-arm group keeps its body unless `polarity` selects
     the complementary guard, in which case the implicit empty arm is kept.  Scanning
     every `scan_configs` entry covers every branch while a function header split across
     branches stays balanced.
@@ -164,7 +189,7 @@ def strip_c(src, pick, polarity=None):
                 if g["guard"] and not g["else"] and g["guard"][0] in polarity:
                     want = 0 if polarity[g["guard"][0]] == g["guard"][1] else 1
                 elif g["else"]:
-                    want = min(pick[g["depth"]], g["branches"] - 1)
+                    want = pick[k]
                 else:
                     want = 0
                 stack.append([0, want])
@@ -190,6 +215,8 @@ def _strip_c_lexical(src, comments=None):
         c = src[i]
         if src.startswith("//", i):
             j = src.find("\n", i)
+            while j > 0 and src[:j].removesuffix("\r").endswith("\\"):  # a spliced line is still the comment
+                j = src.find("\n", j + 1)
             a, j = i, (n if j < 0 else j)
         elif src.startswith("/*", i):
             j = src.find("*/", i + 2)
@@ -496,7 +523,7 @@ def scan_c(src):
         try:
             f = CFile(src, pick, polarity)
         except ParseError as e:
-            failed.append((kept, f"#if branch {pick}: {e}"))
+            failed.append((kept, f"#if branches {pick} (0-based line: arm): {e}"))
             continue
         scanned |= kept
         found += [fd for fd in _scan_c(f) if fd not in found]
@@ -540,7 +567,8 @@ def _scan_c(f):
                     branches.append((cond, f.branch_end(cond)))
                     findings.append((f.line(cond), "R1",
                                      f"{m.group(0).rstrip('( ')} expiry branch without a report"))
-                continue
+                if not _bypassable(m.group(0), "X", text):
+                    continue  # else a later test of the assigned result still sees the expiry
         stmt0 = f.stmt_start(m.start())
         a = re.search(r"\b([A-Za-z_]\w*)\s*=\s*$", code[stmt0:m.start()])
         if not a:
