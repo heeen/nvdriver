@@ -688,6 +688,13 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_suspend(gpu_id: u32) {
         let suspend_fn = {
             let _guard = LockGuard::acquire();
             irqs_mut().set_gpu_suspended(gpu_id & 0x1f, true);
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                // Lock order as in `nv_rs_modeset_notify_resume`.
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                // SAFETY: the guard above is the node lock, and no reference to the node is held here.
+                crate::rmapi_node::keep_modeset_devices_locked(gpu_id);
+            }
             reg_mut().callbacks().map_or(0, |cb| cb.suspend)
         };
         if suspend_fn != 0 {
@@ -705,6 +712,12 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
         let resume_fn = {
             let _guard = LockGuard::acquire();
             irqs_mut().set_gpu_suspended(gpu_id & 0x1f, false);
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                crate::rmapi_node::restore_modeset_devices_locked(gpu_id);
+            }
             reg_mut().callbacks().map_or(0, |cb| cb.resume)
         };
         if resume_fn != 0 {

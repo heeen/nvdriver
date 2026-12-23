@@ -622,8 +622,12 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return -EBUSY;
     }
 
-    nv_rs_modeset_notify_suspend(gpu_id);
+    /* The display's teardown talks to GSP-RM: not on a lost GPU, and the GPU can be gone after it. */
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    if (!lost) {
+        nv_rs_modeset_notify_suspend(gpu_id);
+        lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    }
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id);

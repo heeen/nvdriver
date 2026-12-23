@@ -5428,6 +5428,15 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 	struct nv_rs_kms_device *kms = nv_dev->kms_dev;
 	struct nv_rs_gem_object *nv_gem, *next;
 
+	/* a system resume that failed never took the saved display state, which holds framebuffers */
+	if (nv_dev->dev && nv_dev->dev->mode_config.suspend_state) {
+#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
+		drm_atomic_commit_put(nv_dev->dev->mode_config.suspend_state);
+#else
+		drm_atomic_state_put(nv_dev->dev->mode_config.suspend_state);
+#endif
+		nv_dev->dev->mode_config.suspend_state = NULL;
+	}
 	if (!kms)
 		return;
 	WRITE_ONCE(nv_dev->kms_dev, NULL);
@@ -5722,13 +5731,22 @@ static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id)
 	return dev;
 }
 
+/* Saves the display state and turns every head off, while the display session still works. Stock leaves both to a VT
+ * switch before the suspend (620.85.02 nvidia-drm-drv.c:2449-2463); nvdriver asks for none.
+ * stock divergence SD-47. */
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+	int ret;
 
 	if (!dev)
 		return;
-	drm_kms_helper_poll_disable(dev);
+	ret = drm_mode_config_helper_suspend(dev);
+	if (ret) {
+		pr_err("nvidia_rs_drm: gpu_id=0x%x: heads not turned off for the suspend (%d), the picture will not be restored\n",
+		       gpu_id, ret);
+		drm_kms_helper_poll_disable(dev);
+	}
 	drm_dev_put(dev);
 }
 
@@ -5744,13 +5762,51 @@ static void nv_rs_drm_send_hotplug(struct drm_device *dev)
 	drm_dev_exit(idx);
 }
 
+/* A commit that fails in atomic_flush leaves DRM with a head that is on and hardware that is off: the monitor is gone or
+ * another one, or the suspend did not turn the head off in DRM. Says so, and marks the link bad, so that the next
+ * commit of the client is a full modeset. The modeset module does one for any commit to such a head. */
+static void nv_rs_drm_check_lit(struct drm_device *dev)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct nv_rs_kms_device *kms;
+	u32 i;
+	int idx;
+
+	drm_modeset_lock_all(dev);
+	kms = nv_rs_kms_enter(nv_dev, &idx);
+	for (i = 0; kms && i < nv_dev->num_connectors; i++) {
+		struct drm_connector *conn = &nv_dev->connectors[i].base;
+		struct drm_crtc *crtc = conn->state ? conn->state->crtc : NULL;
+
+		if (!crtc || !crtc->state || !crtc->state->active ||
+		    nv_rs_kms_head_lit(kms, to_nv_crtc(crtc)->head))
+			continue;
+		pr_err("nvidia_rs_drm: gpu_id=0x%x: head %u (%s) is dark after the resume, waiting for a modeset\n",
+		       nv_dev->gpu_id, to_nv_crtc(crtc)->head, conn->name);
+		conn->state->link_status = DRM_LINK_STATUS_BAD;
+	}
+	nv_rs_kms_exit(idx);
+	drm_modeset_unlock_all(dev);
+}
+
+/* Lights the heads again as they were. Without a display session (kms_resume_session failed) the check of the saved
+ * state fails, and the heads stay off. The hotplug event makes the client look at its outputs either way. */
 static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+	int ret;
 
 	if (!dev)
 		return;
-	drm_kms_helper_poll_enable(dev);
+	if (dev->mode_config.suspend_state) {
+		ret = drm_mode_config_helper_resume(dev);
+		if (ret)
+			pr_err("nvidia_rs_drm: gpu_id=0x%x: display state not restored after the resume (%d), heads are off\n",
+			       gpu_id, ret);
+	} else {
+		drm_kms_helper_poll_enable(dev);
+	}
+	nv_rs_drm_check_lit(dev);
 	nv_rs_drm_send_hotplug(dev);
 	drm_dev_put(dev);
 }

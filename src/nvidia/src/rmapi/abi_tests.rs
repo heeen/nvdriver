@@ -401,16 +401,21 @@ fn gpu_id_info_of_a_lone_gsp_gpu() {
         minor_number: 0,
         dev_name: [0; 10],
     };
-    table
-        .add(Gpu {
-            card,
-            extra: 0,
-            excluded: false,
-            attached: None,
-            facts: Some(facts),
-            opens: 0,
-        })
-        .unwrap();
+    let gpu = Gpu {
+        card,
+        extra: 0,
+        excluded: false,
+        attached: None,
+        facts: Some(facts),
+        opens: 0,
+    };
+    // a GPU removed during a system sleep leaves nothing to the next one in its slot
+    table.add(gpu).unwrap();
+    table.set_display_asleep(0xd00, true);
+    assert!(table.display_asleep(0xd00));
+    table.remove(0xd00).unwrap();
+    table.add(gpu).unwrap();
+    assert!(!table.display_asleep(0xd00));
     table.open(0).unwrap();
     let attached = table.attached(0).unwrap();
     assert_eq!(attached.sli_status, 0x41);

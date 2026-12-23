@@ -7155,8 +7155,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             freed += 1;
         }
         let server = &self.server;
-        self.classes
-            .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
+        self.classes.remove_gpu_except(gpu_id, |e| {
+            should_skip_client(e.client, server.client_owner(e.client))
+        });
         self.classes.channels.recover_retired_channels_with_memory(
             engine,
             &mut self.classes.memory,

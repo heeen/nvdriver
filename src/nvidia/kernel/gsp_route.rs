@@ -13885,6 +13885,43 @@ fn find_owned_root_any(client: u32, owner: u64) -> Option<Mirror> {
         .map(|r| table()[r.mirror_idx as usize])
 }
 
+/// After a system sleep: the display module's clients still have their device and subdevice here, but the new GSP-RM
+/// session knows none of them. Allocates each client, device and subdevice there again, as `post_alloc` did the first
+/// time, so that the module can allocate its display objects below them. A client that GSP-RM refuses ends the walk:
+/// its module then gets no display objects and reports that itself.
+#[inline(never)]
+pub(crate) fn restore_modeset_devices(node: &mut Node, gpu: u32) {
+    if ga10x::get(gpu).is_none() {
+        return;
+    }
+    loop {
+        let server = &node.server;
+        // a restored client has a root mirror again
+        let Some(dev) = node.classes.device_on_matching(gpu, |client| {
+            server.client_owner(client) == Some(KERNEL_MODESET_OWNER) && find_root(gpu, client).is_none()
+        }) else {
+            return;
+        };
+        let (client, device) = (dev.client, dev.handle);
+        let subdevice = node.classes.first_subdevice_for_gpu(client, Some(gpu));
+        let mut params = [0u8; 56];
+        let mut st = post_alloc(node, client, client, device, 0x80, &mut params, KERNEL_MODESET_OWNER);
+        if let (Some(0), Some(sub)) = (st, subdevice) {
+            st = post_alloc(node, client, device, sub, 0x2080, &mut params[..4], KERNEL_MODESET_OWNER);
+        }
+        trace(
+            b"resume: display client restored (client, device, status)\0",
+            client,
+            device,
+            st.unwrap_or(ST_INVALID_STATE),
+            0,
+        );
+        if st != Some(0) {
+            return;
+        }
+    }
+}
+
 /// Drops the display bookkeeping of `client` on `gpu` only.  Scoping it to the GPU is what keeps a close
 /// from clearing the records of a live session on another GPU that happens to hold the same client number.
 fn purge_modeset_client(gpu: u32, client: u32) {
