@@ -1008,6 +1008,12 @@ int main(void) {
     assert(foreign.refs == 0 && list_empty(&foreign.cb_list) && list_empty(&nv_rs_pending_waits));
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0);
 
+    /* Values that do not increase: success without waiting, as stock; no reference is taken. */
+    wp.pre_wait_value = 2;
+    assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == 0);
+    assert(gem.base.refs == 1 && g_mod_refs == 0 && list_empty(&nv_rs_pending_waits));
+    wp.pre_wait_value = 1;
+
     /* 4. Error & already-signaled paths of SEMSURF_FENCE_WAIT all balance mod_refs == 0. */
     init_semsurf_ctx(&gem, &ss);
     init_foreign_fence(&foreign, true); /* -ENOENT inline path */
