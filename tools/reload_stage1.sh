@@ -26,7 +26,8 @@
 # Exit status: 0 the reload completed. A failure before the teardown changes nothing and exits 1. A failure after it
 # restores the removed modules and exits 1 when the stack (and a display manager that was running) is back, 2 when the
 # stack is incomplete, 3 when the stack is back but the display manager did not start; the installed module files are
-# put back too. A completed load whose display manager does not start exits 3 as well, with the new files installed.
+# put back too. A completed load whose display manager does not start exits 3 as well, with the new files installed, and
+# one after which udev's exec queue could not be restarted exits 4: no device event is handled until it runs again.
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -88,7 +89,15 @@ trap 'rm -f -- "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")" "$(nv_rs_staged "${MO
     "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_drm.ko")" \
     "${NV_RS_RUNNING_BRIDGE}.new"
     put_back_installed || true
-    rm -rf -- "${STAGE}"; [ "${UDEV_STOPPED}" = 0 ] || udevadm control --start-exec-queue; nv_rs_show_log' EXIT
+    rm -rf -- "${STAGE}"; start_udev_queue || true; nv_rs_show_log' EXIT
+start_udev_queue() { # starts udev's queue if this run stopped it; a failure is reported and tried again at the exit
+    [ "${UDEV_STOPPED}" = 1 ] || return 0
+    if ! udevadm control --start-exec-queue; then
+        echo "error: could not restart udev's queue; run: udevadm control --start-exec-queue" >&2
+        return 1
+    fi
+    UDEV_STOPPED=0
+}
 # A reload that fails after the publication leaves MOD_DIR with the set it found, whatever stack is live: the next boot
 # must not load a replacement that was just rejected, nor a mix of old and new modules. All copies are written beside
 # their targets before the first is renamed, so a write that fails leaves the new set whole.
@@ -300,11 +309,13 @@ if [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; the
             "after a failed teardown. Boot the Stage ${RELOAD_STAGE} entry instead." >&2
         exit 1
     fi
-    for mod in nvidia_rs_modeset nvidia_rs_drm; do
-        ko="${STAGE2_MODESET_KO}"
-        if [ "${mod}" = nvidia_rs_drm ]; then
-            ko="${STAGE2_DRM_KO}"
-        fi
+    RESTORED=(nvidia_rs_modeset nvidia_rs_drm)
+    if [ "${RELOAD_STAGE}" = 2 ]; then
+        # the installed core takes the restored modules back when the new one does not load (post_load_failed)
+        RESTORED+=(nvidia_rs)
+    fi
+    for mod in "${RESTORED[@]}"; do
+        ko="${STAGE}/installed-${mod}.ko"
         if [ -d "/sys/module/${mod}" ] && ! nv_rs_module_runs_file "${mod}" "${ko}"; then
             echo "error: the running ${mod} is not the installed ${MOD_DIR}/${mod}.ko (their build IDs differ or are" \
                 "unknown), so a failed teardown could not restore it. Boot the Stage ${RELOAD_STAGE} entry instead." >&2
@@ -393,7 +404,7 @@ INIT_SYSTEM="$(nv_rs_init_system)"
 DM_SERVICE="$(nv_rs_dm_service "${INIT_SYSTEM}")"
 
 # Pre-flight health check (allow nvidia_rs_rt* normally parked in nv_rs_runtime_park_wait)
-STUCK_NV="$(ps -eLo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
+STUCK_NV="$(ps -eLo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
 if [ -n "${STUCK_NV}" ]; then
     echo "error: found uninterruptible (D-state) nvidia process; refusing to reload" >&2
     echo "${STUCK_NV}" >&2
@@ -760,10 +771,11 @@ wait_nvidia_rs_unloadable() {
 }
 
 # rmmod with a deadline (NV_RS_RMMOD_TIMEOUT seconds). A module exit that hangs leaves rmmod in D state: nothing can be
-# restored then, so the reload stops here without a rollback (as the bring-up guide's timed rmmods do).
+# restored then, so the reload stops here without a rollback (as the bring-up guide's timed rmmods do). The hung rmmod
+# must not hold the log's pipe (nv_rs_show_log waits for its end), the caller's output (fd 7) or the desktop lock (fd 9).
 timed_rmmod() { # timed_rmmod MODULE: rmmod's status; exits when it does not complete in time
     local limit="${NV_RS_RMMOD_TIMEOUT:-30}" pid i rc=0
-    rmmod "$1" &
+    rmmod "$1" > "${STAGE}/rmmod.log" 2>&1 7>&- 9>&- &
     pid=$!
     for (( i = 0; i < limit * 10; i++ )); do
         kill -0 "${pid}" 2>/dev/null || break
@@ -775,6 +787,7 @@ timed_rmmod() { # timed_rmmod MODULE: rmmod's status; exits when it does not com
         exit 1
     fi
     wait "${pid}" || rc=$?
+    cat -- "${STAGE}/rmmod.log" >&2 || true
     return "${rc}"
 }
 
@@ -833,8 +846,22 @@ rollback_teardown() { # rollback_teardown REASON: rebinds the GPU and restores e
     finish_recovery "${failed}"
 }
 
-# After the old core is removed, the removed modules are restored on the core this reload loads (Stage 2 from the copies
-# of the files that were installed, as for a failed teardown): the modules loaded so far are unloaded first.
+load_core() { # load_core KO
+    # uvm_sysfs_compat: libcuda checks /sys/module/nvidia_uvm/initstate before it opens /dev/nvidia-uvm and otherwise
+    # asks nvidia-modprobe -u for the stock module (masked in step 3): without it cuInit fails with 999
+    insmod "$1" \
+        compat_chardev_major=1 \
+        uvm_sysfs_compat=1 \
+        pci_target="${PCI_BDF}" \
+        runtime_engines=1 \
+        "${RELEASE_ARGS[@]}" \
+        "${EXTRA_ARGS[@]}" \
+        "${SAVED_DEVFILE_ARGS[@]}"
+}
+
+# After the old core is removed, the removed modules are restored on the core this reload loads, or, when that one does
+# not load, on the copy of the core that was installed (Stage 2 from the copies of the files that were installed, as for
+# a failed teardown): the modules loaded so far are unloaded first.
 LOADED_MODS=()
 # A Stage 2 load goes through restore_module too, on the replacements; a recovery uses the installed ones' copies again.
 INSTALLED_STAGE2=("${STAGE2_MODESET_KO}" "${STAGE2_DRM_KO}")
@@ -843,8 +870,16 @@ post_load_failed() { # post_load_failed REASON: exits 1
     STAGE2_MODESET_KO="${INSTALLED_STAGE2[0]}"
     STAGE2_DRM_KO="${INSTALLED_STAGE2[1]}"
     if [ ! -e /sys/module/nvidia_rs ]; then
-        echo "error: ${reason}; nvidia_rs is not loaded, so no module can be restored" >&2
-        finish_recovery 1
+        echo "error: ${reason}; loading the nvidia_rs that was installed before" >&2
+        if [ ! -f "${STAGE}/installed-nvidia_rs.ko" ] || ! load_core "${STAGE}/installed-nvidia_rs.ko"; then
+            echo "error: nvidia_rs is not loaded, so no module can be restored" >&2
+            finish_recovery 1
+        fi
+        # restore_module: the bridge that ran on that core, else the one installed with it
+        OLD_CORE=1
+        if [ -f "${STAGE}/installed-nvidia_rs_modeset_bridge.ko" ]; then
+            BRIDGE_KO="${STAGE}/installed-nvidia_rs_modeset_bridge.ko"
+        fi
     fi
     for (( i=${#LOADED_MODS[@]}-1; i>=0; i-- )); do
         if ! timed_rmmod "${LOADED_MODS[$i]}"; then
@@ -883,7 +918,8 @@ done
 
 REMOVED_MODS=()
 UNBOUND_NVIDIA_RS=0
-# 1 while the nvidia_rs.ko the reload found loaded is still in (restore_module: which bridge goes back on it)
+# 1 while the nvidia_rs.ko the reload found loaded is still in, or its installed copy was loaded again (restore_module:
+# which bridge goes back on it)
 OLD_CORE=0
 if [ -e /sys/module/nvidia_rs ]; then
     OLD_CORE=1
@@ -899,7 +935,7 @@ echo "=== 2. Unloading Stage 1/2 modules ==="
 # udev stays stopped until the new stack is loaded (the EXIT trap starts it again on any exit), so no event of the
 # unbound GPU loads a stock module in between.
 udevadm settle --timeout=10 || true
-udevadm control --stop-exec-queue
+udevadm control --stop-exec-queue || rollback_teardown "could not stop udev's queue"
 UDEV_STOPPED=1
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
     if module_loaded "${mod}"; then
@@ -944,16 +980,7 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
-# uvm_sysfs_compat: libcuda checks /sys/module/nvidia_uvm/initstate before it opens /dev/nvidia-uvm and otherwise
-# asks nvidia-modprobe -u for the stock module (masked above): without it cuInit fails with 999
-insmod "${RS_KO}" \
-    compat_chardev_major=1 \
-    uvm_sysfs_compat=1 \
-    pci_target="${PCI_BDF}" \
-    runtime_engines=1 \
-    "${RELEASE_ARGS[@]}" \
-    "${EXTRA_ARGS[@]}" \
-    "${SAVED_DEVFILE_ARGS[@]}" || post_load_failed "loading nvidia_rs failed"
+load_core "${RS_KO}" || post_load_failed "loading nvidia_rs failed"
 
 bind_nvidia_rs || post_load_failed "binding ${PCI_BDF} to nvidia_rs failed"
 
@@ -989,8 +1016,7 @@ else
 fi
 INSTALLED=() # the replacements are loaded: they stay installed
 
-udevadm control --start-exec-queue
-UDEV_STOPPED=0
+start_udev_queue || true # the new stack is loaded: the desktop starts either way
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm settle --timeout=10 || true
 
@@ -1004,4 +1030,5 @@ fi
 rm -f -- "${NV_RS_RUNNING_BRIDGE}"
 echo "=== Loaded modules ==="
 lsmod | grep -iE 'nvidia|drm'
+start_udev_queue || exit 4
 echo "=== Reload complete ==="
