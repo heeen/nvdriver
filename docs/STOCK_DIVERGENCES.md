@@ -787,8 +787,10 @@ a new entry starts at SD-26.
   `nvkms-surface.c:376-453`, "cannot scan out sysmem"). Neither rule depends on the display class; only a display on
   an SoC is exempt.
 - **nvdriver:** the fbdev console (`fbdev=1`), and a buffer that found no BAR1 window, live in system memory and are
-  flipped all the same, on every class without the core interlock. The commit reports success. Exception: from C97E
-  on, a dumb buffer in system memory has no DMA address here, and the commit fails with `-EINVAL`. DRM colour state
+  flipped all the same, on every class without the core interlock. Exception: from C97E on the flip needs a DMA
+  address. A dumb buffer in system memory has none, nor does an fbdev buffer whose mapping failed or has several
+  segments: `commit_head` then returns `-EINVAL` without a flip and nvidia-drm logs a warning. The DRM commit itself
+  reports success in all these cases. DRM colour state
   waits for the next flip from video memory, so a client that shows only system memory keeps the previous colours.
 - **Why:** the kernel console needs a CPU mapping, and system memory is what has one without BAR1. A TU104 refuses the
   flip (`CMDre 1 200 1 5 1d`); a core update interlocked with it waits forever, and with it every later modeset.
