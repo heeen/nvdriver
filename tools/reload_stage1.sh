@@ -597,6 +597,9 @@ cat > "${STAGE}/nvidia-rs-mask.conf" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
+if [ "${RELOAD_STAGE}" = 2 ]; then
+    printf 'install %s /bin/true\n' nvidia_modeset nvidia_drm >> "${STAGE}/nvidia-rs-mask.conf"
+fi
 # The installed bridge is replaced below while the running one stays loaded until the teardown removes it, and a
 # teardown that fails before that point leaves it running without the restore that would copy it to /run: the next
 # reload then finds neither file it could restore it from. Its copy goes to /run first, before any change.
@@ -968,12 +971,6 @@ echo "=== 3. Loading Stage ${RELOAD_STAGE} modules ==="
 if ! mv -fT -- "${STAGE}/nvidia-rs-mask.conf" /run/modprobe.d/nvidia-rs-mask.conf; then
     echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
     finish_recovery 1
-fi
-if [ "${RELOAD_STAGE}" = 2 ]; then
-    if ! printf 'install %s /bin/true\n' nvidia_modeset nvidia_drm >> /run/modprobe.d/nvidia-rs-mask.conf; then
-        echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
-        finish_recovery 1
-    fi
 fi
 
 modprobe drm_ttm_helper || true

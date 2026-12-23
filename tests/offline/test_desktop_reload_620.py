@@ -27,6 +27,7 @@ done
 udevadm() { echo "udevadm $*" >> /work/ops; [ "$*" != "${UDEVADM_FAIL:-}" ]; }
 insmod() {
     echo "insmod $*" >> /work/ops
+    cp /run/modprobe.d/nvidia-rs-mask.conf /work/mask
     [ "$(cat "$1")" != "${INSMOD_REJECT:-}" ] || return 1
     local module
     module="$(basename -- "$1" .ko)"
@@ -149,6 +150,7 @@ class Reload620Tests(unittest.TestCase):
                 capture_output=True, text=True, timeout=60,
             )
             ops = (work / "ops").read_text().splitlines() if (work / "ops").exists() else []
+            self.mask = (work / "mask").read_text().split("\n") if (work / "mask").exists() else []
             self.released = retained.read_text()
             self.installed = {ko.name.removesuffix(".ko"): ko.read_text() for ko in mod_dir.iterdir()}
             return result, ops
@@ -178,6 +180,8 @@ class Reload620Tests(unittest.TestCase):
         self.assertEqual(sorted(Path(p).name for p in installed),
                          [".nvidia_rs.ko.new", ".nvidia_rs_drm.ko.new", ".nvidia_rs_modeset.ko.new"])
         self.assertEqual(self.installed, {ko: ko for ko in STAGE2})
+        self.assertEqual(self.mask, [f"install {m} /bin/true" for m in
+                                     ("nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm")] + [""])
         self.assertFalse(any("bridge" in op or "nvidia-modeset" in op for op in ops), ops)
 
     def test_a_pinned_core_is_released_only_when_asked(self):
