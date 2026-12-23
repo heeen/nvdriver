@@ -269,6 +269,21 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`, `req_pte_kind`).
 - **Status:** open, to be checked against REA.
 
+### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
+- **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
+  into BAR1 (580.178.04 `nv-dmabuf.c:1089-1096`), and the last unmap releases it. `nv_dma_buf_mmap` (`:1230`) maps
+  whatever an importer's map left placed; with nothing placed it fails with `-EINVAL` ("Could not find first map
+  page"). A VMA does not keep the placement. A failed importer map reaches the importer as `-ENOMEM`.
+- **nvdriver:** the first importer map or the first CPU mmap places the export, each map and each VMA holds the
+  placement, and the last of them releases it. A failure says why: `-ENOSPC` for a full dynamic window, `-ENOMEM` for
+  host memory, `-ENODEV` once the runtime or GPU is gone.
+- **Why:** a CPU mapping has to work without an importer, and must not outlive the BAR1 range it points to.
+- **Stock's likely reason:** guess: mmap of such an export was added for the static BAR1 case.
+- **Suspect it when:** BAR1 stays in use while no importer has the buffer mapped (a VMA still holds it), or an mmap
+  that fails on stock works here.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
+- **Status:** open.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
@@ -696,6 +711,24 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** not applicable, this is a missing port.
 - **Suspect it when:** a 620 client does not notice a monitor being plugged in or removed; dmesg shows "620 NVKMS cmd 15" or "cmd 32 ... not ported".
 - **Code:** `src/nvidia/src/nvkms/mod.rs` (`CMD_620_TO_580`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_broadcast_hotplug_event`).
+- **Status:** open.
+
+### SD-45: a doubtful PCIe path to a dma-buf importer is a warning, not a refusal
+- **Stock:** 580.178.04 refuses a PCI importer on three chipsets (Grace TH500, Ampere Altra and AmpereOne,
+  `osinit.c:1857-1871`), unless it shares an upstream bridge with the GPU; it skips the check for passed-through GPUs
+  and on coherent platforms, and `NVreg_GrdmaPciTopoCheckOverride` overrides it (`nv-dmabuf.c:1042`,
+  `nv-pci.c:2156-2195`). From 615 on RM's chipset table decides instead (620.85.02 `osinit.c:2051-2056`,
+  `chipset_pcie.c` `pciePeerAccessCaps`), and a chipset it does not list is refused.
+- **nvdriver:** warns when `pci_p2pdma_distance()` finds no supported path, and allows the importer. `1` allows without
+  the warning, `2` refuses all, with `-EOPNOTSUPP` like the neighbouring checks where stock returns `-ENOTSUPP`. That
+  includes coherent platforms, where stock allows the importer before it reads the override (`nv-pci.c:2161-2168`).
+- **Why:** the kernel's list leaves out platforms that work and that stock allows, most Intel desktops among them, so
+  refusing would break them. The warning names the likely cause where data does get lost. nvdriver does not identify
+  the chipset the way RM does.
+- **Stock's likely reason:** `osinit.c` says it: these chipsets are incapable of PCIe peer-to-peer.
+- **Suspect it when:** an importer on such an ARM server attaches here, is refused on stock, and its data is wrong.
+  dmesg: `dma-buf: the kernel does not list the PCIe path`.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
 
 ## RM API objects

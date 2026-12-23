@@ -197,10 +197,6 @@ struct nv_rs_dmabuf_resolved {
     u32 num_ranges;
     u32 reserved;
 };
-struct nv_rs_dmabuf_range {
-    u64 bar1_offset;
-    u64 size;
-};
 extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_owner,
                                              bool admin, u32 h_client,
                                              u32 h_memory, u64 offset, u64 size,
@@ -1503,6 +1499,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
         .enable_pcie_relaxed_ordering = nv_rs_pci_relaxed_ordering_mode(),
+        .grdma_pci_topo_check_override = nv_rs_dmabuf_topo_check_override(),
     };
 
     (void)v;
@@ -11404,14 +11401,21 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
     for (i = 0; i < res->num_ranges; i++) {
         const struct nv_rs_dmabuf_range *r = &e->scratch[i];
 
-        if (r->bar1_offset >= (u64)bar1_len || r->size > (u64)bar1_len - r->bar1_offset)
+        if (r->size == 0 || ((r->bar1_offset | r->size) & (PAGE_SIZE - 1)))
+            goto unpin;
+        /* Deferred hybrid exports carry VRAM offsets; BAR1 placement happens at map time. */
+        if (res->reserved == 0 &&
+            (r->bar1_offset >= (u64)bar1_len || r->size > (u64)bar1_len - r->bar1_offset))
             goto unpin;
     }
     st = 0x00000051u; /* NV_ERR_NO_MEMORY */
     if (nv_rs_dmabuf_extents_reserve(e, res->num_ranges))
         goto unpin;
     for (i = 0; i < res->num_ranges; i++) {
-        e->ext[e->count].bar1_phys = bar1_start + (resource_size_t)e->scratch[i].bar1_offset;
+        if (res->reserved)
+            e->ext[e->count].bar1_phys = (resource_size_t)e->scratch[i].bar1_offset;
+        else
+            e->ext[e->count].bar1_phys = bar1_start + (resource_size_t)e->scratch[i].bar1_offset;
         e->ext[e->count].size = e->scratch[i].size;
         e->count++;
     }
