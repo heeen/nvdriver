@@ -2050,6 +2050,10 @@ impl Ga10xMem {
         } else {
             VfTlbInvalidate::VideoPdb(pdb, war)
         };
+        if self.pt_bar2 != 0 {
+            // stock calls `kbusFlush_HAL` before each `gvaspaceInvalidateTlb`; without the window the callers flush
+            self.try_drain_pt_writes()?;
+        }
         self.invalidate_locked(|| {
             command.issue(
                 || self.invalidate_wait(),
@@ -4410,7 +4414,8 @@ mod tests {
     const TOP: u64 = 0x6c0_0000;
 
     /// Runs `f` on a pool with the RTX 2080's placement. Its closure takes the page table accesses since its last call:
-    /// `r` and `w` through the write-combined window, `R` and `W` through PRAMIN, `m` and `u` the BAR2 mapping.
+    /// `r` and `w` through the write-combined window, `R` and `W` through PRAMIN, `m` and `u` the BAR2 mapping. The
+    /// trigger of a TLB invalidate is a `W` too.
     fn with_traced_pool(bar1: bool, f: impl FnOnce(&mut Ga10xMem, &mut dyn FnMut() -> std::vec::Vec<(char, u64)>)) {
         // SAFETY: valid all-zero.
         let mut mem = unsafe { crate::ga10x_gsp::Heap::<Ga10xMem>::zeroed() }.unwrap();
@@ -4425,6 +4430,7 @@ mod tests {
                     b'R' => Some(('r', at)),
                     b'Q' | b'W' => Some(('w', at)),
                     b'm' | b'u' => Some((kind as char, at)),
+                    b'w' if at == u64::from(fw::VF_MMU_INVALIDATE) => Some(('W', at)),
                     b'r' | b'w' if at >> 20 == 7 => Some((kind.to_ascii_uppercase() as char, at)),
                     _ => None,
                 })
@@ -4501,6 +4507,10 @@ mod tests {
             mem.wr64(FLOOR, 1);
             mem.drain_pt_writes();
             assert_eq!(taken(), [('r', win), ('w', 0), ('r', 0), ('r', win)]);
+            // a TLB invalidate must not overtake the entries it is for
+            mem.wr64(WINDOW, 1);
+            mem.tlb_invalidate(0).unwrap();
+            assert_eq!(taken(), [('w', win), ('r', win), ('W', u64::from(fw::VF_MMU_INVALIDATE))]);
             mem.unmap_pt_bar2();
             mem.wr64(WINDOW, 1);
             assert_eq!(taken(), [('u', 0), ('w', win)]);
@@ -4530,6 +4540,7 @@ mod tests {
             unsafe { fixture_bar1_read_fails(-19) };
             assert_eq!(mem.try_drain_pt_writes(), Err(-19));
             assert_eq!(mem.flush_pt_writes(), Err(-19));
+            assert_eq!(mem.tlb_invalidate(0), Err(-19));
             // SAFETY: as above.
             unsafe { fixture_bar1_read_fails(0) };
             mem.flush_pt_writes().unwrap();
