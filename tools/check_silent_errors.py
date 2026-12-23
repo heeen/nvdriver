@@ -439,8 +439,9 @@ class CFile:
             cond = self.controlling_paren(r.start())
             if cond is not None and re.search(r"&&|\|\||\?", self.code[cond:r.start()]):
                 other.append((r.start(), self.branch_end(cond)))  # `if (a && (var = ...))` may skip the write
-            elif self.braceless_body(r.start()):
-                other.append((r.start(), self.stmt_end(r.start())))
+            elif self.braceless_body(r.start()) or re.search(
+                    r"&&|\|\||\?", self.code[self.stmt_start(r.start()):r.start()]):
+                other.append((r.start(), self.stmt_end(r.start())))  # `a && (var = ...);` may skip the write
             elif re.search(r"[\w*]\s*$", self.code[self.stmt_start(r.start()):r.start()]):
                 other.append((r.start(), self.braces[b] if b is not None else limit))  # a declaration
             elif not self.encloses(b, home):
@@ -458,7 +459,8 @@ class CFile:
 
 # wait_*/schedule_timeout helpers return 0 when the time ran out.
 # `{x}` is a local: `state->ret` and `state.ret` are other values.
-EXPIRY = r"(?:!\s*{x}\b(?!\s*[-.\[(])|(?<![\w.])(?<!->){x}\s*(?:==|<=)\s*0\b|\b0\s*(?:==|>=)\s*{x}\b)"
+# `!!x` and `!x == 0` ask for success.
+EXPIRY = r"(?:(?<!!)!\s*{x}\b(?!\s*(?:[-.\[(]|[=!]=))|(?<![\w.!])(?<!->){x}\s*(?:==|<=)\s*0\b|\b0\s*(?:==|>=)\s*{x}\b)"
 # read(x)_poll_timeout* return 0 on success and -ETIMEDOUT on expiry, nothing else
 # (include/linux/iopoll.h), so a nonzero or negative result is the expiry.
 POLL_CMP = r"(?<![\w.])(?<!->){x}\s*(?:==\s*-\s*ETIMEDOUT|!=\s*0|<\s*0)\b"

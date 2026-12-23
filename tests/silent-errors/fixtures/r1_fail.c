@@ -263,3 +263,37 @@ int short_circuit_write(int debug)
 		return -EIO;
 	return 0;
 }
+
+/* `!!ret` and `!ret == 0` report the success, not the expiry. */
+int double_negation_reports_success(void)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	if (!!ret)
+		pr_info("completed");
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
+
+int negation_compared_reports_success(void)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	if (!ret == 0)
+		pr_info("completed");
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
+
+/* The write may not run, so `ret` can still be the expired wait. */
+int short_circuit_statement(int debug)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	debug && (ret = 1);
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
