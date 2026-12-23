@@ -2894,6 +2894,15 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
 - **Status:** open.
 
+### SD-92: opt-in override of Turing's BAR1 size straps
+- **Stock:** 580 and 620 never write the straps, so a Turing board offers a BAR1 of 64 to 256 MiB.
+- **nvdriver:** with `turing_bar1_straps=1` the driver overrides them at probe and after every reset or resume, so the board offers a BAR1 that covers its video memory. Off by default. The encoding comes from NvStrapsReBar, not from the stock driver; the driver checks that the board then advertises the size. More in [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
+- **Why:** the whole video memory becomes visible to the CPU and to other PCIe devices.
+- **Stock's likely reason:** guess: a product decision, boards of that time were not validated with a large BAR1.
+- **Suspect it when:** `turing_bar1_straps=1` is set and BAR1 has no address, or memory decode stays off after a resume or a reset.
+- **Code:** `kernel-open/nvidia/turing_bar1.c`.
+- **Status:** open.
+
 ## System memory allocation
 
 ### SD-162: the RM API holds system memory up to 7/8 of RAM
