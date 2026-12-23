@@ -253,15 +253,20 @@ fn time_map(g: &mut Ga10xGpu, phys: u64) -> Result<(u64, u64), i32> {
     let mut best = (u64::MAX, u64::MAX);
     for _ in 0..TIMED_ROUNDS {
         let root = g.mem.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+        // mapping and `free_space` need the root's table list
+        if let Err(e) = g.mem.register_vas_pages(root, &[root]) {
+            g.mem.free(root, 0x1000);
+            return Err(e);
+        }
         let start = now_ns();
         let mapped = g
             .mem
             .map4k_range_vram(root, VA, phys, PAGES, 0)
-            .and_then(|()| g.mem.fb_flush());
+            .and_then(|()| g.flush_pt_writes());
         let middle = now_ns();
         let unmapped = mapped
             .and_then(|()| g.mem.unmap4k_range(root, VA, PAGES))
-            .and_then(|()| g.mem.fb_flush());
+            .and_then(|()| g.flush_pt_writes());
         let end = now_ns();
         g.mem.invalidate_pd0_cache_root(root);
         free_space(g, root);
@@ -336,13 +341,15 @@ mod tests {
     use crate::ga10x_gsp::{
         with_test_malformed_reply_transport, with_test_rm_replies, with_test_running_no_send_transport,
     };
-    use nv_rs_core::gpu::ga10x_gsp::StaticInfo;
+    use nv_rs_core::gpu::ga10x_gsp::{StaticInfo, SysmembarFlush};
     use nv_rs_core::gpu::gsp_rpc::func::UPDATE_BAR_PDE;
 
     unsafe extern "C" {
         fn fixture_gsp_bar2_window(mode: u32);
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_gsp_regs_of(pci: *mut c_void);
     }
 
     /// The kernel-unit adapter aborts on a register access, so reaching the end proves there was none.
@@ -382,6 +389,35 @@ mod tests {
                 });
             });
         }
+    }
+
+    /// The timed root is not one of `vas_server_pdes`: without its own table list nothing can be mapped into it.
+    #[test]
+    fn timing_maps_into_its_own_root_and_frees_every_table() {
+        with_test_running_no_send_transport(|gsp| {
+            with_test_control_gpu(0x7777_0047, gsp, || {
+                let g = get(0x7777_0047).expect("test gpu");
+                // SAFETY: the fixture's handle is owned here until the close below.
+                let pci = unsafe { fixture_pci_create() };
+                g.sys.open(pci, 0x1000).unwrap();
+                g.mem
+                    .init_zero_fb(pci, StaticInfo::default(), false, false, &mut g.sys)
+                    .unwrap();
+                g.mem.flush_mode = SysmembarFlush::LegacyUflush;
+                // SAFETY: flags of the single-threaded test adapter; the handle stays open until they are off.
+                unsafe { (fixture_gsp_regs(true), fixture_gsp_regs_of(pci)) };
+                let timed = time_map(g, 0x1000);
+                // SAFETY: as above.
+                unsafe { fixture_gsp_regs(false) };
+                assert!(timed.is_ok(), "{timed:?}");
+                assert_eq!((g.mem.int_used, g.mem.test_vas_pages_len()), (0, 0));
+                g.mem.fini();
+                g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+                // SAFETY: the pool is gone and the handle is still owned here.
+                assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            });
+        });
     }
 
     #[test]
@@ -461,9 +497,6 @@ mod tests {
     /// Dynamic BAR1 still changes tables after `close`, so they must not go through BAR2 by then, lost GPU or not.
     #[test]
     fn close_moves_page_tables_off_the_window_even_when_the_gpu_is_gone() {
-        unsafe extern "C" {
-            fn fixture_gsp_regs(on: bool);
-        }
         with_test_running_no_send_transport(|gsp| {
             with_test_control_gpu(0x7777_0044, gsp, || {
                 let g = get(0x7777_0044).expect("test gpu");
