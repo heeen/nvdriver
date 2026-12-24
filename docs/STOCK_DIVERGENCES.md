@@ -56,24 +56,35 @@ a new entry starts at SD-26.
 
 ### SD-36 — Transport-level `VOLT_RAIL` SET fixed-surface ownership, live `VOLT_SET_VOLTAGE` unretired tracking, and late partial-retirement retention
 
-- **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`; `_nv012207rm` `0x941cc4`–`0x941d5d`, `_nv017944rm` `0x94246f`–`0x9424a0`, `_nv060974rm` `0x9c5fbc`–`0x9c5ff0`, `_nv052461rm` `0xa06515`, `_nv052441rm` `0xa07230`–`0xa0729f`, `_nv028625rm` `0x5726f2`, `_nv028653rm` `0x571fc0`–`0x572001`, `_nv013403rm` `0x5735f4`–`0x57363d` / `0x573678`–`0x5736f5` / `0x5737b0`–`0x573818` and length gate `0x5736fc`–`0x573708`, `_nv052433rm` `0xa076fa`–`0xa07709`, `_nv028656rm` `0x571de4` / `0x571dfd` / `0x571e20`–`0x571e41`, `_nv028651rm` `0x571cd0`–`0x571cfa`). In these observed functions, only a reply-wait timeout (`0x65`) with a lookup hit transitions a sequence to untyped phase 3 via `_nv028625rm` (non-`0x65` wait errors at `_nv052441rm` `0xa07230` leave phase 2), with no `0x1e5770` fixed-surface lock (`_nv017944rm` clears `+0xa8` on return) and no per-RPC-kind unretired query for live `0x0e/0x02` (`_nv060974rm`); `_nv013403rm` logs MSGQ message-number and checksum mismatches (`0x5735f4`–`0x57363d`, `0x573678`–`0x5736f5`, `0x5737b0`–`0x573818`) and stores the wire number plus one at `0x5736e7`–`0x5736f5` before the subsequent length gate (`0x5736fc`–`0x573708`), copy, and reply matching/retirement; on the phase-3 path `_nv052433rm` (`0xa076fa`–`0xa07709`) ignores `_nv028653rm`'s return status and calls `_nv028656rm` unconditionally, where `_nv028656rm` clears the sequence entry (`0x571dfd`) unless its PMU-mode guard (`0x571de4`, `0x571e20`–`0x571e41`, matching `_nv028651rm` lookup at `0x571cd0`–`0x571cfa`) rejects when `PMU+0x56c` is set; and `_nv028653rm` ignores command-heap release status.
-- **nvdriver**: `pmu_fbq::Transport` adds `FixedSurface::VoltRailSet` and tracks all cancelled live `0x0e/0x02` sequence IDs via `cancelled_volt_set_mask` (`Transport::has_unretired_voltage_set`, classified from the original outbound request before any wait or copy). Disjointness between `VoltRailSet`, `VoltRailStatus`, and live `0x0e/0x02` relies on the caller-tagging precondition: group `VOLT_RAIL` `CMD_SET` callers must explicitly pass `FixedSurface::VoltRailSet` (an unscoped group timeout leaves the `VoltRailSet` owner unset), and live `0x0e/0x02` callers must remain unscoped (scoping a live `0x0e/0x02` as `VoltRailSet` records both the `VoltRailSet` owner and the `cancelled_volt_set_mask` bit). `Transport::receive()` checks per-element MSGQ framing validity (`message.number == expected && checksum_ok`, independent of the saturating `irregular_messages` counter) before matching or retiring a mutating voltage owner (`VoltRailSet` or live `0x0e/0x02`): an active mutating voltage match refuses with `Err(INVALID_STATE)` before completing `pending`, while a corrupt late frame naming a cancelled mutating voltage owner is never retired or released — inside any `Transport::poll()` waiting pass (memory, queue, reply, or public `wait`, including its post-expiry pass; scope restored on every exit including errors), `receive()` retains the cancelled owner, keeps `ExecuteOutcome::irregular == true` (so `FAN_LOAD`/SD-28 still classifies as `Uncertain`, with no false ACK), and continues draining so clean replies and events (such as unload `DETACHED`) for other waiters complete normally, whereas direct `receive()`, IRQ service, and `try_acquire_*` refuse immediately with `Err(INVALID_STATE)`. Same-object reinit requires expected continuation `next_number` and refuses restarted-at-1 voltage replies. A generic `next_number` reset on `shut_down()` is held independently pending firmware/stock evidence. `Transport` further exposes `Transport::has_unretired_voltage_mutation_or_rail_set` (combined same-session live `0x0e/0x02` or `VoltRailSet` predicate), `Transport::try_acquire_voltage_set` (one bounded service pass shared with `try_acquire_fixed_surface`), `Transport::execute_outcome` (delegating to `execute_with_scratch_outcome`), and sticky `voltage_authority_lost` (`Transport::has_lost_voltage_authority`) latched in `shut_down()` before clearing records when an active or cancelled live `0x0e/0x02` or `VoltRailSet` is abandoned (rejecting voltage and `VoltRailSet` reacquisition with `Err(INVALID_STATE)` on the same `Transport` across `receive_init()` while leaving unrelated traffic and `VoltRailStatus` independent and keeping `has_failed()` unchanged). On clean-framed late reply, `cancelled_mask` clears before `retire()` while fixed voltage surfaces (`VoltRailSet` and `VoltRailStatus`) and live-voltage tracking release only after `retire()` succeeds, so a late partial-retirement failure retains ownership (`VoltRailSet`, `VoltRailStatus`, or live `0x0e/0x02`) and keeps the retained sequence ID reserved in `sequence_in_use()` across 64-sequence wrap. Fan cooler and THERM surfaces release when the cancelled entry is taken, before `retire()`. Empty tracking or `has_lost_voltage_authority() == false` on a freshly constructed `Transport` does not prove retirement across a replaced transport or session boundary, and does not resolve FBQ wire stale-sequence aliases (`+0x14` carries no wire generation/cookie).
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`; `_nv012207rm` `0x941cc4`–`0x941d5d`, `_nv017944rm` `0x94246f`–`0x9424a0`, `_nv060974rm` `0x9c5fbc`–`0x9c5ff0`, `_nv052461rm` `0xa06515`, `_nv052441rm` `0xa07230`–`0xa0729f`, `_nv028625rm` `0x5726f2`, `_nv028653rm` `0x571fc0`–`0x572001`, `_nv013403rm` `0x5735f4`–`0x57363d` / `0x573678`–`0x5736f5` / `0x5737b0`–`0x573818` and length gate `0x5736fc`–`0x573708`, `_nv052433rm` `0xa076fa`–`0xa07709`, `_nv028656rm` `0x571de4` / `0x571dfd` / `0x571e20`–`0x571e41`, `_nv028651rm` `0x571cd0`–`0x571cfa`, `_nv052510rm` `0xa194fc` / `0xa1951d` / `0xa19562`–`0xa19575`, `_nv051847rm` `0x9f6f90`–`0x9f6fa2`). In these observed functions, only a reply-wait timeout (`0x65`) with a lookup hit transitions a sequence to untyped phase 3 via `_nv028625rm` (non-`0x65` wait errors at `_nv052441rm` `0xa07230` leave phase 2), with no `0x1e5770` fixed-surface lock (`_nv017944rm` clears `+0xa8` on return) and no per-RPC-kind unretired query for live `0x0e/0x02` (`_nv060974rm`); `_nv013403rm` logs MSGQ message-number and checksum mismatches (`0x5735f4`–`0x57363d`, `0x573678`–`0x5736f5`, `0x5737b0`–`0x573818`) and stores the wire number plus one at `0x5736e7`–`0x5736f5` before the subsequent length gate (`0x5736fc`–`0x573708`), copy, and reply matching/retirement; on the phase-3 path `_nv052433rm` (`0xa076fa`–`0xa07709`) ignores `_nv028653rm`'s return status and calls `_nv028656rm` unconditionally, where `_nv028656rm` clears the sequence entry (`0x571dfd`) unless its PMU-mode guard (`0x571de4`, `0x571e20`–`0x571e41`, matching `_nv028651rm` lookup at `0x571cd0`–`0x571cfa`) rejects when `PMU+0x56c` is set; and `_nv028653rm` ignores command-heap release status; while `_nv052510rm` tests saved interrupt bits `0x40` (`0xa1951d`) and `0x10` (`0xa19562`–`0xa19575`, conditional `+0x2a0` dispatch) separately and `_nv051847rm` (`0x9f6f90`–`0x9f6fa2`) separately branches on converted INIT status, no stock sticky transport-level Falcon-halt flag is observed on these paths.
+- **nvdriver**: `pmu_fbq::Transport` adds `FixedSurface::VoltRailSet` and tracks all cancelled live `0x0e/0x02` sequence IDs via `cancelled_volt_set_mask` (`Transport::has_unretired_voltage_set`, classified from the original outbound request before any wait or copy). Disjointness between `VoltRailSet`, `VoltRailStatus`, and live `0x0e/0x02` relies on the caller-tagging precondition: group `VOLT_RAIL` `CMD_SET` callers must explicitly pass `FixedSurface::VoltRailSet` (an unscoped group timeout leaves the `VoltRailSet` owner unset), and live `0x0e/0x02` callers must remain unscoped (scoping a live `0x0e/0x02` as `VoltRailSet` records both the `VoltRailSet` owner and the `cancelled_volt_set_mask` bit). `Transport::receive()` checks per-element MSGQ framing validity (`message.number == expected && checksum_ok`, independent of the saturating `irregular_messages` counter) before matching or retiring a mutating voltage owner (`VoltRailSet` or live `0x0e/0x02`): an active mutating voltage match refuses with `Err(INVALID_STATE)` before completing `pending`, while a corrupt late frame naming a cancelled mutating voltage owner is never retired or released — inside any `Transport::poll()` waiting pass (memory, queue, reply, or public `wait`, including its post-expiry pass; scope restored on every exit including errors), `receive()` retains the cancelled owner, keeps `ExecuteOutcome::irregular == true` (so `FAN_LOAD`/SD-28 still classifies as `Uncertain`, with no false ACK), and continues draining so clean replies and events (such as unload `DETACHED`) for other waiters complete normally, whereas direct `receive()`, IRQ service, and `try_acquire_*` refuse immediately with `Err(INVALID_STATE)`. Same-object reinit requires expected continuation `next_number` and refuses restarted-at-1 voltage replies. A generic `next_number` reset on `shut_down()` is held independently pending firmware/stock evidence. `Transport` further exposes `Transport::has_unretired_voltage_mutation_or_rail_set` (combined same-session live `0x0e/0x02` or `VoltRailSet` predicate), `Transport::try_acquire_voltage_set` (one bounded service pass shared with `try_acquire_fixed_surface`), `Transport::execute_outcome` (delegating to `execute_with_scratch_outcome`), and sticky `voltage_authority_lost` (`Transport::has_lost_voltage_authority`) latched in `shut_down()` before clearing records when an active or cancelled live `0x0e/0x02` or `VoltRailSet` is abandoned (rejecting voltage and `VoltRailSet` reacquisition with `Err(INVALID_STATE)` on the same `Transport` across `receive_init()` while leaving unrelated traffic and `VoltRailStatus` independent and keeping `has_failed()` unchanged), and `Transport::is_falcon_halted` / `Transport::mark_falcon_halted` (sticky validated PMU Falcon halt evidence separate from generic `has_failed()`, calling `mark_failed()` without clearing voltage debt or lost authority). On clean-framed late reply, `cancelled_mask` clears before `retire()` while fixed voltage surfaces (`VoltRailSet` and `VoltRailStatus`) and live-voltage tracking release only after `retire()` succeeds, so a late partial-retirement failure retains ownership (`VoltRailSet`, `VoltRailStatus`, or live `0x0e/0x02`) and keeps the retained sequence ID reserved in `sequence_in_use()` across 64-sequence wrap. Fan cooler and THERM surfaces release when the cancelled entry is taken, before `retire()`. Empty tracking or `has_lost_voltage_authority() == false` on a freshly constructed `Transport` does not prove retirement across a replaced transport or session boundary, and does not resolve FBQ wire stale-sequence aliases (`+0x14` carries no wire generation/cookie).
   For any MSGQ frame with a bad checksum, advance the previous expected message number by one after `MSGQ_TAIL` advances successfully. A rejected frame that stays queued leaves the expectation available for its next read. A checksum-valid frame still supplies its wire number for resynchronization.
-- **Why**: Prevent host overwrites of `SS_OFF_VOLT_RAIL_SET` (`0x1e5770`) while a cancelled `VOLT_RAIL` `CMD_SET` remains unretired, prevent a corrupt MSGQ element (whose checksum or sequence number is invalid and whose `+0x14` sequence byte may alias another owner) from falsely completing or retiring a mutating voltage command without aborting unrelated waiting passes (including `execute*` and public `wait`) on that consumed frame, expose exact per-sequence retirement visibility and copy/framing evidence for live `0x0e/0x02` voltage mutations without inferring release from counters, queue movement, or matching GET samples, block same-object voltage reacquisition after a dirty `shut_down()` sweeps away unretired voltage commands, and avoid clearing fixed-surface (`VoltRailSet`/`VoltRailStatus`) or live-voltage ownership on a failed late retirement while preserving generic reply matching, `FAN_LOAD` irregularity evidence, and `VoltRailStatus` reply validation, without setting `Transport::has_failed()`. Counting a checksum-bad frame only after tail advancement lets a subsequent clean voltage reply match even after corrupted unrelated traffic.
+  The runtime `pmu_handle_halted_cpuctl` records a validated CPUCTL halt even when FBQ has already failed. The existing ICD log runs only before FBQ has failed.
+- **Why**: Prevent host overwrites of `SS_OFF_VOLT_RAIL_SET` (`0x1e5770`) while a cancelled `VOLT_RAIL` `CMD_SET` remains unretired, prevent a corrupt MSGQ element (whose checksum or sequence number is invalid and whose `+0x14` sequence byte may alias another owner) from falsely completing or retiring a mutating voltage command without aborting unrelated waiting passes (including `execute*` and public `wait`) on that consumed frame, expose exact per-sequence retirement visibility and copy/framing evidence for live `0x0e/0x02` voltage mutations without inferring release from counters, queue movement, or matching GET samples, block same-object voltage reacquisition after a dirty `shut_down()` sweeps away unretired voltage commands, and avoid clearing fixed-surface (`VoltRailSet`/`VoltRailStatus`) or live-voltage ownership on a failed late retirement while preserving generic reply matching, `FAN_LOAD` irregularity evidence, and `VoltRailStatus` reply validation, without setting `Transport::has_failed()`. Separately record validated PMU Falcon-halt evidence via `mark_falcon_halted()` so only explicit halt recording sets both `is_falcon_halted()` and `has_failed()` (without clearing voltage debt or lost authority), while plain `mark_failed()` and non-zero INIT status in `receive_init()` continue to set `has_failed()` alone, and voltage-tracking / dirty-shutdown paths do not set `has_failed()` or alter generic/`FAN_LOAD` behavior or `VoltRailStatus` framing. Counting a checksum-bad frame only after tail advancement lets a subsequent clean voltage reply match even after corrupted unrelated traffic.
 - **Stock's likely reason**: Guess: stock relies on upper-layer RM serialization rather than transport-level fixed-surface or per-RPC-kind cancellation tracking, and treats MSGQ framing mismatches, queue-tail retirement errors, and `_nv052443rm` shutdown sweeps as diagnostic or non-latching.
 - **Suspect it when**: `try_acquire_voltage_set()` returns `STATE_IN_USE` after a timed-out live `0x0e/0x02` SET or `VoltRailSet`-scoped `VOLT_RAIL` SET, `try_acquire_fixed_surface(VoltRailSet)` or `execute_with_scratch_for_fixed_surface(..., VoltRailSet)` returns `STATE_IN_USE` while a timed-out `VoltRailSet`-scoped owner remains unretired (caller-tagged only: an unscoped live `0x0e/0x02` timeout alone does not block `VoltRailSet`-only acquire/execute, and an unscoped group `VOLT_RAIL` `CMD_SET` timeout does not attach `VoltRailSet` ownership), direct `receive()` / `try_acquire_*` / active mutating voltage `execute*` returns `Err(INVALID_STATE)` on an irregular MSGQ frame matching a mutating voltage owner (live `0x0e/0x02` or `VoltRailSet`-scoped), voltage or `VoltRailSet` reacquisition/execution returns `Err(INVALID_STATE)` after a dirty `shut_down()` on the same `Transport`, a waiting `execute*` or `wait()` pass drains a corrupt late voltage frame with `irregular == true` while the voltage owner stays held, `has_unretired_voltage_set()` remains `true` until a clean-framed late reply retires, or a late retirement with an unreadable queue head or invalid heap offset keeps `VoltRailSet`/`VoltRailStatus`/live-voltage tracking held and its sequence ID reserved while refusing duplicate re-retirement.
-- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`FixedSurface::VoltRailSet`, `Pending::is_mutating_voltage_command`, `Pending::is_mutating_voltage`, `Transport::has_unretired_voltage_set`, `Transport::has_unretired_voltage_mutation_or_rail_set`, `Transport::has_lost_voltage_authority`, `Transport::is_cancelled_mutating_voltage_owner`, `Transport::try_acquire_voltage_set`, `Transport::execute_outcome`, `Transport::shut_down`, `Transport::poll`, `Transport::receive`, `Transport::sequence_in_use`, comments `stock divergence SD-36`).
+- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`FixedSurface::VoltRailSet`, `Pending::is_mutating_voltage_command`, `Pending::is_mutating_voltage`, `Transport::has_unretired_voltage_set`, `Transport::has_unretired_voltage_mutation_or_rail_set`, `Transport::has_lost_voltage_authority`, `Transport::is_cancelled_mutating_voltage_owner`, `Transport::is_falcon_halted`, `Transport::mark_falcon_halted`, `Transport::try_acquire_voltage_set`, `Transport::execute_outcome`, `Transport::shut_down`, `Transport::poll`, `Transport::receive`, `Transport::sequence_in_use`, comments `stock divergence SD-36`).
 - **Status**: Open.
 
 ### SD-46 — Refuse `runtime_pmu_volt_load` retries before `THERM`/`VOLT_DEVICE` staging while `VOLT_RAIL` `CMD_SET` is unretired
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`): in the inspected local disassembly of `_nv060700rm` (`0x9d6cc0`–`0x9d6d9e`, `ev_d0d1add0264c6f85c1cddcd696d74843e26b68f330f089fbbc46480bbd61928c`), `VOLT_DEVICE` (`+0x160`), `VOLT_RAIL` (`*+0x158`), and `VOLT_POLICY` (`+0x400`) are dispatched in sequence via `+0xd8` with no local check for an unretired `VOLT_RAIL` super-surface command before `VOLT_DEVICE` or `VOLT_RAIL`; `_nv060968rm` (`0x9caf6b`–`0x9cafa8`, `ev_3f860d8cdf464f501c759ec0c862292de140d9d79e960607b589187b88a3fe59`) binds `VOLT_RAIL` `set` (`0x1e5770`, `0xa20` B) and `getStatus` (`0x1e6da0`, `0xc10` B); `_nv017944rm` (`0x9423d2`–`0x9424a7`, `ev_405bb22a95b89e46befe2d8c96c2dda2b99ead49e13b0d695b8df7830f605269`, sole `bCopyOut = 0` caller of `_nv012207rm` at `0x942489`) sets its local re-entrancy byte `+0xa8 = 1` (`0x9423df`), clears `bSet (+0xa1) = 0` (`0x94246f`), and unconditionally clears `+0xa8 = 0` (`0x9424a0`) on return even after a `0x65` timeout; in `_nv012207rm` (`0x941cc4`–`0x941d62`, `ev_9b57e3316c53d5fd04bddc9fc4efdc456e4014848e38ea2cedd86827530dab00`), the super-surface copy (`0x941d00`–`0x941d36`) and queue-1 synchronous post (`0x941d53`–`0x941d62` -> `_nv052461rm`, `ev_6cda56515abfb553c1715346e378670a0e3df241bb8153f8c3098eaeb72029d6`) perform no local check against unretired published sequences (in `_nv052441rm`, reply-wait `0x65` timeout at `0xa06e66` -> `0xa07258` enters phase 3 via `_nv028625rm` `0x5726f2` on lookup hit, `ev_c50c5e9fcd9f6832affcfaafcf50d781e21ceb47d4c199b2c84e91231550a00e` / `ev_588a6f4ca38704cb02e78202a67ff99044e1d5a0b97e4e84947043cc35261e2d`, whereas non-`0x65` wait errors at `0xa06e73` -> `0xa07230` exit without phase-3 cancellation). Outer RM dependency/callback gating and whether stock ever retries group uploads against the same live PMU session are not established by these local disassemblies.
-- **nvdriver**: After pure `VID0_PWM_0/1` validation (`(0x80, 0x80)` precedence preserved with no transport, interrupt-service, `CPUCTL`, BAR2, or LPQ activity) and before `runtime_pmu_therm_load`, `runtime_pmu_volt_load` calls shared `pmu_acquire_fixed_surface(io, gpu_id, FixedSurface::VoltRailSet)`. On non-zero status it refuses immediately with `(st, (st & 0xff) << 8)` (first-rail diagnostic lane, e.g. `0x6300` for `STATE_IN_USE`), performing no new staging BAR2 writes (avoiding `16,336` bytes of `THERM_DEVICE`/`THERM_CHANNEL`/`VOLT_DEVICE` writes and `2,704` bytes of `VOLT_RAIL` writes) and no new LPQ command posts. Separate from staging/command traffic, a held refusal runs at most one non-blocking interrupt service pass inside `try_acquire_fixed_surface` (which may read/ack PMU IRQ/MSGQ MMIO so an already-queued late reply can retire the owner) and any non-zero acquisition result invokes `pmu_finish_rpc_status` -> `pmu_handle_if_halted` after dropping the `transport` borrow (reading `NV_PPWR_FALCON_CPUCTL` `0x10a100`, and on a confirmed halt logging ICD via `0x10a200`/`0x10a20c` and latching `mark_failed()`). `pmu_exec_unit_grp_rpc` selects `Some(FixedSurface::VoltRailSet)` once for `UNIT_VOLT + CLASS_VOLT_RAIL + !copy_out` (`CMD_SET`) so both initial and update `CLASS_VOLT_RAIL` SET posts acquire `FixedSurface::VoltRailSet` on cancellation while preserving `0x0400_6500` on an actual second-SET timeout and keeping `FixedSurface::VoltRailStatus` independent.
+- **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport activity. SD-47 replaces the load path's fixed-surface acquisition with `pmu_acquire_voltage_authority`, which calls `Transport::try_acquire_voltage_set` before THERM or voltage staging. A failed transport, pending command, or latched loss of voltage authority returns `INVALID_STATE` without service. An unready transport returns `NOT_READY`. With a held rail or live SET, the acquisition makes at most one nonblocking IRQ check and services pending work once if indicated. It returns `STATE_IN_USE` if a mutation remains held after successful service or if the IRQ check reports no work. Service errors propagate, and successful retirement requires a fresh valid PWM pair before staging. `pmu_finish_rpc_status` preserves the RPC encoding and checks Falcon halt on a nonzero result after releasing the transport borrow. Admission refusal returns `(st, (st & 0xff) << 8)` and issues zero staging writes or LPQ posts. `pmu_exec_unit_grp_rpc` selects `Some(FixedSurface::VoltRailSet)` once for `UNIT_VOLT + CLASS_VOLT_RAIL + !copy_out` (`CMD_SET`) so both initial and update `CLASS_VOLT_RAIL` SET posts acquire `FixedSurface::VoltRailSet` on cancellation while preserving `0x0400_6500` on an actual second-SET timeout and keeping `FixedSurface::VoltRailStatus` independent.
 - **Why**: Prevent a startup retry or teardown `!pmu_volt_loaded` restore from overwriting the live `0x1e5770` `VOLT_RAIL` `CMD_SET` staging buffer or issuing upstream `THERM`/`VOLT_DEVICE` staging writes and LPQ posts while an unretired first or second `CLASS_VOLT_RAIL` SET may still be read by the PMU.
 - **Stock's likely reason**: Guess: stock may rely on outer dependency/teardown flows rather than local per-surface retry gates inside `_nv060700rm`, `_nv017944rm`, or `_nv012207rm`; outer caller and retry behavior is not established here.
 - **Suspect it when**: A `runtime_pmu_volt_load` retry (startup or teardown `!pmu_volt_loaded` restore) returns `(0x63, 0x6300)` (`STATE_IN_USE`), `(0x55, 0x5500)` (`NOT_READY`), `(0xc0, 0xc000)` (`INVALID_STATE`), or `(0xd6, 0xd600)` (`NOT_SUPPORTED`) before `runtime_pmu_therm_load` runs instead of staging `THERM_DEVICE` (`0x0800_xxxx`) or overwriting `0x1e5770`.
 - **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`pmu_finish_rpc_status`, `pmu_acquire_fixed_surface`, `pmu_exec_unit_grp_rpc`, `runtime_pmu_volt_load`, comment `stock divergence SD-46`).
 - **Status**: Open.
+
+### SD-47 — Combined PMU voltage admission and fresh PWM on load retry
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) submits live `VOLT_SET_VOLTAGE` from `_nv060974rm` (`0x9c5fbc..0x9c5fef`) and the group SET from `_nv012207rm` (`0x941d00..0x941d62`, see SD-46) via synchronous queue-1 RPCs through `_nv052461rm`. The local upload path in `_nv060700rm` (`0x9d6cc0..0x9d6d9e`) dispatches device, rail and policy uploads without a combined outstanding-SET check or post-retirement PWM resample.
+- **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
+- **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
+- **Stock's likely reason**: Stock may rely on outer perf/sequencer dependencies and PMU serialization. The cited local routines leave that ordering unresolved.
+- **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
+- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`pmu_acquire_voltage_authority`, `read_vid0_pwm_pair`, `pmu_read_vid_pwm`, `runtime_pmu_volt_load`, comment `stock divergence SD-47`).
+- **Status**: Open. The guard covers the same transport session and the load path. A replacement transport and stale-cache authorization remain open.
 
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
@@ -107,6 +118,22 @@ a new entry starts at SD-26.
 - **Suspect it when**: Class 0x28's sampling mask differs on a board with different sensor routing.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
 - **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
+
+### SD-95 — GV100 VF status copy requires clean command retirement
+
+- **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
+  and can still finish the matched command. `_nv020035rm` describes the
+  `0x50110`-byte VF status window, separate from `0x110` bytes of command scratch.
+- **Ours.** The scoped VF status read requires successful retirement and a
+  clean full caller reply before copying the window. An irregular matching
+  reply leaves the window reserved for a clean late retirement. A failed
+  retirement leaves it reserved until software teardown.
+- **Why and symptom.** The host declines the copy and can refuse another
+  request with `STATE_IN_USE` while firmware ownership is unresolved. Stock
+  preserves the transport's report-and-continue behavior on these frames.
+- **Status.** Offline transport primitive with no runtime caller. The caller
+  still needs VFE admission and a stable mapping with a fresh firmware queue.
+- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs`.
 
 ## GSP-RM events and RC
 
@@ -225,11 +252,66 @@ a new entry starts at SD-26.
   access to managed, peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a
   Turing or later GPU maps; or a Hopper or later GPU faults on depth/stencil memory of a GPU before Turing although the
   map call succeeded.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, the semaphore pool and 2 MiB
-  managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`), `src/nvidia/kernel/uvm_interface_ffi.rs`
-  (`nv_rs_uvm_iface_get_external_alloc_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
-  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, `map_semaphore_pool` and the
+  2 MiB managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`),
+  `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`),
+  `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
+
+### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings
+- **Stock**: UVM writes page table entries in a channel push (by CPU only to bootstrap some GPUs, `uvm_mmu_use_cpu`,
+  580.178.04 `uvm_mmu.c:268-276`). A push that fails is a channel error, and `uvm_channel_check_errors` makes it a
+  global fatal error (`uvm_channel.c:2092-2125`): from then on the UVM ioctls of every process return that error
+  (`uvm_api.h:53`, `:92`), and open and mmap fail (`uvm.c:147`, `:763`). So stock does not look at the status when it
+  clears the entries of a channel buffer (`uvm_va_range_destroy_channel`, `uvm_va_range.c:537-541`), and the split of
+  a 64 KiB entry (`block_gpu_map_big_and_4k`, `uvm_va_block.c:7103`) has no rollback.
+- **nvdriver**: Integrated UVM's CPU writes the entries, and a write or clear of a table in video memory can be refused.
+  Only the GPU VA space concerned is then held back:
+  - A channel resource, global GR context buffer, SKED-reflected range or external mapping whose entries are not
+    confirmed clear: the VA space takes no new mapping and no new channel until it is unregistered. Nothing retries the
+    clear.
+  - A 64 KiB split that fails and whose rollback is refused: what is missing (the 64 KiB entry, or the clear of the
+    4 KiB entries under it) is recorded and tried again at the next map, bind or unmap. Until it lands and a TLB
+    invalidate completes, the VA space takes no new mapping. Until it lands, no other 64 KiB entry of it is split
+    either, because only one restore can be recorded.
+  - A fresh 4 KiB table whose PDE write failed and whose rollback clear was refused: the unlinked table and its
+    populated PTE range are recorded (`PendingOrphanClear`) and retried before the VA space takes new mappings, and
+    quarantine clears only after the clear and a checked TLB invalidate both succeed.
+  - A TLB invalidate that does not complete after a rollback, an unmap or a channel bind (`flush_rollback_tlb`): the
+    next external map, channel map or bind, prefetch or SKED map tries it again, and the VA space takes no new mapping
+    until one completes. A managed mmap that maps at once tries it too, unless another task holds the RM API lock,
+    which it cannot wait for. A replayable fault is cancelled without trying: its handler holds the state that an
+    invalidate needs.
+- **Why**: an entry that may still be valid can point at memory that has another owner by now. One refused write does
+  not have to stop UVM for every process.
+- **Stock's likely reason**: guess: a failed push means that the GPU or its channel is broken, and there is no other way
+  to write the entries.
+- **Suspect it when**: every later map call for one GPU VA space returns `INVALID_STATE` (0x40), also binding a channel
+  (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (the other cases). In all cases
+  replayable faults of the VA space are cancelled, and a managed mmap that maps at once is refused with `BUSY_RETRY`
+  (0x03), which the program sees as `EAGAIN`. Or: memory that was mapped as external memory stays allocated after the
+  program freed it. When the unmap, or the rollback of a failed map, is not confirmed, the page tree keeps the memory
+  pinned until the tree is destroyed, and the unregister of the GPU VA space can return before that.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `note_refused_clear`, `PendingBigRestore`, and
+  `PendingOrphanClear`, comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`,
+  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
+- **Status**: open.
+
+### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
+- **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
+  into BAR1 (580.178.04 `nv-dmabuf.c:1089-1096`), and the last unmap releases it. `nv_dma_buf_mmap` (`:1230`) maps
+  whatever an importer's map left placed; with nothing placed it fails with `-EINVAL` ("Could not find first map
+  page"). A VMA does not keep the placement. A failed importer map reaches the importer as `-ENOMEM`.
+- **nvdriver:** the first importer map or the first CPU mmap places the export, each map and each VMA holds the
+  placement, and the last of them releases it. A failure says why: `-ENOSPC` for a full dynamic window, `-ENOMEM` for
+  host memory, `-ENODEV` once the runtime or GPU is gone.
+- **Why:** a CPU mapping has to work without an importer, and must not outlive the BAR1 range it points to.
+- **Stock's likely reason:** guess: mmap of such an export was added for the static BAR1 case.
+- **Suspect it when:** BAR1 stays in use while no importer has the buffer mapped (a VMA still holds it), or an mmap
+  that fails on stock works here.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
+- **Status:** open.
 
 ## UVM
 
@@ -379,6 +461,24 @@ a new entry starts at SD-26.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
 
+### SD-93: with `ga10x_gsp=0`, MAP_MEMORY_DMA is forwarded to GSP-RM
+
+- **Stock:** on a GSP GPU, CPU-RM writes the page tables itself (`virtmemMapTo_IMPL`). It sends the RPC
+  `MAP_MEMORY_DMA` only when the split VA space management is off (580.178.04 `inc/kernel/vgpu/rpc.h:154`), and it is
+  on unless `RMSplitVasMgmtServerClientRm` says otherwise (`gpu_registry.c:171-182`). CPU-RM applies `flags2` (GPU
+  cache snoop) and checks `kindOverride` before it maps. The 580 RPC carries neither. The 620 RPC
+  (`rpcMapMemoryDma_v2C_05`) carries the PTE kind at 0x24.
+- **nvdriver:** the older session path (`gsp_bringup::forward_escape`, only with `ga10x_gsp=0`) sends the RPC in the
+  580 layout for each `NV_ESC_RM_MAP_MEMORY_DMA`. `flags2` and `kindOverride` are dropped without an error, also with
+  `gsp_abi=620`. `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`) is not forwarded: GSP-RM keeps such a mapping until its objects
+  are freed. The default path (`gsp_route.rs`) maps on the CPU side as stock does.
+- **Why:** that path passes a session's RM calls on to GSP-RM instead of doing CPU-RM's part of them.
+- **Stock's likely reason:** guess: CPU-RM owns the client's page tables, so a map needs no round trip.
+- **Suspect it when:** with `ga10x_gsp=0`, a map is refused by GSP-RM, or a mapping that asks for a PTE kind or a snoop
+  mode shows corrupt data.
+- **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
+- **Status:** open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK
@@ -413,6 +513,26 @@ a new entry starts at SD-26.
   number.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
+
+## Channel preemption
+
+### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
+
+- **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration
+  it services the pending interrupts (`_nv037739rm`).
+- **nvdriver**: waits 100 ms (`PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads status registers.
+- **Why**: the wait holds the RM node lock. That lock also holds off the fault and recovery workers, so a hung group
+  must reach the caller's recovery soon. A teardown waits one or more times for each channel, and the total has to stay
+  under the hardware context-switch timeout (register `0x2a0c`, 4.19 s).
+- **Stock's likely reason**: Guess: 4 s is the general GPU timeout, and stock can wait that long because it services
+  interrupts in the wait.
+- **Suspect it when**: a shader or compute kernel that runs longer than 100 ms is on the GPU, and `0xa06c0105`
+  (`NVA06C_CTRL_CMD_PREEMPT`) or the destroy of a UVM copy-engine channel returns `TIMEOUT` (0x65). `EVICT_CTX` returns OK
+  after a timeout and leaves its target channel disabled: the sign is a channel that no longer runs. A channel free
+  returns nothing: the sign is an engine recovery that stops the work of another channel
+  of the group, or GPU memory of the freed channel that stays in use until the next schedule on its runlist.
+- **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
+- **Status**: Open.
 
 ## Timer
 
@@ -665,6 +785,54 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
 - **Status:** open.
 
+### SD-98: teardown stops the display FE by clearing the instance memory pointer, and the next session writes it back
+- **Stock:** RM writes the display instance memory pointer (FE `0x610010` enable and aperture, `0x610014` address >> 16)
+  once, at GPU state init, through `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (620.85.02
+  `disp_inst_mem.c:362-399`, `instmemStateInitLocked`); it is not written on a channel allocation. nvidia-modeset
+  never touches the FE: it frees its channels through RM.
+- **nvdriver:** when the last NVKMS client of a GPU closes, teardown clears both registers before it detaches the
+  channels from their push buffers (#1181), and keeps the values it read per GPU. The next display session on that GPU
+  writes them back, address first, before its first RM object, but only while both registers still read 0.
+- **Why:** the clearing keeps the FE from polling channel memory that is being freed, so the next driver can allocate
+  its core channel (on TU106 stock's core channel alloc failed with `NV_ERR_TIMEOUT` after a session that scanned
+  out). Without the write-back every later session in the same load fails: `[O]` on an RTX 3090 the new core channel
+  stopped at GET `0x50` of PUT 200 ("core channel init did not complete", no windows, ALLOC_DEVICE `-EIO`).
+- **Stock's likely reason:** RM owns the register for the GPU's lifetime and nothing else writes it.
+- **Suspect it when:** a display session after the first one in a load logs "core channel init did not complete", or
+  "display instance memory pointer restored" is followed by display faults (the kept pointer no longer matches RM's
+  instance memory, for example after a GPU reinit that left both registers 0).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_put_device_locked`, `kms_save_disp_instmem`,
+  `kms_restore_disp_instmem`).
+- **Status:** open.
+
+## DRM
+
+### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
+- **Stock:** 620.73.04 `nvidia-drm-fence.c`. When `nv_drm_semsurf_export_to_syncobj_point_ioctl` cannot create the
+  fence, it leaks the `dma_fence_chain` (`:1883-1910`) and calls `dma_fence_put` on the error pointer (`:1922-1924`).
+  `nv_drm_syncobj_get_syncfd_ioctl` uses the fence of a successful `drm_syncobj_find_fence` without a NULL check
+  (`:1965-1977`).
+- **nvdriver:** frees the chain, does not touch the error pointer, and takes an already signaled fence for NULL.
+  The checks run in stock's order.
+- **Why:** a leak and two invalid accesses. In stock the fence fails only when memory runs out; here also when the
+  waiter registration is refused, or an earlier signal of the same context failed. NULL comes from kernels without
+  `b19926d4f3a6` (5.15.0, for example), for a point that is already signaled.
+- **Stock's likely reason:** guess: an oversight.
+- **Suspect it when:** not expected to matter.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`,
+  `nv_rs_ioctl_syncobj_get_syncfd`).
+- **Status:** open.
+
+### SD-95: another device's DMA-BUF attach fails for memory without system pages
+- **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
+  succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.
+- **nvdriver:** `nv_rs_gem_pin` refuses the attach. An import by the same device does not attach and still works.
+- **Why:** i915 imports without mapping, so the failure otherwise comes from the importer's later GPU work.
+- **Stock's likely reason:** none known.
+- **Suspect it when:** another driver cannot import a video memory DMA-BUF that it never maps.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_gem_pin`).
+- **Status:** open.
+
 ### SD-89: a head is detached with two updates, the window first
 - **Stock:** `nvEvoDetachConnector` (580.178.04 `nvkms-evo.c:302-347`) turns the layers of the head off (`BlankHeadEvo`,
   `:255-300`) and detaches the head in one update. `nvEvoUpdateC3` (`nvkms-evo3.c:3121`) interlocks the channels with
@@ -774,6 +942,31 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
+### SD-91: GR context buffers whose unmap or TLB invalidation failed are kept until the VA space retires
+- **Stock:** the unmap has no result that the free could use. `shrkgrctxDetach_IMPL` unmaps the buffers when the channel
+  goes (580.178.04 `kernel_graphics_context.c`, `kgrctxUnmapAssociatedCtxBuffers_IMPL`), through
+  `kgraphicsUnmapCtxBuffer_IMPL` (`kernel_graphics.c:2018`) and, for the main buffer, `_kchannelClearVAList`
+  (`kernel_channel.c`). Both end in `dmaUnmapBuffer_GM107` (`virt_mem_allocator_gm107.c:2904`), which drops the status
+  of `vaspaceFree`. Below it `gvaspaceUnmap_IMPL` only asserts on a failed `mmuWalkUnmap` (`gpu_vaspace.c:2252`), and
+  the void `kgmmuInvalidateTlb_GM107` gives up silently when the invalidation times out (`kern_gmmu_gm107.c:103`).
+  `kgrctxFreeAssociatedCtxBuffers_IMPL` frees the main, PM and patch buffers with `memdescFree` once the context has no
+  objects left, whatever became of the unmap.
+- **nvdriver:** `tsg_release` frees a group's main, PM and patch buffer only when the unmap and the TLB invalidation
+  succeeded. Otherwise it records them with the root of their VA space, in a slot reserved before they were mapped; if
+  there is none, they stay on the dead TSG slot, which is not reused. `retire_vas` frees them after a confirmed
+  invalidation of the root and before the root's tables are freed. Buffers of a root that never retires wait for
+  `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
+  group keeps the buffers, and the next GR object in it gets `EBUSY`.
+- **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
+  go to the next allocation.
+- **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
+  GPU whose TLB invalidation times out is expected to be reset.
+- **Suspect it when:** after a failed unmap or TLB invalidation, the kernel-side video memory stays in use although the
+  clients are gone (`kernel-side video memory full` in dmesg), or a new channel group or GR object is refused.
+- **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`UnretiredGrBacking`, `record_unretired_gr_backing`,
+  `drain_unretired_gr_backing_for_root`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
+- **Status:** open. Tested on the host only.
+
 ## VBIOS Fan 2.x admission
 
 ### SD-85 — Fan Cooler Table extent is checked before classification
@@ -784,6 +977,27 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: The stock loop constructs objects as it reads them and can report failures during the walk.
 - **Suspect it when**: A truncated table or an oversized table with an active entry falls back to unclassified fan capability.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
+- **Status**: Open.
+
+### SD-94 — Fan Policy ROM inspection preflights the last token and entire table
+
+- **Stock**: 580.178.04 `_nv037435rm` updates the Fan Policy pointer after successful token unpack. `_nv013030rm` walks v1 rows individually, skipping types other than 1.
+- **nvdriver**: The host view requires an admissible final BIT P v2 entry and the full declared table extent before inspecting a policy. Candidates are limited to E32 slots and references. The normal stock construction and controller checks are outside this view.
+- **Why**: A malformed final token or truncated declaration cannot supply an authoritative policy candidate. Keeping raw references bounded lets callers check them independently.
+- **Suspect it when**: The checked host view refuses a malformed token or table whose earlier bytes contain a type-1 policy.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_policy_candidates`).
+- **Status**: Open.
+
+## VBIOS thermal channel admission
+
+### SD-91 — Thermal ROM selection requires disjoint, complete table rows
+
+- **Stock**: 580.178.04 `_nv013051rm` normalizes short device strides to three bytes during the iteration. The extended channel and adjustment readers (`_nv000263rm`, `_nv000261rm`) advance by the declared stride and read their fixed formats individually.
+- **nvdriver**: Checks the complete declared extent against the owned ROM and rejects strides smaller than the fixed row formats.
+- **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
+- **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
+- **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`).
 - **Status**: Open.
 
 ## PMGR power policy
@@ -829,3 +1043,25 @@ a new entry starts at SD-26.
 
 - **Stock**: `_nv037435rm` chooses an unpack format by token size. `_nv000068rm` checks the packed size of that format against the image end.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
+- **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
+
+## System memory release
+
+### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta
+- **Stock:** `_memdescFreeInternal` (`src/nvidia/src/kernel/gpu/mem_mgr/mem_desc.c`) evicts a GPU-cached system-memory
+  descriptor through `kmemsysCacheOp_GM200` on the owning GPU, waiting on GPU timeouts (`GPU_TIMEOUT_DEFAULT`, 4 s on
+  bare-metal graphics GPUs, `ga10x_gsp.rs`), and frees the pages whatever the status. The waits are time-based:
+  `_nv041575rm` (KernelMemorySystem HAL +0x120, GM107-GV100) starts one timeout for the cache operation and passes it
+  to every register poll (`_nv041588rm`, polling through `_nv059505rm`); the sysmembar flush it sends first has its own
+  (`_nv018613rm`).
+- **nvdriver:** (1) each of the three registers (`0x70000`, `0x70010`, `0x70004`) gets its own limit of 10,000 reads
+  instead of the time limit, so the limit is time under the RM API node lock, not a deadline; all three are
+  always attempted, so a release whose eviction fails spends up to 30,000 BAR0 reads (when all three registers stay busy). The pages are freed
+  after a timeout, as in stock, and the failure is logged. (2) With no live engine (GPU retired by
+  `deactivate_runtime`) nothing is evicted and nothing is logged.
+- **Why:** (1) the existing bus-flush poll is reused. (2) there is no register lease.
+- **Suspect it when:** dmesg shows `sysmem release: GPU L2 eviction failed`; freeing many objects on a sick GPU is slow.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`evict_sysmem_from_l2`, `uflush_checked_pci`),
+  `src/nvidia/src/rmapi/memory.rs` (`release`, the eviction's only caller, through the engine the
+  caller holds).
+- **Status:** open.
