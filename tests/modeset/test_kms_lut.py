@@ -193,6 +193,9 @@ static void hook(void (**h)(void)) { void (*f)(void) = *h; *h = NULL; if (f) f()
 #define wmb() ((void)0)
 #define VM_MAP 0
 #define PAGE_KERNEL 0
+typedef int pgprot_t;
+#define pgprot_writecombine(p) (p)
+#define pgprot_noncached(p) (p)
 /* BAR1 address: window cookie, or the static aperture */
 #define STATIC_BASE (1ULL << 40)
 static int nv_rs_modeset_bar1_map(u32 gpu, u64 off, u64 size, u64 *phys, u64 *cookie) {
@@ -572,7 +575,7 @@ class KmsLutMapping(unittest.TestCase):
         defines = "".join(re.findall(r"^#define NVDISP_LUT_(?:ENTRIES|OUTPUT_OFF|SIZE|SLOTS) .*\n", source, re.M))
         csc = re.search(r"^static const s32 kms_identity_csc\[12\] = \{.*?^\};\n", source, re.M | re.S).group(0)
         functions = [cut(source, name) for name in (
-            "kms_zap_mem_bar1_revokers", "kms_revoke_bar1", "kms_revoke_dyn_bar1", "kms_kmap_memory",
+            "kms_zap_mem_bar1_revokers", "kms_revoke_bar1", "kms_revoke_dyn_bar1", "kms_sysmem_prot", "kms_kmap_memory",
             "kms_lut_drop_window", "kms_lut_fill_end", "kms_lut_fill_begin", "kms_lut_store", "kms_lut_entry",
             "kms_windows_compose", "kms_alloc_lut", "kms_alloc_luts", "kms_lut_sample", "kms_set_head_color", "kms_prepare_head_color",
             "kms_head_program_lut_slot")]
