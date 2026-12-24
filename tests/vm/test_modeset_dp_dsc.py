@@ -4266,8 +4266,10 @@ typedef int32_t s32;
 #define ETIMEDOUT 110
 #endif
 #define pr_warn(...) ((void)0)
+static inline void pr_info(const char *fmt, ...) {{ (void)fmt; }}
 static u32 warnings;
-#define pr_warn_ratelimited(...) ((void)warnings++)
+static inline void count_warning(const char *fmt, ...) {{ (void)fmt; warnings++; }}
+#define pr_warn_ratelimited count_warning
 static int nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
@@ -6173,7 +6175,7 @@ static inline long long ktime_to_ms(ktime_t t) {{ return t; }}
 static inline void mock_noop_log(const char *fmt, ...) {{ (void)fmt; }}
 #define pr_info(...) mock_noop_log(__VA_ARGS__)
 #define pr_warn(...) mock_noop_log(__VA_ARGS__)
-#define kms_fail(st, ...) do {{ (void)(st); mock_noop_log(__VA_ARGS__); }} while (0)
+static inline int kms_fail(int rc, const char *fmt, ...) {{ (void)fmt; return rc; }}
 static u32 readl(const void *p) {{ (void)p; return 0U; }}
 
 struct nv_rs_modeset_dma_buf {{ u64 dma_addr, size; void *cpu_va; }};
@@ -6618,6 +6620,8 @@ typedef int32_t s32;
 #endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
+#define pr_info pr_warn
+static inline int kms_fail(int rc, const char *fmt, ...) {{ (void)fmt; return rc; }}
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
 static int *tracked_commit_lock = NULL;
 static u32 commit_lock_acquires = 0U;
@@ -6653,7 +6657,8 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
-struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct page;
+struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem, no_scanout; u64 vram_offset; u32 rm_mem_handle, rm_ctxdma_handle; struct page **pages; }};
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
