@@ -768,7 +768,8 @@ a new entry starts at SD-26.
 - **Stock:** nvidia-drm maps dumb buffers up front at creation (`nv_drm_dumb_create`: "Always map dumb buffer
   memory up front", `nvidia-drm-gem-nvkms-memory.c:491-498`); other NVKMS memory is CPU-mapped through `mapMemory`
   when a mapping is requested and unmapped with it.
-- **nvdriver:** dumb buffers as stock, with system memory as the fallback when BAR1 is full. Other memory takes no BAR1
+- **nvdriver:** dumb buffers as stock, with system memory as the fallback when BAR1 is full; if display cannot reach
+  that either (before C97E), creation fails, as stock's does without a CPU mapping. Other memory takes no BAR1
   in `kms_alloc_memory` or at import: `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap, vmap or prime fence
   context. Either mapping stays until the memory is freed.
 - **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the

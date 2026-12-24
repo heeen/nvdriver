@@ -4506,10 +4506,12 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	    to_nv_fb(new_state->fb)->nv_gem->kind != NV_RS_GEM_NVKMS)
 		return -EINVAL;
 	/* Stock refuses every sysmem fb here (pSurface NULL); we only refuse sysmem whose
-	 * ContextDma failed (stock divergence SD-23). */
+	 * ContextDma failed (stock divergence SD-23). A concurrent ADDFB2 that succeeds publishes the
+	 * handle before it clears the flag. */
 	nv_gem = to_nv_fb(new_state->fb)->nv_gem;
 	no_scanout = nv_rs_kms_enter(to_nv_drm_dev(plane->dev), &idx) && nv_gem && nv_gem->kms_mem &&
-		     nv_gem->kms_mem->no_scanout;
+		     READ_ONCE(nv_gem->kms_mem->no_scanout) &&
+		     !smp_load_acquire(&nv_gem->kms_mem->rm_ctxdma_handle);
 	nv_rs_kms_exit(idx);
 	if (no_scanout) {
 		pr_warn_ratelimited("nvidia_rs_drm: plane %u: fb %u memory cannot be scanned out\n",

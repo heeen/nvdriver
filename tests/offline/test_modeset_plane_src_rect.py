@@ -116,7 +116,9 @@ struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0, NV_RS_GEM_DMABUF = 1, NV_RS_GEM_USERMEMORY = 2 };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { u8 block_linear, no_scanout; };
+struct nv_rs_kms_memory { u8 block_linear, no_scanout; u32 rm_ctxdma_handle; };
+#define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
@@ -392,7 +394,9 @@ int main(void) {
         .base = { 3840, 1080, { 3840U * 4U } },
         .has_unscannable_import = false,
     };
-    struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY };
+    struct nv_rs_kms_device kms = { 0 };
+    struct drm_device dev = { .nv = { .kms_dev = &kms } };
+    struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,
         .src_x = 1920U << 16, .src_y = 0U,
@@ -400,6 +404,14 @@ int main(void) {
         .crtc_w = 1920U, .crtc_h = 1080U,
     };
     nv_rs_drm_atomic_state_t st = { .ps = &ps, .cs = &cs };
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+
+    /* Memory that display cannot reach is refused, but not once its ContextDma is published. */
+    struct nv_rs_kms_memory mem = { .no_scanout = 1 };
+    struct nv_rs_gem_object gem = { .kms_mem = &mem };
+    fb.nv_gem = &gem;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    mem.rm_ctxdma_handle = 1;
     assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
 
     /* Fractional src_x is rejected. */

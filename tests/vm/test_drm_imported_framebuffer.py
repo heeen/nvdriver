@@ -43,7 +43,9 @@ struct drm_framebuffer { u32 pitches[4]; struct drm_gem_object *obj[4]; struct {
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { int prepared; u8 no_scanout; };
+struct nv_rs_kms_memory { int prepared; u8 no_scanout; u32 rm_ctxdma_handle; };
+#define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
