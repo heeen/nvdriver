@@ -2894,7 +2894,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
 - **Status:** open.
 
-### SD-92: opt-in override of Turing's BAR1 size straps
+### SD-177: opt-in override of Turing's BAR1 size straps
 - **Stock:** neither register is in the open 580.178.04 and 620.73.04 sources, so stock probably never writes the
   straps (the closed binaries were not searched), and a Turing board offers a BAR1 of 64 to 256 MiB.
 - **nvdriver:** with `turing_bar1_straps=1` the driver overrides them at probe and after every reset or resume, so the
