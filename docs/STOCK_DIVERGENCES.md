@@ -313,6 +313,25 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_bar1_get_locked`, `nv_rs_dmabuf_mmap`).
 - **Status:** open.
 
+### SD-45: a doubtful PCIe path to a dma-buf importer is a warning, not a refusal
+- **Stock:** 580.178.04 refuses a PCI importer on three chipsets (Grace TH500, Ampere Altra and AmpereOne,
+  `osinit.c:1857-1871`), unless it shares an upstream bridge with the GPU; it skips the check for passed-through GPUs
+  and on coherent platforms, and `NVreg_GrdmaPciTopoCheckOverride` overrides it (`nv-dmabuf.c:1042`,
+  `nv-pci.c:2156-2195`). From 615 on RM's chipset table decides instead (620.85.02 `osinit.c:2051-2056`,
+  `chipset_pcie.c` `pciePeerAccessCaps`), and a chipset it does not list is refused.
+- **nvdriver:** warns when `pci_p2pdma_distance()` finds no supported path, and allows the importer. `1` allows without
+  the warning, `2` refuses all, with `-EOPNOTSUPP` like the neighbouring checks where stock returns `-ENOTSUPP`. That
+  includes coherent platforms, where stock allows the importer before it reads the override (`nv-pci.c:2161-2168`).
+- **Why:** the kernel's list leaves out platforms that work and that stock allows, most Intel desktops among them, so
+  refusing would break them. The warning names the likely cause where data does get lost. nvdriver does not identify
+  the chipset the way RM does.
+- **Stock's likely reason:** `osinit.c` says it: these chipsets are incapable of PCIe peer-to-peer.
+- **Suspect it when:** an importer on such an ARM server attaches here, is refused on stock, and its data is wrong.
+  dmesg: `dma-buf: the kernel does not list the PCIe path`. The line is missing on a kernel without
+  `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
+- **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -763,6 +782,23 @@ a new entry starts at SD-26.
   rejected) after one AUX failure at probe or hotplug. The caps line ends in `fake`. If a mode that
   needs DSC is rejected and the caps line says `live`, the DSC or FEC read may have failed.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_dp_refresh_sink_caps_gsp`).
+- **Status:** open.
+
+### SD-44: AUX sequences are serialized per output, not under one global lock
+- **Stock:** NVKMS runs every ioctl, KAPI call and deferred work item, hotplug included, under one `nvkms_lock`
+  (`nvidia-modeset-linux.c:549-553, 1073`, 620.85.02). The RM hotplug callback only schedules that work
+  (`nvkms-rm.c`, `ReceiveHotplugEvent`). No two DisplayPort AUX sequences of any two outputs ever overlap.
+- **nvdriver:** one mutex per output (`dp_aux_lock`) covers a capability refresh, a link training with its DSC and
+  FEC enable, a DSC/FEC teardown and an EDID read. Sequences of different outputs may overlap. The hotplug callback
+  only schedules work, as in stock, on a queue that a system suspend freezes. Plug events that arrive before that work
+  runs are merged into one, which can name several outputs. Not covered: AUX transfers that RM clients issue themselves,
+  and any that GSP-RM does inside the probe's `GET_CONNECT_STATE`.
+- **Why:** training can take over a second. A device-wide lock would let the AUX refresh of one output hold up the
+  modeset, and with it `commit_lock` and the page flips, of another.
+- **Stock's likely reason:** guess: one lock for all of NVKMS is simple, and DPLib was not written to be reentrant.
+- **Suspect it when:** AUX transfers or training fail only while a second DisplayPort output is probed or trained.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`dp_aux_lock`, `kms_dp_aux_mutex`,
+  `kms_hotplug_work_fn`).
 - **Status:** open.
 
 ## Display
