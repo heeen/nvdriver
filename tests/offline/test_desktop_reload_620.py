@@ -270,6 +270,17 @@ class Reload620Tests(unittest.TestCase):
                 self.assertEqual(ops[start - 1], "udevadm settle --timeout=10")
                 self.assertEqual(self.installed, OLD)
 
+    def test_no_wait_for_udev_while_its_queue_is_stopped(self):
+        # such a wait only runs into its limit: 10 s each
+        for reject in ("", "nvidia_rs"):
+            with self.subTest(reject=reject):
+                _, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject=reject)
+                stopped = ops.index("udevadm control --stop-exec-queue")
+                started = ops.index("udevadm control --start-exec-queue")
+                self.assertLess(stopped, started)
+                self.assertFalse([op for op in ops[stopped:started] if op.startswith("udevadm settle")], ops)
+                self.assertIn("udevadm settle --timeout=10", ops[started:])
+
     def test_a_rejected_core_is_replaced_by_the_one_installed_before(self):
         result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject="nvidia_rs")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

@@ -100,6 +100,10 @@ start_udev_queue() { # starts udev's queue if this run stopped it; a failure is 
     fi
     UDEV_STOPPED=0
 }
+settle_udev() { # waits for udev's queue; not while this run holds it, which would only run into the limit
+    [ "${UDEV_STOPPED}" = 0 ] || return 0
+    udevadm settle --timeout=10 || true
+}
 # A reload that fails after the publication leaves MOD_DIR with the set it found, whatever stack is live: the next boot
 # must not load a replacement that was just rejected, nor a mix of old and new modules. All copies are written beside
 # their targets before the first is renamed, so a write that fails leaves the new set whole.
@@ -744,9 +748,7 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             ;;
         nvidia_rs_modeset)
             insmod "${STAGE2_MODESET_KO}" "${SAVED_MODESET_ARGS[@]}" || return 1
-            if command -v udevadm >/dev/null 2>&1; then
-                udevadm settle --timeout=10 || true
-            fi
+            settle_udev
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
                 ln -sf nvidia-rs-modeset /dev/nvidia-modeset || return 2
             fi
@@ -845,7 +847,7 @@ finish_recovery() {
     echo "  the removed modules are restored" >&2
     # the display manager needs the owners, links and seat tags udev gives the restored devices
     start_udev_queue || true
-    udevadm settle --timeout=10 || true
+    settle_udev
     if [ "${GDM_WAS_ACTIVE}" -eq 1 ]; then
         echo "  restarting ${DM_SERVICE}" >&2
         if ! nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"; then
@@ -866,11 +868,8 @@ rollback_teardown() { # rollback_teardown REASON: rebinds the GPU and restores e
     local i failed=0
     # a failed rebind is reported, and the other modules are still restored
     if [ "${UNBOUND_NVIDIA_RS}" -eq 1 ]; then
-        if ! bind_nvidia_rs; then
-            failed=1
-        elif command -v udevadm >/dev/null 2>&1; then
-            udevadm settle --timeout=10 || true
-        fi
+        bind_nvidia_rs || failed=1
+        settle_udev
     fi
     for (( i=${#REMOVED_MODS[@]}-1; i>=0; i-- )); do
         echo "  restoring ${REMOVED_MODS[$i]}" >&2
@@ -990,7 +989,7 @@ fi
 echo "=== 2. Unloading Stage 1/2 modules ==="
 # udev stays stopped until the new stack is loaded (the EXIT trap starts it again on any exit), so no event of the
 # unbound GPU loads a stock module in between.
-udevadm settle --timeout=10 || true
+settle_udev
 udevadm control --stop-exec-queue || rollback_teardown "could not stop udev's queue"
 UDEV_STOPPED=1
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
@@ -1020,9 +1019,7 @@ load_core "${RS_KO}" "${EXTRA_ARGS[@]}" || post_load_failed "loading nvidia_rs f
 
 bind_nvidia_rs || post_load_failed "binding ${PCI_BDF} to nvidia_rs failed"
 
-if command -v udevadm >/dev/null 2>&1; then
-    udevadm settle --timeout=10 || true
-fi
+settle_udev
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm || post_load_failed "creating the /dev/nvidia-uvm link failed"
 fi
@@ -1054,7 +1051,7 @@ INSTALLED=() # the replacements are loaded: they stay installed
 
 start_udev_queue || true # the new stack is loaded: the desktop starts either way
 udevadm trigger --subsystem-match=drm --action=add || true
-udevadm settle --timeout=10 || true
+settle_udev
 
 echo "=== 4. Starting ${DM_SERVICE} ==="
 if ! nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"; then
