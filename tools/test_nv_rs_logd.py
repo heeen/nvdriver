@@ -1001,6 +1001,20 @@ class RotationBudget(unittest.TestCase):
             self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
             self.assertEqual(sorted(os.listdir(tree)), ["current.log", "state.json"])
 
+    def test_privatize_leaves_a_file_of_another_user(self):
+        with tempfile.TemporaryDirectory() as tree:
+            for name in ("current.log", "state.json"):
+                with open(os.path.join(tree, name), "w") as f:
+                    f.write("keep\n")
+                os.chmod(f.name, 0o644)
+            # every file here belongs to somebody else for a daemon with another uid; its directories are not the topic
+            with unittest.mock.patch.object(d, "make_private_dir"), \
+                    unittest.mock.patch.object(d.os, "geteuid", return_value=os.geteuid() + 1):
+                d.privatize_tree(tree)
+            self.assertEqual(sorted(os.listdir(tree)), ["current.log", "state.json"])
+            for name in os.listdir(tree):
+                self.assertEqual(os.stat(os.path.join(tree, name)).st_mode & 0o777, 0o644)
+
     def test_directory_symlink_and_open_ancestor_are_refused(self):
         with tempfile.TemporaryDirectory() as root:
             target, tree = os.path.join(root, "target"), os.path.join(root, "tree")
