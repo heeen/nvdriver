@@ -15,9 +15,9 @@
 // Nested pointers inside a parameter buffer are not followed. Set NV_CAPTURE_UVM_ABI
 // to 580 or 620 to capture known UVM blocks and rm_status. Otherwise keep the
 // original 512-byte fallback for unencoded requests. An RM_ALLOC whose paramsSize is 0
-// (R620 clients leave it 0) is captured at the class's 620 parameter size, or its 580 size when
-// NV_CAPTURE_UVM_ABI is 580; an unknown class or a class with no parameters captures nothing. Stock sizes that copy
-// from the class (ogkm-620.85.02 rmapiGetClassAllocParamSize, resource_desc.c:181-217), not from paramsSize.
+// (R620 clients leave it 0) is captured at the class's parameter size in the release NV_CAPTURE_UVM_ABI names, or at
+// the smaller of the 580 and 620 sizes when it is unset (then the end of a larger 620 structure is missing); an
+// unknown class or a class with no parameters captures nothing. Stock sizes that copy from the class (ogkm-620.85.02 rmapiGetClassAllocParamSize, resource_desc.c:181-217), not from paramsSize.
 // In NV_CAPTURE_OUT "%p" becomes the process id and "%c" its name, and a forked child opens its own
 // file, so one setting can cover a whole desktop session.
 #define _GNU_SOURCE
@@ -62,9 +62,12 @@ static uint32_t rm_alloc_class_param_size(uint32_t class_id) {
             hi = mid;
     }
     if (lo < sizeof rm_alloc_param_sizes / sizeof rm_alloc_param_sizes[0]
-        && rm_alloc_param_sizes[lo].class_id == class_id)
-        return uvm_abi == 580 && rm_alloc_param_sizes[lo].size_580 ? rm_alloc_param_sizes[lo].size_580
-                                                                   : rm_alloc_param_sizes[lo].size;
+        && rm_alloc_param_sizes[lo].class_id == class_id) {
+        uint32_t s620 = rm_alloc_param_sizes[lo].size;
+        uint32_t s580 = rm_alloc_param_sizes[lo].size_580 ? rm_alloc_param_sizes[lo].size_580 : s620;
+        /* release not given: the smaller one, or the copy could take bytes behind the caller's object */
+        return uvm_abi == 580 || (uvm_abi == 0 && s580 < s620) ? s580 : s620;
+    }
     return 0;
 }
 
@@ -153,6 +156,7 @@ static void open_capture_out_locked(void) {
     }
     const char *path = getenv("NV_CAPTURE_OUT");
     const char *abi = getenv("NV_CAPTURE_UVM_ABI");
+    per_process = uvm_abi = 0; /* a forked child may have changed the environment */
     if (abi && strcmp(abi, "580") == 0) uvm_abi = 580;
     if (abi && strcmp(abi, "620") == 0) uvm_abi = 620;
     char name[4096], comm[32] = "unknown";

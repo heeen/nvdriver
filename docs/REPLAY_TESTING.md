@@ -431,7 +431,9 @@ allow a zero declaration when the release table specifies 24 bytes and all
 at offsets 16–23 from comparison. Keep raw snapshots private. When replacing
 the defaults, preserve both event masks or protect reports, standard output
 and collected logs. The score command can print stock address bytes even
-without a JSON report.
+without a JSON report. That holds for every class and control, with the default
+masks too: a difference is reported with the raw bytes of both sides, so treat
+score output and reports as private as the raw snapshots.
 A null pointer is accepted only
 when the candidate's repository-owned resource policy marks the class optional
 and the request declares `paramsSize=0`; a required class with a null pointer
@@ -725,7 +727,9 @@ The comparison does not validate GPU execution or memory contents.
 
 Set `NV_CAPTURE_UVM_ABI=580` or `NV_CAPTURE_UVM_ABI=620` on each
 `capture_stock.sh run` invocation to match the client ABI for that recording.
-Leaving it unset keeps the generic capture behavior. When the stock trace
+Leaving it unset keeps the generic capture behavior, and an allocation that
+declares `paramsSize=0` is then captured only up to the smaller of the class's
+R580 and R620 sizes. When the stock trace
 includes `rm_status`, a missing status in an aligned successful candidate
 call counts as a divergence. An absent field does not establish RM success.
 

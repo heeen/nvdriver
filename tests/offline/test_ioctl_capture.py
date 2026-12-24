@@ -1096,12 +1096,16 @@ int main(void) {
                 "int main(void) {\n"
                 "    if (rm_alloc_class_param_size(0x80) != 56) return 1;\n"
                 "    if (rm_alloc_class_param_size(0x40) != 128) return 2;\n"
-                "    if (rm_alloc_class_param_size(0xc36f) != 376) return 3;\n"
+                "    if (rm_alloc_class_param_size(0xc36f) != 368) return 3;\n"
+                "    if (rm_alloc_class_param_size(0x503b) != 72) return 8;\n"
                 "    if (rm_alloc_class_param_size(0xffffffffu) != 0) return 4;\n"
                 "    if (rm_alloc_class_param_size(0x900e) != 0) return 5;\n"
                 "    uvm_abi = 580;\n"
                 "    if (rm_alloc_class_param_size(0xc36f) != 368) return 6;\n"
                 "    if (rm_alloc_class_param_size(0x80) != 56) return 7;\n"
+                "    uvm_abi = 620;\n"
+                "    if (rm_alloc_class_param_size(0xc36f) != 376) return 9;\n"
+                "    if (rm_alloc_class_param_size(0x503b) != 88) return 10;\n"
                 "    return 0;\n"
                 "}\n"
             )
@@ -1211,6 +1215,26 @@ int main(void) {
         self.assertEqual(shared.returncode, 0, shared.stderr)
         self.assertIn("not capturing", shared.stderr)
         self.assertEqual(self._run_probe(body, "out-%p.jsonl").returncode, 1)
+
+    def test_settings_of_the_parent_do_not_outlive_a_changed_environment(self) -> None:
+        result = self._run_probe(
+            "#include <sys/wait.h>\n"
+            "int main(void) {\n"
+            '    int status = 0;\n'
+            '    setenv("NV_CAPTURE_UVM_ABI", "620", 1);\n'
+            "    open_capture_out();\n"
+            "    if (!out || !per_process || uvm_abi != 620) return 3;\n"
+            "    pid_t pid = fork();\n"
+            "    if (pid == 0) {\n"
+            '        setenv("NV_CAPTURE_OUT", "/dev/null", 1);\n'
+            '        unsetenv("NV_CAPTURE_UVM_ABI");\n'
+            "        open_capture_out();\n"
+            "        _exit(!out || per_process || uvm_abi);\n"
+            "    }\n"
+            "    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 6;\n"
+            "    return WEXITSTATUS(status);\n"
+            "}\n", "out-%p.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_capture_stream_is_close_on_exec(self) -> None:
         with tempfile.TemporaryDirectory() as td:
