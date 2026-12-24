@@ -1366,6 +1366,36 @@ int main(void) {
         self.assertIn("not capturing", shared.stderr)
         self.assertEqual(self._run_probe(body, "out-%p.jsonl").returncode, 1)
 
+    def test_a_fork_does_not_wait_for_another_process_that_holds_the_file_lock(self) -> None:
+        result = self._run_probe(
+            "#include <fcntl.h>\n"
+            "#include <sys/wait.h>\n"
+            "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
+            'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
+            "static void *captured(void *arg) { ioctl(0, 0xc020462aUL, arg); return NULL; }\n"
+            "int main(void) {\n"
+            "    unsigned char arg[32] = {0};\n"
+            "    struct stat st;\n"
+            "    pthread_t thread;\n"
+            "    int status;\n"
+            "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+            "    real_ioctl = fake_ioctl;\n"
+            "    pthread_once(&out_once, open_capture_out);\n"
+            '    int other = open(getenv("NV_CAPTURE_OUT"), O_RDWR); /* a lock of its own, as another process has */\n'
+            "    if (!out || other < 0 || flock(other, LOCK_EX)) return 98;\n"
+            "    if (pthread_create(&thread, NULL, captured, arg)) return 97;\n"
+            "    usleep(200000); /* the thread waits for the file now */\n"
+            "    alarm(5);\n"
+            "    pid_t pid = fork();\n"
+            "    if (pid == 0) _exit(0);\n"
+            "    if (waitpid(pid, &status, 0) != pid || status) return 96;\n"
+            "    if (fstat(other, &st) || st.st_size) return 95; /* and it has written nothing */\n"
+            "    flock(other, LOCK_UN);\n"
+            "    pthread_join(thread, NULL);\n"
+            "    return fstat(other, &st) || !st.st_size;\n"
+            "}\n", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_settings_of_the_parent_do_not_outlive_a_changed_environment(self) -> None:
         result = self._run_probe(
             "#include <sys/wait.h>\n"

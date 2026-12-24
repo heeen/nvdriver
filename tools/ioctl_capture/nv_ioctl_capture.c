@@ -385,10 +385,14 @@ int ioctl(int fd, unsigned long req, ...) {
             (req_plen > 0 && (req_plen > MAX_PARAM_BYTES || pin_n < req_plen || pout_n < req_plen));
         pthread_mutex_lock(&lock);
         // Processes appending to one literal NV_CAPTURE_OUT: a record over the stdio buffer is
-        // several write()s, so exclude the others across the whole record.
+        // several write()s, so exclude the others across the whole record. Never wait for them with the mutex held:
+        // a fork (flush_before_fork) and every other ioctl of this process would wait too.
         int locked;
-        while ((locked = flock(fileno(out), LOCK_EX)) < 0 && errno == EINTR)
-            ;
+        while ((locked = flock(fileno(out), LOCK_EX | LOCK_NB)) < 0 && (errno == EWOULDBLOCK || errno == EINTR)) {
+            pthread_mutex_unlock(&lock);
+            nanosleep(&(struct timespec){0, 1000000}, NULL);
+            pthread_mutex_lock(&lock);
+        }
         if (locked < 0 && !per_process) {
             // Without the lock the records of two processes could mix; a missing record is easier to notice.
             static int warned;
@@ -397,10 +401,7 @@ int ioctl(int fd, unsigned long req, ...) {
                         "Use %%p in NV_CAPTURE_OUT for one file per process\n", strerror(errno));
             warned = 1;
             pthread_mutex_unlock(&lock);
-            free(pin);
-            free(pout);
-            errno = err;
-            return rc;
+            goto done;
         }
         long long t_ns = (long long)ts0.tv_sec * 1000000000LL + (long long)ts0.tv_nsec;
         fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"t_ns\":%lld,\"dur_ns\":%lld,\"dev\":\"",
@@ -455,6 +456,7 @@ int ioctl(int fd, unsigned long req, ...) {
         if (locked == 0) flock(fileno(out), LOCK_UN);
         pthread_mutex_unlock(&lock);
     }
+done:
     free(pin);
     free(pout);
     free(nin);
