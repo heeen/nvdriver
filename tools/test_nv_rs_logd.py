@@ -927,16 +927,24 @@ class RotationBudget(unittest.TestCase):
                 daemon.terminate()
                 self.assertEqual(daemon.wait(timeout=20), 0)
 
-    def test_budget_runs_between_rotations(self):
+    def test_a_segment_that_cannot_be_deleted_is_no_failed_write(self):
         with tempfile.TemporaryDirectory() as root:
             old = os.path.join(root, "gsp-old.log.zst")
             with open(old, "wb") as f:
                 f.write(b"z" * 400)
-            segs = d.Segments(root, "gsp", 1 << 20, lambda: None, lambda: d.enforce_budget(root, 500))
-            segs.write(["x" * 200])
+            segs = d.Segments(root, "gsp", 1, lambda: d.enforce_budget(root, 100))
+            real = os.unlink
+
+            def unlink(path):
+                if path == old:
+                    raise PermissionError(errno.EPERM, "Operation not permitted", path)
+                real(path)
+            with unittest.mock.patch.object(d.os, "unlink", unlink):
+                segs.write(["x"])
+            self.assertIsNone(segs.unrotated)
+            segs.write(["y"])
             segs.close()
             self.assertFalse(os.path.exists(old))
-            self.assertTrue(os.path.exists(os.path.join(root, "current.log")))
 
     def test_privatize_does_not_follow_file_symlinks(self):
         with tempfile.TemporaryDirectory() as root:
@@ -947,11 +955,19 @@ class RotationBudget(unittest.TestCase):
                 f.write("keep\n")
             os.chmod(outside, 0o644)
             os.symlink(outside, os.path.join(tree, "link"))
-            kept = os.path.join(tree, "current.log")
-            with open(kept, "w") as f:
-                f.write("log\n")
-            os.chmod(kept, 0o644)
+            kept = os.path.join(tree, "state.json")
+            log = os.path.join(tree, "current.log")
+            for path in (kept, log):
+                with open(path, "w") as f:
+                    f.write("log\n")
+                os.chmod(path, 0o644)
             d.privatize_tree(tree)
+            self.assertFalse(os.path.exists(log))  # somebody may have it open: nothing more is written there
+            [ended] = glob.glob(os.path.join(tree, "gsp-*.log"))
+            self.assertEqual(os.stat(ended).st_mode & 0o777, 0o600)
+            os.rename(ended, log)
+            d.privatize_tree(tree)
+            self.assertTrue(os.path.exists(log))  # one that was private goes on
             self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
             self.assertEqual(os.stat(kept).st_mode & 0o777, 0o600)
             self.assertTrue(os.path.islink(os.path.join(tree, "link")))

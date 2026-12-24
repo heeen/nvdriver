@@ -141,7 +141,8 @@ def open_private(path, mode="a"):
 
 
 def privatize_tree(root):
-    """Force every directory under `root` to 0700 and every file to 0600.
+    """Force every directory under `root` to 0700 and every file to 0600. A log that was more open ends here and a new
+    file begins: somebody may still have the old one open.
 
     Symlink entries are left alone: `chmod` would follow a file symlink and change the target."""
     for d, _, files in os.walk(root):
@@ -151,7 +152,10 @@ def privatize_tree(root):
             if os.path.islink(p):
                 continue
             try:
+                st = os.lstat(p)
                 os.chmod(p, FILE_MODE)
+                if f == "current.log" and st.st_mode & 0o077 and st.st_uid == os.geteuid():
+                    os.rename(p, segment_name(d, "gsp", ".log"))
             except FileNotFoundError:
                 pass
 
@@ -244,7 +248,11 @@ def enforce_budget(root, budget):
     for _, p, size in sorted(segs):
         if total <= budget:
             break
-        os.unlink(p)
+        try:
+            os.unlink(p)
+        except OSError as e:  # the collection goes on; tried again at the next check
+            log(f"budget: {e}")
+            continue
         total -= size
         log(f"budget: deleted {p} ({size} bytes)")
     if total > budget:
@@ -274,10 +282,9 @@ def finish_leftovers(root):
 class Segments:
     """Appends to <dir>/current.log, rotated to <prefix>-<UTC>.log.zst at `rotate` bytes."""
 
-    def __init__(self, directory, prefix, rotate, on_rotate, on_write=None):
+    def __init__(self, directory, prefix, rotate, on_rotate):
         make_private_dir(directory)
         self.dir, self.prefix, self.rotate_at, self.on_rotate = directory, prefix, rotate, on_rotate
-        self.on_write = on_write or (lambda: None)
         self.path = os.path.join(directory, "current.log")
         self.f = open_private(self.path, "a")
         self.unrotated = None  # errno of the last failed rotation
@@ -296,7 +303,6 @@ class Segments:
             os.ftruncate(fd, size)
             raise
         if size + len(data) < self.rotate_at:
-            self.on_write()
             return
         try:
             self.rotate()
@@ -650,7 +656,7 @@ def main():
                 out = os.path.join(a.root, "gsp", bdf)
                 try:
                     make_private_dir(os.path.dirname(out))  # not through a symlink either
-                    segs = Segments(out, "gsp", a.rotate_bytes, budget, budget)
+                    segs = Segments(out, "gsp", a.rotate_bytes, budget)
                 except OSError as e:  # the other GPUs go on; tried again at each scan
                     if refused.get(bdf) != str(e):
                         log(f"{bdf}: not followed: {e}")
