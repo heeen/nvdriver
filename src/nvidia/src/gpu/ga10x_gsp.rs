@@ -2808,8 +2808,9 @@ pub fn rpc_large_dropped(records: usize, k: usize, pushed: bool) -> core::ops::R
     }
 }
 
-/// Most records a large RPC may use: a two-element kernel scratch splits into 3 records of max_rpc_payload.
-pub const RPC_LARGE_MAX_RECORDS: usize = 3;
+/// Most records a large RPC may use: half of the stale ring. A two-element kernel scratch splits into 3 records of
+/// max_rpc_payload; the page list of the memory for a system sleep takes 4.
+pub const RPC_LARGE_MAX_RECORDS: usize = 4;
 /// Slots of the transport's stale ring: (function, sequence) of replies that are dropped when they come.
 pub const RPC_STALE_SLOTS: usize = 8;
 
@@ -2979,6 +2980,16 @@ pub fn rpc_large_for<T: LargeRpcIo>(
         match io.wait_record(f, seq, &mut buf[slot]) {
             Ok((res, n)) => {
                 result = res;
+                if function == super::gsp_rpc::func::ALLOC_MEMORY {
+                    // `_issuePteDescRpc` sends with `bBidirectional` false: only the first record is answered
+                    for j in rpc_large_dropped(records, k, true) {
+                        io.mark_stale_record(
+                            rpc_record_function(function, j),
+                            first.wrapping_add(j as u32),
+                        );
+                    }
+                    return Ok((result, n.min(buf.len())));
+                }
                 match rpc_large_reply_for(records, tx_len, buf.len(), k, got, n, max_payload) {
                     LargeReply::Next(joined) => {
                         got = joined;
@@ -4190,6 +4201,9 @@ pub mod static_info {
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
     pub const INTERNAL_SUBDEVICE: usize = 0x6c8;
+    /// `fwWprLayoutOffset`: `nonWprHeapOffset`, then `frtsOffset`.
+    pub const NON_WPR_HEAP_OFFSET: usize = 0x6e8;
+    pub const FRTS_OFFSET: usize = 0x6f0;
 }
 
 /// What the kernel side keeps from `GET_GSP_STATIC_INFO`.
@@ -8299,11 +8313,30 @@ mod tests {
     }
 
     #[test]
+    fn ga10x_large_alloc_memory_waits_for_one_reply() {
+        const F: u32 = super::super::gsp_rpc::func::ALLOC_MEMORY;
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let max = max_rpc_payload(abi);
+        let tx_len = 3 * max + 10;
+        let mut buf = vec![0u8; tx_len];
+        let mut fake = Fake::new(10, None, vec![(0x1f, max)]);
+
+        assert_eq!(
+            rpc_large(&mut fake, F, &mut buf, tx_len, abi),
+            Ok((0x1f, max))
+        );
+        assert_eq!(fake.pushes.len(), 4);
+        assert_eq!(fake.waits, vec![(F, 10)]);
+        assert_eq!(fake.stale, vec![(C, 11), (C, 12), (C, 13)]);
+    }
+
+    #[test]
     fn ga10x_large_rpc_too_many_records() {
         const F: u32 = 0x2080_0001;
         let abi = GspAbiVersion::R580;
         let max = max_rpc_payload(abi);
-        let tx_len = 3 * max + 1;
+        let tx_len = RPC_LARGE_MAX_RECORDS * max + 1;
         let mut buf = vec![0u8; tx_len];
         let mut fake = Fake::new(10, None, vec![]);
 
@@ -8397,11 +8430,8 @@ mod tests {
     #[test]
     fn ga10x_large_rpc_stale_ring_holds_the_marks() {
         let abi = GspAbiVersion::R580;
-        assert_eq!(
-            rpc_records(2 * MAX_ELEMENT_BYTES, abi),
-            RPC_LARGE_MAX_RECORDS
-        );
-        assert_eq!(RPC_LARGE_MAX_RECORDS, 3);
+        assert_eq!(rpc_records(2 * MAX_ELEMENT_BYTES, abi), 3);
+        assert_eq!(RPC_LARGE_MAX_RECORDS, 4);
         const { assert!(2 * RPC_LARGE_MAX_RECORDS <= RPC_STALE_SLOTS) };
     }
 
@@ -8499,7 +8529,7 @@ mod tests {
             assert_eq!(rpc_records_for(max_payload + 1, max_payload), 2);
             assert_eq!(rpc_records_for(2 * max_payload, max_payload), 2);
             assert_eq!(rpc_records_for(2 * max_payload + 1, max_payload), 3);
-            assert_eq!(rpc_records_for(scratch, max_payload), RPC_LARGE_MAX_RECORDS);
+            assert_eq!(rpc_records_for(scratch, max_payload), 3);
             assert_eq!(rpc_records_for(3 * max_payload, max_payload), 3);
             assert_eq!(rpc_records_for(3 * max_payload + 1, max_payload), 4);
             assert_eq!(
@@ -8563,12 +8593,13 @@ mod tests {
         assert!(fake.pushes.is_empty());
         assert_eq!(fake.seq, 7);
 
-        // 3 records + 1 byte is rejected with TooLarge before sending anything.
+        // The most records + 1 byte is rejected with TooLarge before sending anything.
         let max_payload = max_rpc_payload(GspAbiVersion::R620);
-        let mut big = vec![0u8; 3 * max_payload + 1];
+        let too_long = RPC_LARGE_MAX_RECORDS * max_payload + 1;
+        let mut big = vec![0u8; too_long];
         let mut fake = Fake::new(100, None, vec![]);
         assert_eq!(
-            rpc_large_for(&mut fake, F, &mut big, 3 * max_payload + 1, max_payload),
+            rpc_large_for(&mut fake, F, &mut big, too_long, max_payload),
             Err(LargeRpcErr::TooLarge)
         );
         assert!(fake.pushes.is_empty());
@@ -9946,18 +9977,22 @@ mod tests {
         assert!(!method.contains("Some(0)"));
     }
 
-    /// Modeset `Fallback` frames are zeroed before they can be mapped.
+    /// Modeset (and HMM root) `Fallback` frames are zeroed before they can be mapped: both allocate through
+    /// `kernel_vram_alloc`.
     #[test]
     fn modeset_fallback_frames_are_zeroed() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = modeset.split_once("fn kernel_vram_alloc(").unwrap().0;
+        assert!(modeset.contains("kernel_vram_alloc("));
+        let alloc = src.split_once("fn kernel_vram_alloc(").unwrap().1;
         let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
         let fallback = alloc.split_once("ScrubGrant::Fallback(video)").unwrap().1;
-        let fallback = fallback.split_once("Err(").unwrap().0;
+        let fallback = fallback.split_once("Err(st)").unwrap().0;
         assert!(fallback.contains("zero_granted_video"));
         assert!(fallback.contains(".is_err()"));
         assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
-        assert!(fallback.contains("return -12; // -ENOMEM"));
+        assert!(fallback.contains("return Err(-12); // -ENOMEM"));
         let zero_pos = alloc.find("zero_granted_video").unwrap();
         let insert_pos = alloc
             .find(".insert(nv_rs_core::rmapi::memory::Object")
@@ -9972,11 +10007,15 @@ mod tests {
         assert!(zero.contains("scrub_video_memory_for_kind"));
     }
 
-    /// A modeset free must not scrub a scanout a dup or an export pin still holds.
+    /// A modeset free must not scrub a scanout a dup or an export pin still holds: it frees through
+    /// `kernel_vram_free`, which releases the frames only when unreferenced.
     #[test]
     fn modeset_free_releases_only_unreferenced_video() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let free = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = modeset.split_once("\n}\n").unwrap().0;
+        assert!(modeset.contains("kernel_vram_free("));
+        let free = src.split_once("fn kernel_vram_free(").unwrap().1;
         let free = free.split_once("\n}\n").unwrap().0;
         assert!(free.contains("channel::release_video_if_unreferenced("));
         assert!(!free.contains("release_video_final"));

@@ -56,6 +56,7 @@ use nv_rs_core::{
         firmware_unpack::Workspace,
         level_guard::{self, Reach, Regions, Release},
         lsfm_mask as lsfm, nvdec_hs_inputs as constructed, nvdec_hs_run as flcn, pmu_surface_size,
+        pmu_unload,
         registers::RegisterIo,
         wpr_blob,
     },
@@ -883,16 +884,12 @@ impl acr_load::Services for AcrIo<'_> {
             .note(NOTE_IMAGE_BUS, (mapping.address >> 8) as u32);
         Ok(Ok(mapping.address))
     }
+    /// Stock frees the image here even after a failed halt wait. The PMU may
+    /// still fetch it then, so `unload_step` decides (stock divergence SD-116).
     fn descriptor_free(&mut self, _descriptor: usize) -> Result<(), NvStatus> {
-        if let Some(memory) = self.image.take() {
-            self.system_release(memory);
-        }
         Ok(())
     }
     fn descriptor_destroy(&mut self, _descriptor: usize) -> Result<(), NvStatus> {
-        if let Some(memory) = self.image.take() {
-            self.system_release(memory);
-        }
         Ok(())
     }
     fn map(&mut self, _descriptor: usize, _flags: u32) -> Result<bool, NvStatus> {
@@ -1836,6 +1833,20 @@ fn load_step(
     result
 }
 
+/// The workspace and the scratch of a launch on the PMU.
+/// # Safety
+/// Nothing else refers to either while the result lives.
+unsafe fn unload_buffers<'a>(prepared: &Prepared<'a>) -> (&'a mut Workspace, &'a mut [u8]) {
+    let buffers = prepared.buffers;
+    // SAFETY: `Buffers::allocate` sized and aligned both; the caller has them alone.
+    unsafe {
+        (
+            &mut *buffers.workspace.pointer.cast::<Workspace>().as_ptr(),
+            slice(&buffers.unload_scratch, prepared.sizes.2),
+        )
+    }
+}
+
 /// The unload with its logged results.
 #[inline(never)]
 fn unload_step(
@@ -1844,14 +1855,8 @@ fn unload_step(
     unload: &acr_unload::Inputs,
     falcon: &mut acr_unload::PmuFalcon,
 ) -> (Result<NvStatus, acr_load::Error>, bool) {
-    let buffers = prepared.buffers;
-    // Exclusively owned storage, as in `compose`.
-    let (workspace, scratch) = unsafe {
-        (
-            &mut *buffers.workspace.pointer.cast::<Workspace>().as_ptr(),
-            slice(&buffers.unload_scratch, prepared.sizes.2),
-        )
-    };
+    // SAFETY: exclusively owned storage, as in `compose`.
+    let (workspace, scratch) = unsafe { unload_buffers(prepared) };
     let mut state = acr_unload::PmuState::default();
     let result = run_unload(io, prepared.pack, workspace, scratch, unload, falcon, &mut state);
     io.notes.note(NOTE_UNLOAD_STATUS, status_code(&result));
@@ -1869,21 +1874,28 @@ fn unload_step(
     }
     log_regions(io, NOTE_AFTER_UNLOAD);
     let stopped = state.stop_confirmed && result == Ok(NvStatus::OK);
+    // Stock divergence SD-116: the rule of the PMU mappings. The PMU may
+    // still fetch an image left here, so `cleanup` keeps it.
+    if !state.dma_addresses_published || pmu_unload::cleanup_may_release_mappings(stopped, false) {
+        if let Some(memory) = io.image.take() {
+            io.system_release(memory);
+        }
+    }
     (result, stopped)
 }
 
-/// The flush register, bus mastering as found, then the image if the unload
-/// left it and the flush page, then the DMA context. Returns the bits of
-/// `NOTE_CLEANUP`.
+/// The flush register, bus mastering as found, then the flush page, then the
+/// DMA context. Returns the bits of `NOTE_CLEANUP`.
 ///
-/// Order and rule (review finding F2): no system memory goes back to the
+/// Order and rule (review finding F2): the flush page does not go back to the
 /// kernel while the device could still write it. Bus mastering is turned off
-/// and read back first; memory is freed when that is confirmed, or when the
-/// PMU (the only Falcon given a bus address at this level) reads as halted.
-/// Otherwise it is kept and `NOTE_LEAKED` says so. A DMA context that still
-/// holds allocations is closed by force only with bus mastering confirmed
-/// off and no retained PMU mappings. A retained mapping still points at
-/// its backing when bus mastering is enabled again.
+/// and read back first; the page is freed when that is confirmed, or when the
+/// PMU reads as halted. Otherwise it is kept and `NOTE_LEAKED` says so.
+///
+/// Stock divergence SD-116: an unload image `unload_step` left and retained
+/// PMU mappings stay allocated even with bus mastering confirmed off, because
+/// the next open turns it on before it resets the PMU. A DMA context that
+/// holds either is never closed by force.
 #[inline(never)]
 fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32 {
     let pci = io.registers.pci_token();
@@ -1911,18 +1923,12 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32
         falcons_stopped: io
             .register_read(PMU_CPUCTL)
             .is_ok_and(|value| value & flcn::CPUCTL_HALTED != 0),
-        // The image is fetched by bus address; no Falcon mapping exists.
+        // No Falcon mapping of the flush page exists.
         unmapped: true,
     };
     let free = level_guard::dma_release(reach) == Release::Free;
-    let mut leaked = 0;
-    if let Some(memory) = io.image.take() {
-        if free {
-            io.system_release(memory);
-        } else {
-            leaked |= 1;
-        }
-    }
+    let image_kept = io.image.take().is_some();
+    let mut leaked = u32::from(image_kept);
     if let Some(memory) = io.flush.take() {
         // The register must no longer hold the page's address, unless
         // nothing can use the address any more.
@@ -1935,9 +1941,9 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32
     if let Some(mut dma) = io.dma.take() {
         if dma.close_in_place().is_ok() {
             done |= 4;
-        } else if mastering_off && !pmu_mappings_retained {
-            // Allocations are still held (kept above, or by the level
-            // above). With bus mastering off the device cannot reach them.
+        } else if mastering_off && !pmu_mappings_retained && !image_kept {
+            // Allocations are still held, none of them by the PMU. With bus
+            // mastering off the device cannot reach them.
             match unsafe { dma.force_close() } {
                 Ok(freed) => io.notes.note(NOTE_FORCED_CLOSE, freed),
                 Err(_) => leaked |= 4,
