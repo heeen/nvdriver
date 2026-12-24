@@ -446,6 +446,8 @@ struct nv_rs_drm_device { struct drm_device drm; u32 num_connectors; struct nv_r
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 static int armed, sent, commits, commit_rc_next;
+enum { NV_RS_FLIP_FAIL, NV_RS_FLIP_COMMIT };
+#define nv_rs_trace_kms_flip(kind, head, a, b, status) ((void)(kind), (void)(head), (void)(a), (void)(b), (void)(status))
 static bool sent_color; static const void *sent_gamma; static u32 sent_len;
 static int drm_crtc_vblank_get(struct drm_crtc *c) { (void)c; return 0; }
 static void drm_crtc_arm_vblank_event(struct drm_crtc *c, void *e) { (void)c; (void)e; armed++; }
