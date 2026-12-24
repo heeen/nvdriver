@@ -120,6 +120,8 @@ class Reload620Tests(unittest.TestCase):
                 (notes / ".note.gnu.build-id").write_bytes(bytes(16) + running.get(ko, ko).encode())
             (work / "sys/module/nvidia_rs/holders").mkdir()
             (work / "sys/module/nvidia_rs/refcnt").write_text(f"{int(pinned)}\n")
+            (work / "sys/module/nvidia_rs/parameters").mkdir()
+            (work / "sys/module/nvidia_rs/parameters/open_trace").write_text("Y\n")
             retained = work / "sys/bus/pci/drivers/nvidia_rs/release_retained"
             retained.touch()
             result = subprocess.run(
@@ -260,7 +262,9 @@ class Reload620Tests(unittest.TestCase):
         self.assertEqual([Path(op[1]).name for op in insmods],
                          ["nvidia_rs.ko", "installed-nvidia_rs.ko", "installed-nvidia_rs_modeset.ko",
                           "installed-nvidia_rs_drm.ko"])
-        self.assertEqual(insmods[0][2:], insmods[1][2:])  # the same configuration
+        # the same configuration, with the switches of the core that ran, not those of this reload
+        self.assertIn("open_trace=Y", insmods[1])
+        self.assertEqual(insmods[0][2:], [arg for arg in insmods[1][2:] if arg != "open_trace=Y"])
         self.assertEqual(self.installed, OLD)
 
     def test_a_rejected_core_of_a_stage1_reload_gets_the_old_core_and_its_bridge_back(self):
@@ -299,6 +303,12 @@ class Reload620Tests(unittest.TestCase):
         self.assertGreater(ops.count(restart), 1)  # tried again
         self.assertTrue(any(op.startswith("systemctl start ") for op in ops[ops.index(restart):]), ops)
         self.assertEqual(self.installed, {ko: ko for ko in STAGE2})
+        # nor after a rejected replacement
+        result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject="nvidia_rs_drm",
+                                  udevadm_fail="control --start-exec-queue")
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertTrue(any(op.startswith("systemctl start ") for op in ops), ops)
+        self.assertEqual(self.installed, OLD)
 
     def test_a_udev_queue_that_does_not_stop_ends_the_reload_with_the_desktop_on(self):
         result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"],
