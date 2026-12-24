@@ -227,7 +227,13 @@ static void test_closers(void)
     CHECK(nv_rs_gate_enter() == 0);
     nv_rs_gate_exit();
 }
-static void *patient_close(void *closer) { return (void *)(long)nv_rs_gate_close(closer, 5000); }
+static atomic_bool patient_done;
+static void *patient_close(void *closer)
+{
+    int result = nv_rs_gate_close(closer, 5000);
+    patient_done = true;
+    return (void *)(long)result;
+}
 static void *one_close(void *closer) { return (void *)(long)nv_rs_gate_close(closer, 400); }
 /* A closer that comes while another one drains gets the gate after that one gave up and the task inside left; it can
  * tell from the count. */
@@ -243,7 +249,7 @@ static void test_late_closer(void)
     CHECK(!pthread_create(&t, NULL, patient_close, &gpu_b));
     CHECK(!pthread_join(first, &result) && (long)result == -EBUSY);
     until_drains(slept + 2);
-    CHECK(pthread_tryjoin_np(t, &result) == EBUSY); /* it waits for the task inside */
+    CHECK(!patient_done); /* it waits for the task inside */
     nv_rs_gate_exit();
     CHECK(!pthread_join(t, &result) && (long)result == 0 && nv_rs_gate_timeouts() == before + 1);
     nv_rs_gate_open(&gpu_b);
