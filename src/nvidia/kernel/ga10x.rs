@@ -2611,6 +2611,17 @@ impl Ga10xGpu {
         self.transport_running() && unsafe { (*self.gsp).may_send_optional_rpc() }
     }
 
+    /// Marks the transport running again after an optional RPC sent under [`Self::transport_answers`]: a reply that can
+    /// be neither read nor skipped stops it, but the unload request needs no reply (`Ga10xGsp::unload` waits for the
+    /// mailbox).
+    pub(crate) fn keep_transport_for_unload(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
+            // null; one plain `bool` field is written, no reference to it is live.
+            unsafe { (*self.gsp).running = true };
+        }
+    }
+
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
         Self::link_caps_for_pci(self.pci)
     }

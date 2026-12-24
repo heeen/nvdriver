@@ -151,7 +151,9 @@ pub(crate) fn close(g: &mut Ga10xGpu) {
         );
         return;
     }
-    match gsp_bar2::withdraw(&mut Bar2(g)) {
+    let taken_back = gsp_bar2::withdraw(&mut Bar2(g));
+    g.keep_transport_for_unload();
+    match taken_back {
         Ok(()) => {
             g.mem.free(block, gsp_bar2::BLOCK_BYTES);
             note(g.pci, b"BAR2 window: taken back (tables)\0", block, 0, 0, 0);
@@ -171,7 +173,9 @@ pub(crate) fn close(g: &mut Ga10xGpu) {
 mod tests {
     use super::*;
     use crate::ga10x::{get, with_test_control_gpu};
-    use crate::ga10x_gsp::{with_test_rm_replies, with_test_running_no_send_transport};
+    use crate::ga10x_gsp::{
+        with_test_malformed_reply_transport, with_test_rm_replies, with_test_running_no_send_transport,
+    };
     use nv_rs_core::gpu::ga10x_gsp::StaticInfo;
     use nv_rs_core::gpu::gsp_rpc::func::UPDATE_BAR_PDE;
 
@@ -259,6 +263,32 @@ mod tests {
                 g.bar2_tables = g.mem.alloc_top(gsp_bar2::BLOCK_BYTES, 0x1000).unwrap();
                 close(g);
                 assert_eq!((g.bar2_tables, g.mem.int_used), (0, gsp_bar2::BLOCK_BYTES));
+                g.mem.fini();
+                g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+                // SAFETY: the pool is gone and the handle is still owned here.
+                assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+            });
+        });
+    }
+
+    /// The reply to the withdrawal has a header that can be neither read nor skipped, which stops the transport.
+    #[test]
+    fn a_malformed_withdrawal_reply_leaves_the_transport_up_for_the_unload_request() {
+        with_test_malformed_reply_transport(|gsp| {
+            with_test_control_gpu(0x7777_0046, gsp, || {
+                let g = get(0x7777_0046).expect("test gpu");
+                // SAFETY: the fixture's handle is owned here until the close below.
+                let pci = unsafe { fixture_pci_create() };
+                g.sys.open(pci, 0x1000).unwrap();
+                g.mem
+                    .init_zero_fb(pci, StaticInfo::default(), false, false, &mut g.sys)
+                    .unwrap();
+                g.bar2_tables = g.mem.alloc_top(gsp_bar2::BLOCK_BYTES, 0x1000).unwrap();
+                close(g);
+                // not taken back: the tables stay allocated
+                assert_eq!((g.bar2_tables, g.mem.int_used), (0, gsp_bar2::BLOCK_BYTES));
+                assert!(g.transport_running());
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
                 assert!(g.sys.close());

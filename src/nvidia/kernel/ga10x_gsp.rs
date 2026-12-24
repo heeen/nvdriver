@@ -7144,6 +7144,13 @@ pub(crate) fn with_test_rm_replies<T>(
     result
 }
 
+/// A running transport whose next status record can be neither read nor skipped; `run` sends one command and leaves the
+/// transport running.
+#[cfg(test)]
+pub(crate) fn with_test_malformed_reply_transport<T>(run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
+    with_test_transport_inner(true, 1, 1, true, run)
+}
+
 #[cfg(test)]
 pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
     with_test_transport_inner(
