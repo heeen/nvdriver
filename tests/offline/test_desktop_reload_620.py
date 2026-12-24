@@ -86,7 +86,8 @@ OLD = {ko: f"old {ko}" for ko in STAGE2}
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class Reload620Tests(unittest.TestCase):
     def reload(self, loaded, rmmod_hang="", pair_refused="", installed=OLD, running=OLD,
-               insmod_reject="", install_fail="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0"):
+               insmod_reject="", install_fail="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0",
+               running_release=RELEASE):
         """Reload with the build's modules, each holding its own name, over the files INSTALLED (name: content), while
         the loaded modules are the builds RUNNING. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -126,6 +127,7 @@ class Reload620Tests(unittest.TestCase):
             (work / "sys/module/nvidia_rs/parameters").mkdir()
             for switch in ("gsp_strict", "open_trace"):
                 (work / "sys/module/nvidia_rs/parameters" / switch).write_text("Y\n")
+            (work / "sys/module/nvidia_rs/parameters/ga10x_gsp_rm").write_text(f"{running_release}\n")
             retained = work / "sys/bus/pci/drivers/nvidia_rs/release_retained"
             retained.touch()
             result = subprocess.run(
@@ -207,6 +209,14 @@ class Reload620Tests(unittest.TestCase):
             with self.subTest(stock=stock):
                 result, ops = self.reload([stock, "nvidia_rs_modeset", "nvidia_rs"])
                 self.assert_refused_unchanged(result, ops, f"{stock} is loaded")
+
+    def test_another_running_release_is_refused_before_anything_changes(self):
+        for running in ("620.85.02", ""):
+            with self.subTest(running=running):
+                result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"],
+                                          running_release=running)
+                self.assert_refused_unchanged(result, ops,
+                                              f"the running nvidia_rs has GSP-RM {running or '<unknown>'}")
 
     def test_modules_that_do_not_load_together_are_refused_before_anything_changes(self):
         for refused in ("nvidia_rs_modeset|nvidia_rs", "nvidia_rs_drm|nvidia_rs"):
