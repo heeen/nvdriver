@@ -1396,6 +1396,32 @@ int main(void) {
             "}\n", "out.jsonl")
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_a_file_lock_that_stays_held_costs_records_not_the_program(self) -> None:
+        result = self._run_probe(
+            "#include <fcntl.h>\n"
+            "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
+            'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
+            "int main(void) {\n"
+            "    unsigned char arg[32] = {0};\n"
+            "    struct stat st;\n"
+            "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+            "    real_ioctl = fake_ioctl;\n"
+            "    pthread_once(&out_once, open_capture_out);\n"
+            '    int other = open(getenv("NV_CAPTURE_OUT"), O_RDWR); /* a lock of its own, as another process has */\n'
+            "    if (!out || other < 0 || flock(other, LOCK_EX)) return 98;\n"
+            "    alarm(20);\n"
+            "    if (ioctl(0, 0xc020462aUL, arg)) return 97;\n"
+            "    alarm(1); /* only the first call waits */\n"
+            "    for (int i = 0; i < 100; i++)\n"
+            "        if (ioctl(0, 0xc020462aUL, arg)) return 96;\n"
+            "    if (fstat(other, &st) || st.st_size) return 95;\n"
+            "    flock(other, LOCK_UN);\n"
+            "    if (ioctl(0, 0xc020462aUL, arg)) return 94;\n"
+            "    return fstat(other, &st) || !st.st_size;\n"
+            "}\n", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("not capturing"), 1)
+
     def test_settings_of_the_parent_do_not_outlive_a_changed_environment(self) -> None:
         result = self._run_probe(
             "#include <sys/wait.h>\n"

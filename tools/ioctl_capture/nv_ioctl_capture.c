@@ -107,6 +107,7 @@ static struct uvm_layout uvm_layout_for(unsigned long request) {
 
 /* Upper bound per nested parameter buffer (pin/pout) so a bogus length cannot OOM the caller. */
 static const size_t MAX_PARAM_BYTES = 16UL << 20;
+static const int FILE_LOCK_WAIT_MS = 2000; // a record takes milliseconds
 
 static void resolve_real_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
@@ -386,18 +387,25 @@ int ioctl(int fd, unsigned long req, ...) {
         pthread_mutex_lock(&lock);
         // Processes appending to one literal NV_CAPTURE_OUT: a record over the stdio buffer is
         // several write()s, so exclude the others across the whole record. Never wait for them with the mutex held:
-        // a fork (flush_before_fork) and every other ioctl of this process would wait too.
-        int locked;
+        // a fork (flush_before_fork) and every other ioctl of this process would wait too. A process that was stopped
+        // while it holds the lock costs one wait, then only records, until the lock is free again.
+        static int lock_timed_out;
+        int locked, wait_ms = lock_timed_out ? 0 : FILE_LOCK_WAIT_MS;
         while ((locked = flock(fileno(out), LOCK_EX | LOCK_NB)) < 0 && (errno == EWOULDBLOCK || errno == EINTR)) {
+            if (wait_ms-- <= 0) {
+                errno = ETIMEDOUT;
+                break;
+            }
             pthread_mutex_unlock(&lock);
             nanosleep(&(struct timespec){0, 1000000}, NULL);
             pthread_mutex_lock(&lock);
         }
+        lock_timed_out = locked < 0 && errno == ETIMEDOUT;
         if (locked < 0 && !per_process) {
             // Without the lock the records of two processes could mix; a missing record is easier to notice.
             static int warned;
             if (!warned)
-                fprintf(stderr, "nv_ioctl_capture: cannot lock the capture file (%s); not capturing. "
+                fprintf(stderr, "nv_ioctl_capture: cannot lock the capture file (%s); not capturing this call. "
                         "Use %%p in NV_CAPTURE_OUT for one file per process\n", strerror(errno));
             warned = 1;
             pthread_mutex_unlock(&lock);
