@@ -69,7 +69,7 @@ fi
 # (the GPU itself plus its audio/USB-C/UCSI companions on consumer boards).
 foreign=""
 for port in $ports; do
-  for d in $(find "/sys/bus/pci/devices/$port/" -mindepth 2 -maxdepth 8 -name 'vendor' 2>/dev/null); do
+  for d in $(find "/sys/bus/pci/devices/$port/" -mindepth 2 -name 'vendor' 2>/dev/null); do
     dev=$(basename "$(dirname "$d")"); vendor=$(cat "$d")
     [ "$vendor" = "0x10de" ] && continue
     foreign="$foreign $dev($vendor under $port)"
@@ -86,12 +86,17 @@ echo "== programming Resizable BAR control (BAR1 -> max supported) =="
 # From here to the end nothing may stop the script (Ctrl+C, a closed terminal or pipe): a GPU has memory decode off
 # until the rescan, and the driver is unloaded until the last step.
 trap '' INT TERM HUP PIPE
+# A write to a full pipe or a stopped terminal would wait as well, so the messages go to a file and are shown at the end.
+exec 3>&1 4>&2
+exec > /run/nvidia-rs-resize-bar1.log 2>&1 || {
+  echo "ABORT: cannot write /run/nvidia-rs-resize-bar1.log; nothing changed. Reloading ${DRIVER_MOD}." >&4; reload_driver; exit 1; }
+trap 'cat /run/nvidia-rs-resize-bar1.log >&3' EXIT
 # $gpus: only the GPUs whose root ports were checked above and are removed below
 python3 - $gpus <<'PY'
 import os, struct, sys
 
 def say(*words):
-    # the terminal may be gone (HUP is ignored): that must neither stop the work nor change the exit status
+    # a full /run must neither stop the work nor change the exit status
     try:
         os.write(1, (' '.join(map(str, words)) + '\n').encode())
     except OSError:

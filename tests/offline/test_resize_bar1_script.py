@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Runs tools/resize-bar1.sh against a fake /sys and /run: what it does while nobody reads its output, and which
+devices keep it from removing a root port. The GPU's config space is a plain file."""
+import os
+import pathlib
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "tools/resize-bar1.sh"
+PORT, GPU = "0000:00:01.0", "0000:01:00.0"
+STUBS = {
+    "lspci": f'echo "{GPU} VGA compatible controller"',
+    "modprobe": 'echo "$*" >> "$FAKE/modprobe"',
+    **dict.fromkeys(("systemctl", "fuser", "lsmod", "sleep", "dmesg"), ":"),
+}
+
+
+class ResizeBar1(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.fake = pathlib.Path(tmp.name)
+        self.port = self.fake / "sys/devices/pci0000:00" / PORT
+        gpu = self.port / GPU
+        for d in (gpu, self.fake / "sys/bus/pci/devices", self.fake / "run", self.fake / "bin"):
+            d.mkdir(parents=True)
+        for name, d in ((PORT, self.port), (GPU, gpu)):
+            (self.fake / "sys/bus/pci/devices" / name).symlink_to(d)
+        (gpu / "vendor").write_text("0x10de\n")
+        (gpu / "resource").write_text("0 0 0\n0x1000000000 0x10ffffffff 0x14220c\n")
+        self.config = gpu / "config"
+        cfg = bytearray(4096)
+        struct.pack_into("<IIII", cfg, 0, 0x1E8710DE, 0x7, 0x03000000, 0)
+        # Resizable BAR capability: BAR1 of 64 MiB to 4 GiB, now 256 MiB
+        struct.pack_into("<III", cfg, 0x100, 0x00010015, 0x1FC0 << 4, 1 << 5 | 8 << 8 | 1)
+        self.config.write_bytes(cfg)
+        for name, body in STUBS.items():
+            (self.fake / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+            (self.fake / "bin" / name).chmod(0o755)
+        text = SCRIPT.read_text().replace("/sys/", f"{self.fake}/sys/").replace("/run/", f"{self.fake}/run/")
+        self.script = self.fake / "resize.sh"
+        self.script.write_text(text)
+        self.env = {"PATH": f"{self.fake}/bin:{os.environ['PATH']}", "FAKE": str(self.fake)}
+
+    def test_a_reader_that_stopped_reading_does_not_keep_memory_decode_off(self):
+        # stop the script where the critical part begins, fill the pipe, and let it go on
+        text, mark = self.script.read_text(), "trap '' INT TERM HUP PIPE\n"
+        self.assertEqual(text.count(mark), 1)
+        self.script.write_text(text.replace(mark, mark + "touch $FAKE/critical; until [ -e $FAKE/full ]; do /bin/sleep 0.01; done\n"))
+        r, w = os.pipe()
+        p = subprocess.Popen(["bash", self.script], stdout=w, stderr=w, env=self.env)
+        self.addCleanup(p.kill)
+        self.wait("critical")
+        os.set_blocking(w, False)
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(w, b"x" * size)
+            except BlockingIOError:
+                pass
+        os.set_blocking(w, True)
+        os.close(w)
+        (self.fake / "full").touch()
+        self.wait("modprobe")
+        with os.fdopen(r, "rb") as f:
+            out = f.read().decode()
+        self.assertEqual(p.wait(timeout=20), 0, out[-2000:])
+        self.assertIn("BAR1 -> 4096 MiB: OK", out)
+        self.assertEqual((self.fake / "sys/bus/pci/rescan").read_text(), "1\n")
+        self.assertEqual(struct.unpack_from("<I", self.config.read_bytes(), 0x108)[0] >> 8 & 0x3F, 12)
+
+    def wait(self, name):
+        end = time.monotonic() + 20
+        while not (self.fake / name).exists():
+            self.assertLess(time.monotonic(), end, f"the script never got to {name}")
+            time.sleep(0.01)
+
+    def test_a_deeply_nested_foreign_device_keeps_the_port(self):
+        deep = self.port.joinpath(*(f"0000:{i:02x}:00.0" for i in range(2, 14)))
+        deep.mkdir(parents=True)
+        (deep / "vendor").write_text("0x144d\n")
+        r = subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("non-NVIDIA devices share", r.stdout)
+        self.assertFalse((self.port / "remove").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
