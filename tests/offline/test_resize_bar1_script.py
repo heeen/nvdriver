@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Runs tools/resize-bar1.sh against a fake /sys and /run: what it does while nobody reads its output, and which
 devices keep it from removing a root port. The GPU's config space is a plain file."""
+import fcntl
 import os
 import pathlib
 import struct
@@ -45,7 +46,8 @@ class ResizeBar1(unittest.TestCase):
         self.script.write_text(text)
         self.env = {"PATH": f"{self.fake}/bin:{os.environ['PATH']}", "FAKE": str(self.fake)}
 
-    def test_a_reader_that_stopped_reading_does_not_keep_memory_decode_off(self):
+    def run_with_a_full_pipe(self):
+        """The script past its critical part, and the read end of its output pipe, which was full all the time."""
         # stop the script where the critical part begins, fill the pipe, and let it go on
         text, mark = self.script.read_text(), "trap '' INT TERM HUP PIPE\n"
         self.assertEqual(text.count(mark), 1)
@@ -65,12 +67,53 @@ class ResizeBar1(unittest.TestCase):
         os.close(w)
         (self.fake / "full").touch()
         self.wait("modprobe")
-        with os.fdopen(r, "rb") as f:
-            out = f.read().decode()
+        return p, r
+
+    def test_a_reader_that_stopped_reading_does_not_stop_the_resize(self):
+        p, r = self.run_with_a_full_pipe()
+        with open(self.fake / "run/nvidia-rs-desktop.lock") as lock:  # free although nobody reads yet
+            end = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), end, "the desktop lock is still held")
+                    time.sleep(0.01)
+        out = subprocess.run(["cat"], stdin=r, capture_output=True, text=True, timeout=20).stdout
+        os.close(r)
         self.assertEqual(p.wait(timeout=20), 0, out[-2000:])
         self.assertIn("BAR1 -> 4096 MiB: OK", out)
         self.assertEqual((self.fake / "sys/bus/pci/rescan").read_text(), "1\n")
-        self.assertEqual(struct.unpack_from("<I", self.config.read_bytes(), 0x108)[0] >> 8 & 0x3F, 12)
+        cfg = self.config.read_bytes()
+        self.assertEqual(struct.unpack_from("<I", cfg, 0x108)[0], 1 << 5 | 12 << 8 | 1)
+        self.assertEqual(struct.unpack_from("<H", cfg, 4)[0], 0x5)  # decode is off until Linux assigns the new window
+
+    def test_the_script_ends_when_nobody_ever_reads(self):
+        text = self.script.read_text()
+        self.assertEqual(text.count("-s KILL 10 "), 1)
+        self.script.write_text(text.replace("-s KILL 10 ", "-s KILL 0.1 "))
+        p, r = self.run_with_a_full_pipe()
+        self.assertEqual(p.wait(timeout=20), 0)
+        os.close(r)
+        self.assertIn("4096 MiB: OK", (self.fake / "run/nvidia-rs-resize-bar1.log").read_text())
+
+    def test_a_failure_on_one_gpu_gives_the_other_its_old_state_back(self):
+        other = self.port / "0000:01:01.0"
+        other.mkdir()
+        (self.fake / "sys/bus/pci/devices" / other.name).symlink_to(other)
+        (other / "vendor").write_text("0x10de\n")
+        old = self.config.read_bytes()
+        (other / "config").write_bytes(old[:0x100] + bytes(4096 - 0x100))  # no ReBAR capability
+        with open(self.fake / "bin/lspci", "a") as f:
+            f.write(f'echo "{other.name} VGA compatible controller"\n')
+        r = subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("4096 MiB: OK", r.stdout)
+        self.assertIn("nothing removed", r.stdout)
+        self.assertEqual(self.config.read_bytes(), old)
+        self.assertTrue((self.fake / "modprobe").exists())
+        self.assertFalse((self.port / "remove").exists())
 
     def wait(self, name):
         end = time.monotonic() + 20

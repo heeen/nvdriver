@@ -90,7 +90,8 @@ trap '' INT TERM HUP PIPE
 exec 3>&1 4>&2
 exec > /run/nvidia-rs-resize-bar1.log 2>&1 || {
   echo "ABORT: cannot write /run/nvidia-rs-resize-bar1.log; nothing changed. Reloading ${DRIVER_MOD}." >&4; reload_driver; exit 1; }
-trap 'cat /run/nvidia-rs-resize-bar1.log >&3' EXIT
+# Shown without the lock, and for 10 s at most if nobody reads. KILL: cat inherits the ignored TERM.
+trap 'exec 9>&-; timeout --foreground -s KILL 10 cat /run/nvidia-rs-resize-bar1.log >&3' EXIT
 # $gpus: only the GPUs whose root ports were checked above and are removed below
 python3 - $gpus <<'PY'
 import os, struct, sys
