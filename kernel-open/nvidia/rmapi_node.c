@@ -136,6 +136,9 @@ extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
 extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu);
 extern int nv_rs_rmapi_gpu_remove(void *node, u32 domain, u8 bus, u8 slot);
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_rmapi_gpu_inforom_remove(u32 gpu_id, u8 function);
+#endif
 extern int nv_rs_rmapi_gpu_minor(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_uuid(void *node, u32 gpu_id, u8 *out_uuid);
 extern int nv_rs_rmapi_gpu_vbios_version(void *node, u32 gpu_id, u32 *out_revision, u32 *out_oem);
@@ -366,6 +369,11 @@ void nv_rs_rmapi_node_lock(void);
 void nv_rs_rmapi_node_lock(void)
 {
     nv_rs_rmapi_lock_acquire();
+}
+int nv_rs_rmapi_node_lock_interruptible(void);
+int nv_rs_rmapi_node_lock_interruptible(void)
+{
+    return nv_rs_rmapi_lock_acquire_interruptible();
 }
 int nv_rs_rmapi_node_trylock(void);
 int nv_rs_rmapi_node_trylock(void)
@@ -11242,6 +11250,16 @@ u32 nv_rs_current_uid(void)
     return uid;
 }
 
+/*
+ * The effective uid of the calling task as os_get_euid() takes it (NV_CURRENT_EUID, nv-linux.h:156) for the
+ * OS security token of a new RM client (osGetSecurityToken, os.c:3850-3870).
+ */
+u32 nv_rs_current_euid(void);
+u32 nv_rs_current_euid(void)
+{
+    return __kuid_val(current_euid());
+}
+
 void nv_rs_current_comm(u8 *out, size_t len);
 void nv_rs_current_comm(u8 *out, size_t len)
 {
@@ -11563,13 +11581,13 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     had_map = nv_rs_file_map_take(context->owner, &removed);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    mutex_unlock(&nv_rs_rmapi_lock);
     if (had_map && removed.alloc_ptr) {
         if (removed.is_io)
             kvfree(removed.alloc_ptr);
         else
             nv_rs_rmapi_alloc_put(removed.alloc_ptr);
     }
-    mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_dyn_bar1_release_file(context);
     nv_rs_rmapi_plat_io_release_file(file);
     nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);
@@ -14722,11 +14740,16 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, true);
 #endif
-    if (stop_err == 0) {
-        nv_rs_rmapi_lock_acquire();
+    /* The worker is joined on every return from the unbounded removal stop, even when its
+     * recorded runtime error is nonzero. Facts were removed under this lock above; release the
+     * InfoROM bytes only now, after no activation writer can still touch them. */
+    nv_rs_rmapi_lock_acquire();
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_rmapi_gpu_inforom_remove(remove_gpu_id, pdev ? PCI_FUNC(pdev->devfn) : 0);
+#endif
+    if (stop_err == 0)
         nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id);
-        mutex_unlock(&nv_rs_rmapi_lock);
-    }
+    mutex_unlock(&nv_rs_rmapi_lock);
     if (dev) {
 #ifndef NV_RS_PCI_TEST_EDU
         if (!pdev)
