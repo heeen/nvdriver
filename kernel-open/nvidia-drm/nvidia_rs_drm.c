@@ -5421,6 +5421,8 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.cursor_width = 256;
 	dev->mode_config.cursor_height = 256;
 	dev->mode_config.preferred_depth = 24;
+	/* As stock (580.178.04 nvidia-drm-drv.c:384): reads from a dumb buffer's BAR1 mapping are slow. */
+	dev->mode_config.prefer_shadow = 1;
 	dev->mode_config.async_page_flip = true;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0) && !NV_RS_RHEL_RELEASE_GE(9, 8)
 	dev->mode_config.allow_fb_modifiers = true;
