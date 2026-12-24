@@ -25,14 +25,16 @@
 #define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
 #define msecs_to_jiffies(ms) (ms)
-#define jiffies ((unsigned long)now_ms())
+#define jiffies ((unsigned long)(now_ms() + clock_skip))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 struct mutex { pthread_mutex_t m; };
 #define DEFINE_MUTEX(name) struct mutex name = { PTHREAD_MUTEX_INITIALIZER }
-static void mutex_lock(struct mutex *m) { pthread_mutex_lock(&m->m); }
+static atomic_long clock_skip; /* ms by which a test moved the gate's clock forward */
+static atomic_int lock_calls;
+static void mutex_lock(struct mutex *m) { lock_calls++; pthread_mutex_lock(&m->m); }
 static void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->m); }
 
 /* one lock and condition for every queue; a wake-up is a broadcast, a signal is a flag of the sleeping thread */
@@ -256,16 +258,21 @@ static void test_late_closer(void)
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0 && nv_rs_gate_timeouts() == before + 1);
     nv_rs_gate_open(&gpu_a);
 }
-/* Two closers at once with somebody inside: both give up within one timeout, not one after the other. */
+/* Two closers at once with somebody inside: a closer's timeout runs from its call on, also while it waits for the
+ * gate's lock. Both reach the lock, their timeouts pass, and then neither may wait for the task inside. */
 static void test_shared_timeout(void)
 {
     pthread_t t[2];
     void *result;
     CHECK(nv_rs_gate_enter() == 0);
-    long start_ms = now_ms();
+    mutex_lock(&nv_rs_gate_lock);
+    int calls = lock_calls, slept = drains; /* no closer runs */
     CHECK(!pthread_create(&t[0], NULL, one_close, &gpu_a) && !pthread_create(&t[1], NULL, one_close, &gpu_b));
+    for (long end = now_ms() + 5000; lock_calls < calls + 2; usleep(500)) CHECK(now_ms() < end);
+    clock_skip += 400;
+    mutex_unlock(&nv_rs_gate_lock);
     for (int i = 0; i < 2; i++) CHECK(!pthread_join(t[i], &result) && (long)result == -EBUSY);
-    CHECK(now_ms() - start_ms < 700);
+    CHECK(drains == slept);
     nv_rs_gate_exit();
     CHECK(nv_rs_gate_enter() == 0);
     nv_rs_gate_exit();
