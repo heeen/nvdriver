@@ -9423,6 +9423,7 @@ retry_lookup:
                     dm->contiguous = true;
                     for (idx = 0; idx < alloc->count; idx++)
                         dm->encoded[idx] = (u64)dma + (idx << PAGE_SHIFT) + 1;
+                    /* silent-ok: the status is in rc; a contiguous record is always answered */
                     (void)nv_rs_rmapi_dma_try_single_span(dm, page_index, 1, dma_out, &rc);
                 }
             }
@@ -9934,6 +9935,7 @@ retry_lookup:
             }
         }
         if (rc == 0 && dm->contiguous) {
+            /* silent-ok: the status is in rc; a contiguous record is always answered */
             (void)nv_rs_rmapi_dma_read_mapped(dm, start_page, count, dmas_out, false, &rc);
         } else {
             if (rc == 0 && !created) {
