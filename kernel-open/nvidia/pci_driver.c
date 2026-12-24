@@ -329,6 +329,9 @@ static void nv_rs_sriov_disable_work_fn(struct work_struct *work)
 static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+
+    /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
+    nv_rs_gate_open(&pdev->dev);
     if (!owner) return;
 #ifdef CONFIG_PM
     if (nv_rs_rtd3_active()) {
