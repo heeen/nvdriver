@@ -5103,6 +5103,17 @@ int main(void) {{
         win_ctrl_watch = bar0 + 0x10000U;
         clear_logs();
         assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 2U && mock_core_win_mask == 1U);
+
+        /* DP audio too: the window goes out, then the Core-idle wait (which checks that order), then the audio. */
+        c.connector_type = NV_RS_KMS_CONN_DP; c.audio_eld_len = 20U;
+        memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        dev.win_ready[0] = true;
+        clear_logs();
+        audio_enable_calls = 0U;
+        assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 2U && mock_core_win_mask == 1U);
+        assert(audio_enable_calls == 1U && core_idle_waits == 3U && audio_enable_idle_waits == 3U);
+        c.connector_type = NV_RS_KMS_CONN_HDMI; c.audio_eld_len = 0U;
+        core_idle_waits = hdmi_packet_calls;
     }}
 
     /* A colour failure of any kind defers the colour, never the picture: the modeset enables the head
