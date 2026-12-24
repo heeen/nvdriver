@@ -34,6 +34,18 @@ reload_driver() {
 # half-programmed BAR1 as the state to go back to.
 exec 9> /run/nvidia-rs-desktop.lock && flock -n 9 || { echo "FATAL: another run or a desktop script is active"; exit 1; }
 
+# A write to a full pipe or a stopped terminal would wait, with the driver unloaded, so the messages go to a file and are
+# shown at the end.
+LOG=/run/nvidia-rs-resize-bar1.log
+echo "output goes to $LOG and is shown at the end"
+exec 3>&1
+exec > "$LOG" 2>&1 || { echo "FATAL: cannot write $LOG; nothing changed" >&3; exit 1; }
+# From here to the end nothing may stop the script (Ctrl+C, a closed terminal or pipe): the driver is unloaded until the
+# last step, and a GPU has memory decode off until the rescan.
+trap '' INT TERM HUP PIPE
+# Shown without the lock, and for 10 s at most if nobody reads. KILL: cat inherits the ignored TERM.
+trap 'exec 9>&-; timeout --foreground -s KILL 10 cat "$LOG" >&3' EXIT
+
 echo "== stopping GPU users, unloading driver =="
 systemctl stop nvidia-persistenced 2>/dev/null
 fuser -k /dev/nvidia* 2>/dev/null
@@ -83,15 +95,6 @@ if [ -n "$foreign" ] && [ "${RESIZE_BAR1_FORCE:-0}" != "1" ]; then
 fi
 
 echo "== programming Resizable BAR control (BAR1 -> max supported) =="
-# From here to the end nothing may stop the script (Ctrl+C, a closed terminal or pipe): a GPU has memory decode off
-# until the rescan, and the driver is unloaded until the last step.
-trap '' INT TERM HUP PIPE
-# A write to a full pipe or a stopped terminal would wait as well, so the messages go to a file and are shown at the end.
-exec 3>&1 4>&2
-exec > /run/nvidia-rs-resize-bar1.log 2>&1 || {
-  echo "ABORT: cannot write /run/nvidia-rs-resize-bar1.log; nothing changed. Reloading ${DRIVER_MOD}." >&4; reload_driver; exit 1; }
-# Shown without the lock, and for 10 s at most if nobody reads. KILL: cat inherits the ignored TERM.
-trap 'exec 9>&-; timeout --foreground -s KILL 10 cat /run/nvidia-rs-resize-bar1.log >&3' EXIT
 # $gpus: only the GPUs whose root ports were checked above and are removed below
 python3 - $gpus <<'PY'
 import os, struct, sys

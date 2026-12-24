@@ -15,7 +15,8 @@ PORT, GPU = "0000:00:01.0", "0000:01:00.0"
 STUBS = {
     "lspci": f'echo "{GPU} VGA compatible controller"',
     "modprobe": 'echo "$*" >> "$FAKE/modprobe"',
-    **dict.fromkeys(("systemctl", "fuser", "lsmod", "sleep", "dmesg"), ":"),
+    "fuser": 'touch "$FAKE/unloading"',
+    **dict.fromkeys(("systemctl", "lsmod", "sleep", "dmesg"), ":"),
 }
 
 
@@ -47,15 +48,14 @@ class ResizeBar1(unittest.TestCase):
         self.env = {"PATH": f"{self.fake}/bin:{os.environ['PATH']}", "FAKE": str(self.fake)}
 
     def run_with_a_full_pipe(self):
-        """The script past its critical part, and the read end of its output pipe, which was full all the time."""
-        # stop the script where the critical part begins, fill the pipe, and let it go on
-        text, mark = self.script.read_text(), "trap '' INT TERM HUP PIPE\n"
-        self.assertEqual(text.count(mark), 1)
-        self.script.write_text(text.replace(mark, mark + "touch $FAKE/critical; until [ -e $FAKE/full ]; do /bin/sleep 0.01; done\n"))
+        """The script after it loaded the driver again, and the read end of its output pipe, full since the unload."""
+        # stop the script where it unloads the driver, fill the pipe, and let it go on
+        with open(self.fake / "bin/fuser", "a") as f:
+            f.write('until [ -e "$FAKE/full" ]; do /bin/sleep 0.01; done\n')
         r, w = os.pipe()
         p = subprocess.Popen(["bash", self.script], stdout=w, stderr=w, env=self.env)
         self.addCleanup(p.kill)
-        self.wait("critical")
+        self.wait("unloading")
         os.set_blocking(w, False)
         for size in (4096, 1):
             try:
@@ -97,6 +97,13 @@ class ResizeBar1(unittest.TestCase):
         self.assertEqual(p.wait(timeout=20), 0)
         os.close(r)
         self.assertIn("4096 MiB: OK", (self.fake / "run/nvidia-rs-resize-bar1.log").read_text())
+
+    def test_without_a_log_the_driver_stays_loaded(self):
+        (self.fake / "run/nvidia-rs-resize-bar1.log").mkdir()
+        r = subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing changed", r.stdout)
+        self.assertFalse((self.fake / "unloading").exists())
 
     def test_a_failure_on_one_gpu_gives_the_other_its_old_state_back(self):
         other = self.port / "0000:01:01.0"
