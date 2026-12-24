@@ -117,22 +117,23 @@ def make_private_dir(path):
 
 def open_regular(path, flags):
     """A descriptor of the regular file `path`. A symlink is an error (ELOOP), not a way to its target, and so is
-    anything else: opening a named pipe would wait for its other end and stop the collection for every GPU."""
+    anything else: opening a named pipe would wait for its other end and stop the collection for every GPU. A file
+    that belongs to another user or has a second name is an error too: that user could still read what is written
+    there, or have chosen what is read."""
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, FILE_MODE)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
         os.close(fd)
         raise OSError(errno.EINVAL, "not a regular file", path)
+    if st.st_uid != os.geteuid() or st.st_nlink != 1:
+        os.close(fd)
+        raise PermissionError(errno.EPERM, "file of another user, or with a second name", path)
     return fd
 
 
 def open_private(path, mode="a"):
-    """Open `path` for writing with mode 0600, including an existing file that was more open. A file that belongs to
-    another user or has a second name is an error: the mode would not keep that user from reading it."""
+    """Open `path` for writing with mode 0600, including an existing file that was more open."""
     fd = open_regular(path, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else 0))
-    st = os.fstat(fd)
-    if st.st_uid != os.geteuid() or st.st_nlink != 1:
-        os.close(fd)
-        raise PermissionError(errno.EPERM, "file of another user, or with a second name", path)
     os.fchmod(fd, FILE_MODE)
     if "a" not in mode:
         os.ftruncate(fd, 0)
@@ -186,6 +187,7 @@ def compress(path):
 
     The archive is written under a temporary name the timeline does not list, then renamed into place.
     The source stays if compression fails."""
+    path = os.path.abspath(path)  # a relative --root may begin with "-"
     ext = ".zst" if ZSTD else ".gz"
     tmp, final = compress_tmp(path, ext), path + ext
     try:
@@ -210,8 +212,22 @@ def compress(path):
     return final
 
 
+def try_compress(path):
+    """compress(), but a failure keeps the segment as it is, to be tried again at the next start."""
+    try:
+        compress(path)
+    except (OSError, subprocess.CalledProcessError) as e:
+        log(f"{path}: not compressed: {e}")
+
+
+def finished_segment(f, files):
+    """Whether `f`, one of its directory's `files`, is a segment nothing writes to any more, compressed or not."""
+    return (f.endswith(COMPRESSED) or f.startswith("gsp-") and f.endswith(".log")
+            or f.startswith("trace-") and f.endswith(".dat") and not any(x.startswith(f + ".cpu") for x in files))
+
+
 def enforce_budget(root, budget):
-    """Delete compressed segments under `root`, oldest first, until all files there fit in `budget` bytes."""
+    """Delete finished segments under `root`, oldest first, until all files there fit in `budget` bytes."""
     total, segs = 0, []
     for d, _, files in os.walk(root):
         for f in files:
@@ -223,7 +239,7 @@ def enforce_budget(root, budget):
             if not stat.S_ISREG(st.st_mode):
                 continue  # a symlink's target is not in the archive
             total += st.st_size
-            if f.endswith(COMPRESSED):
+            if finished_segment(f, files):
                 segs.append((st.st_mtime_ns, p, st.st_size))
     for _, p, size in sorted(segs):
         if total <= budget:
@@ -232,7 +248,7 @@ def enforce_budget(root, budget):
         total -= size
         log(f"budget: deleted {p} ({size} bytes)")
     if total > budget:
-        log(f"budget: {root} holds {total} bytes > {budget} with no compressed segment left to delete")
+        log(f"budget: {root} holds {total} bytes > {budget} with no finished segment left to delete")
 
 
 def finish_leftovers(root):
@@ -246,7 +262,7 @@ def finish_leftovers(root):
                 continue  # not ours: a link's target must not end up in the archive, and a named pipe would block
             if f.startswith("gsp-") and f.endswith(".log") or f.startswith("trace-") and f.endswith(".dat"):
                 log(f"compressing leftover {p}")
-                compress(p)
+                try_compress(p)
             elif f.startswith("trace-") and ".dat.cpu" in f:
                 log(f"deleting leftover trace-cmd temp file {p}")
                 os.unlink(p)
@@ -264,24 +280,44 @@ class Segments:
         self.on_write = on_write or (lambda: None)
         self.path = os.path.join(directory, "current.log")
         self.f = open_private(self.path, "a")
+        self.unrotated = None  # errno of the last failed rotation
 
     def write(self, lines):
+        """Append all lines, or none and raise OSError."""
         if not lines:
             return
-        self.f.write("".join(line + "\n" for line in lines))
-        self.f.flush()
-        if self.f.tell() >= self.rotate_at:
-            self.rotate()
-        else:
+        fd, data = self.f.fileno(), "".join(line + "\n" for line in lines).encode()
+        size = os.fstat(fd).st_size
+        try:
+            done = 0
+            while done < len(data):
+                done += os.write(fd, data[done:])
+        except OSError:
+            os.ftruncate(fd, size)
+            raise
+        if size + len(data) < self.rotate_at:
             self.on_write()
+            return
+        try:
+            self.rotate()
+        except OSError as e:  # the lines are written; the next write tries again
+            if e.errno != self.unrotated:
+                log(f"{self.path}: not rotated: {e}")
+            self.unrotated = e.errno
+        else:
+            self.unrotated = None
 
     def rotate(self):
-        self.f.close()
         dst = segment_name(self.dir, self.prefix, ".log")
         os.rename(self.path, dst)
-        os.chmod(dst, FILE_MODE)
-        self.f = open_private(self.path, "a")
-        compress(dst)
+        try:
+            new = open_private(self.path, "a")
+        except OSError:
+            os.rename(dst, self.path)
+            raise
+        self.f.close()
+        self.f = new
+        try_compress(dst)
         self.on_rotate()
 
     def close(self):
@@ -306,6 +342,7 @@ class Gpu:
         self.cursors, self.state = {}, {}
         self.held = {}  # ring whose newest record the last poll could not decode: its state then
         self.unsaved = None  # why the last save_state failed
+        self.unwritten = None  # why the last append failed
 
     def close(self):
         self.segs.close()
@@ -432,6 +469,26 @@ class Gpu:
                   for ts, name, (_, task, site, args) in recs]
         return lines
 
+    def append(self, lines):
+        """Whether the lines are in the log. A failure must not stop the other GPUs."""
+        try:
+            self.segs.write(lines)
+        except OSError as e:
+            if str(e) != self.unwritten:
+                log(f"{self.segs.path}: not written, tried again at each poll: {e}")
+            self.unwritten = str(e)
+            return False
+        self.unwritten = None
+        return True
+
+    def collect(self):
+        """One poll into the log. What cannot be written is read again by the next poll."""
+        state, held = dict(self.state), dict(self.held)
+        if self.append(self.poll()):
+            self.save_state()
+        else:
+            self.state, self.held = state, held
+
     def save_state(self):
         """A failure is logged and tried again at the next poll: the other GPUs' rings must not wait for it."""
         if not self.state:
@@ -512,7 +569,7 @@ class TraceRecorder:
                 os.unlink(os.path.join(self.dir, f))
         if os.path.exists(self.out) and os.path.getsize(self.out) > 0:
             os.chmod(self.out, FILE_MODE)
-            compress(self.out)
+            try_compress(self.out)
             self.on_split()
         else:
             log(f"trace-cmd left no output in {self.out}")
@@ -592,6 +649,7 @@ def main():
                     continue
                 out = os.path.join(a.root, "gsp", bdf)
                 try:
+                    make_private_dir(os.path.dirname(out))  # not through a symlink either
                     segs = Segments(out, "gsp", a.rotate_bytes, budget, budget)
                 except OSError as e:  # the other GPUs go on; tried again at each scan
                     if refused.get(bdf) != str(e):
@@ -601,17 +659,14 @@ def main():
                 refused.pop(bdf, None)
                 gpus[bdf] = Gpu(bdf, path, out, segs, show, guess, ino)
                 log(f"{bdf}: following {path}")
-                gpus[bdf].segs.write([f"{iso_ns(time.time_ns())} {time.monotonic_ns()} - - # following {path}"])
+                gpus[bdf].append([f"{iso_ns(time.time_ns())} {time.monotonic_ns()} - - # following {path}"])
                 appeared = True
             for bdf, gpu in list(gpus.items()):
                 try:
-                    lines = gpu.poll()
+                    gpu.collect()
                 except (OSError, EOFError) as e:
                     log(f"{bdf}: read {gpu.path}: {e!r}; closing, will rescan")
                     gpus.pop(bdf).close()
-                    continue
-                gpu.segs.write(lines)
-                gpu.save_state()
             budget()
             if trace:
                 if appeared and trace.proc:

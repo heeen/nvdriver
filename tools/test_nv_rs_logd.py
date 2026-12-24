@@ -93,7 +93,7 @@ class Drain(unittest.TestCase):
                     r.record(site, [rng.randrange(1 << 40) for _ in range(r.nargs[site])])
             write_stream(self.path, rings)
             new = gpu.poll()
-            gpu.segs.write(new)  # as the daemon's loop does
+            self.assertTrue(gpu.append(new))  # as collect() does
             gpu.save_state()
             lines += new
         return gpu, lines
@@ -367,6 +367,32 @@ class Drain(unittest.TestCase):
         packed.record(0x3000, [3])
         write_stream(self.path, [packed])
         self.assertEqual(parsed(gpu.poll())[0], [("LOGINIT", packed.ts, 0x3000, [3])])
+        gpu.close()
+
+    def test_a_poll_that_cannot_be_written_is_read_again(self):
+        packed, _ = self.rings()
+        gpu = self.gpu()
+        packed.record(0x1000, [])
+        write_stream(self.path, [packed])
+        gpu.collect()
+        before = os.path.getsize(gpu.segs.path)
+        packed.record(0x2000, [7])
+        write_stream(self.path, [packed])
+        write, calls = os.write, []
+
+        def disk_full(fd, data):  # the first call writes a part, as a real one does
+            calls.append(fd)
+            if len(calls) % 2:
+                return write(fd, data[:10])
+            raise OSError(errno.ENOSPC, "No space left on device")
+        with unittest.mock.patch.object(d.os, "write", disk_full), unittest.mock.patch.object(d, "log") as log:
+            gpu.collect()
+            gpu.collect()
+        self.assertEqual((len(calls), log.call_count, os.path.getsize(gpu.segs.path)), (4, 1, before))
+        gpu.collect()
+        gpu.collect()
+        with open(gpu.segs.path) as f:
+            self.assertEqual([(ts, s, a) for _, ts, s, a in parsed(f)[0]], packed.written)
         gpu.close()
 
     def test_a_ring_that_lost_everything_is_reported(self):
@@ -693,6 +719,40 @@ class RotationBudget(unittest.TestCase):
             with open(log) as f:
                 self.assertEqual(f.read(), "keep\n")
 
+    def test_a_failed_compression_or_rotation_loses_no_line_and_stops_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            budgets = []
+            segs = d.Segments(root, "gsp", 1, lambda: budgets.append(1))
+            with unittest.mock.patch.object(d, "open_private", side_effect=OSError(errno.EMFILE, "too many files")):
+                segs.write(["a"])
+            self.assertEqual((os.listdir(root), budgets), (["current.log"], []))
+            full = OSError(errno.ENOSPC, "No space left on device")
+            with unittest.mock.patch.object(d, "compress", side_effect=full):
+                segs.write(["b"])
+                segs.write(["c"])
+                kept = sorted(glob.glob(os.path.join(root, "gsp-*.log")))
+                d.finish_leftovers(root)
+            segs.close()
+            self.assertEqual(([list(tl.open_text(p)) for p in kept], budgets), ([["a", "b"], ["c"]], [1, 1]))
+            d.enforce_budget(root, 3)  # a segment that was never compressed counts as well, oldest first
+            self.assertEqual([os.path.exists(p) for p in kept], [False, True])
+
+    def test_budget_spares_a_running_recording(self):
+        files = ["trace-1.dat", "trace-2.dat", "trace-2.dat.cpu0", "gsp-1.log", "current.log", "state.json", "gsp-0.log.gz"]
+        self.assertEqual([f for f in files if d.finished_segment(f, files)], ["trace-1.dat", "gsp-1.log", "gsp-0.log.gz"])
+
+    def test_a_directory_that_looks_like_an_option_is_compressed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "-root"))
+            with open(os.path.join(tmp, "-root", "gsp-1.log"), "w") as f:
+                f.write("hello\n")
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                self.assertEqual(list(tl.open_text(d.compress(os.path.join("-root", "gsp-1.log")))), ["hello"])
+            finally:
+                os.chdir(cwd)
+
     def test_a_segment_is_not_compressed_through_a_link(self):
         for zstd in {d.ZSTD, None}:
             with self.subTest(zstd=zstd), tempfile.TemporaryDirectory() as tmp, \
@@ -737,6 +797,9 @@ class RotationBudget(unittest.TestCase):
                 if good:
                     self.assertEqual(d.load_state(path), {"LOGRM": [7, 9, 0]})
                     self.assertRaises(OSError, d.load_state, link)
+                    os.link(path, path + ".2")  # somebody else may have written it
+                    self.assertRaises(PermissionError, d.load_state, path)
+                    os.unlink(path + ".2")
                 else:
                     self.assertRaises(ValueError, d.load_state, path)
 
@@ -816,6 +879,24 @@ class RotationBudget(unittest.TestCase):
                 daemon.terminate()
                 err = daemon.communicate(timeout=20)[1]
             self.assertEqual((daemon.returncode, err.count("0000:01:00.0: not followed")), (0, 1), err)
+
+    def test_a_linked_gsp_directory_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, outside = os.path.join(tmp, "root"), os.path.join(tmp, "outside")
+            os.makedirs(os.path.join(tmp, "debugfs", "0000:01:00.0"))
+            write_stream(os.path.join(tmp, "debugfs", "0000:01:00.0", "gsp_logs"), [])
+            os.mkdir(root)
+            os.mkdir(outside)
+            os.symlink(outside, os.path.join(root, "gsp"))
+            daemon = subprocess.Popen([sys.executable, d.__file__, "--debugfs", os.path.join(tmp, "debugfs"), "--root", root,
+                                       "--fw", "", "--interval", "0.01"], stderr=subprocess.PIPE, text=True)
+            try:
+                seen = next((line for line in daemon.stderr if "follow" in line), "")
+            finally:
+                daemon.terminate()
+                daemon.communicate(timeout=20)
+            self.assertIn("not followed", seen)
+            self.assertEqual(os.listdir(outside), [])
 
     def test_a_file_replaced_between_scans_is_a_new_gpu(self):
         with tempfile.TemporaryDirectory() as tmp:
