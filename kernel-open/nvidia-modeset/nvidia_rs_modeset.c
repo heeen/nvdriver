@@ -14100,15 +14100,19 @@ static int kms_lut_fill_begin(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem
 {
 	if (mem->is_vidmem && !mem->bar1_phys) {
 		u64 epoch = READ_ONCE(dev->bar1_revoke_epoch);
-		u64 phys, cookie;
-		int rc = nv_rs_modeset_bar1_map(dev->gpu_id, mem->vram_offset, mem->size, &phys, &cookie);
+		u64 phys = 0, cookie = 0;
+		int rc = 0;
 
+		/* A BAR1 that covers the memory has a fixed address for it, and no window to map. */
+		if (nv_rs_modeset_vram_bar1_info(dev->gpu_id, mem->vram_offset, mem->size, &phys) != 0 || !phys)
+			rc = nv_rs_modeset_bar1_map(dev->gpu_id, mem->vram_offset, mem->size, &phys, &cookie);
 		if (rc != 0)
 			return rc;
 		mutex_lock(&nv_rs_kms_lock);
 		if (dev->bar1_revoke_epoch != epoch) {
 			mutex_unlock(&nv_rs_kms_lock);
-			nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
+			if (cookie)
+				nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
 			return -EAGAIN;
 		}
 		mutex_lock(&mem->bar1_lock);

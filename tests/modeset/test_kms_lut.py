@@ -181,7 +181,8 @@ struct nv_rs_kms_device {
 static LIST_HEAD(nv_rs_kms_devices);
 static struct mutex nv_rs_kms_lock = { PTHREAD_MUTEX_INITIALIZER };
 
-enum { DYNAMIC, STATIC, SYSMEM } backing;
+/* STATIC_LATE: the allocation leaves the static address to the first user */
+enum { DYNAMIC, STATIC, STATIC_LATE, SYSMEM } backing;
 static u8 vram[NVDISP_LUT_SLOTS][NVDISP_LUT_SIZE];
 static u32 slots;
 static u64 next_cookie = 1, window[4096]; /* cookie -> vram_offset + 1 while the window is live */
@@ -198,11 +199,20 @@ typedef int pgprot_t;
 #define pgprot_noncached(p) (p)
 /* BAR1 address: window cookie, or the static aperture */
 #define STATIC_BASE (1ULL << 40)
+static int nv_rs_modeset_vram_bar1_info(u32 gpu, u64 off, u64 size, u64 *phys) {
+    (void)gpu; (void)size;
+    assert(held == 0);
+    *phys = 0;
+    if (backing != STATIC && backing != STATIC_LATE) return -ENODEV;
+    *phys = STATIC_BASE + off;
+    return 0;
+}
 static int nv_rs_modeset_bar1_map(u32 gpu, u64 off, u64 size, u64 *phys, u64 *cookie) {
     (void)gpu; (void)size;
     assert(held == 0); /* RM is never called under nv_rs_kms_lock or bar1_lock */
     map_calls++;
     *phys = *cookie = 0;
+    if (backing == STATIC || backing == STATIC_LATE) return -EOPNOTSUPP;
     if (!bar1_live) return -ENODEV;
     if (map_rc) return map_rc;
     *cookie = next_cookie++;
@@ -376,12 +386,14 @@ int main(void) {
     }
 
     /* static BAR1 needs no window and survives a suspend, but not the removal */
-    memset(&hs, 0, sizeof(hs)); hs.head = 1;
-    open_dev(STATIC);
-    suspend_bar1();
-    assert(gamma_commit(&hs, 100) == 0 && map_calls == 0);
-    kms_revoke_bar1(7, true);
-    assert(gamma_commit(&hs, 200) == -EIO && map_calls == 0);
+    for (calls = STATIC; calls <= STATIC_LATE; calls++) {
+        memset(&hs, 0, sizeof(hs)); hs.head = 1;
+        open_dev(calls);
+        suspend_bar1();
+        for (int i = 0; i < 3; i++) assert(gamma_commit(&hs, 100 + i) == 0 && map_calls == 0);
+        kms_revoke_bar1(7, true);
+        assert(gamma_commit(&hs, 200) == -EIO && map_calls == 0);
+    }
 
     /* system memory keeps its vmap */
     memset(&hs, 0, sizeof(hs)); hs.head = 1;
