@@ -50,11 +50,34 @@ echo "== stopping GPU users, unloading driver =="
 systemctl stop nvidia-persistenced 2>/dev/null
 fuser -k /dev/nvidia* 2>/dev/null
 sleep 2
-for m in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs_uvm_bridge nvidia_rs nvidia nouveau; do
+for m in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge nvidia_rs_drm nvidia_rs_modeset nvidia_uvm nvidia_rs_uvm_bridge; do
+  lsmod | grep -q "^$m " && rmmod "$m"
+done
+# nvidia_rs holds a reference on itself for every GPU it is bound to, so rmmod works only after the unbind. Not with a
+# module on top of it that did not unload: that one still uses the GPU.
+rs=/sys/bus/pci/drivers/nvidia_rs unbound=""
+if [ -n "$(ls /sys/module/nvidia_rs/holders 2>/dev/null)" ]; then
+  echo "FATAL: nvidia_rs is still used by: $(ls /sys/module/nvidia_rs/holders | tr '\n' ' ')"; exit 1
+fi
+for dev in "$rs"/*:*; do
+  [ -e "$dev" ] || continue
+  echo "${dev##*/}" > "$rs/unbind" && unbound="$unbound ${dev##*/}"
+done
+# work queued by the last clients drops its references a little later
+for _ in $(seq 60); do
+  [ "$(cat /sys/module/nvidia_rs/refcnt 2>/dev/null || echo 0)" = 0 ] && break
+  sleep 0.5
+done
+for m in nvidia_rs nvidia nouveau; do
   lsmod | grep -q "^$m " && rmmod "$m"
 done
 for m in "${DRIVER_MOD}" nvidia nvidia_rs nouveau; do
-  lsmod | grep -q "^${m} " && { echo "FATAL: ${m} module still loaded"; exit 1; }
+  lsmod | grep -q "^${m} " || continue
+  echo "FATAL: ${m} module still loaded"
+  for dev in $unbound; do
+    echo "$dev" > "$rs/bind" || echo "  $dev: not bound to nvidia_rs again"
+  done
+  exit 1
 done
 
 echo "== checking GPU root ports =="

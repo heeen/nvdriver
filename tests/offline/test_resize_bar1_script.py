@@ -122,6 +122,49 @@ class ResizeBar1(unittest.TestCase):
         self.assertTrue((self.fake / "modprobe").exists())
         self.assertFalse((self.port / "remove").exists())
 
+    def loaded_driver(self, unbind_works=True):
+        """A loaded nvidia_rs that is bound to the GPU: rmmod refuses it until the GPU is unbound, as the kernel does."""
+        driver, module = self.fake / "sys/bus/pci/drivers/nvidia_rs", self.fake / "sys/module/nvidia_rs"
+        for d in (driver, module / "holders"):
+            d.mkdir(parents=True)
+        (driver / GPU).symlink_to(self.port / GPU)
+        (module / "refcnt").write_text("0\n")
+        (self.fake / "loaded").touch()
+        done = f'grep -qx {GPU} "{driver}/unbind"' if unbind_works else "false"
+        for name, body in {
+            "lsmod": '[ ! -e "$FAKE/loaded" ] || echo "nvidia_rs 1 1"',
+            "rmmod": f'[ "$1" = nvidia_rs ] && {done} 2>/dev/null && rm "$FAKE/loaded"',
+        }.items():
+            (self.fake / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+            (self.fake / "bin" / name).chmod(0o755)
+        return driver, module
+
+    def run_script(self):
+        return subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
+
+    def test_a_bound_driver_is_unbound_before_the_unload(self):
+        self.loaded_driver()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("BAR1 -> 4096 MiB: OK", r.stdout)
+
+    def test_a_driver_that_stays_loaded_gets_its_gpu_back(self):
+        driver, _ = self.loaded_driver(unbind_works=False)
+        old = self.config.read_bytes()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nvidia_rs module still loaded", r.stdout)
+        self.assertEqual((driver / "bind").read_text(), f"{GPU}\n")
+        self.assertEqual(self.config.read_bytes(), old)
+
+    def test_a_module_on_top_of_the_driver_keeps_the_gpu_bound(self):
+        driver, module = self.loaded_driver()
+        (module / "holders/nvidia_rs_modeset").mkdir()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("still used by: nvidia_rs_modeset", r.stdout)
+        self.assertFalse((driver / "unbind").exists())
+
     def wait(self, name):
         end = time.monotonic() + 20
         while not (self.fake / name).exists():
