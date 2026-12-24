@@ -439,6 +439,20 @@ void nv_rs_version_unlock(void)
 {
     mutex_unlock(&nv_rs_version_lock_mtx);
 }
+/* Leaf mutex serializing SyncVbiosPool reads/writes so preemptible and PREEMPT_RT
+ * kernels never spin with preemption enabled while holding a VBIOS table lock.
+ * Lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock -> nv_rs_vbios_pool_mtx. Zero inner locks. */
+static DEFINE_MUTEX(nv_rs_vbios_pool_mtx);
+void nv_rs_vbios_pool_lock(void);
+void nv_rs_vbios_pool_lock(void)
+{
+    mutex_lock(&nv_rs_vbios_pool_mtx);
+}
+void nv_rs_vbios_pool_unlock(void);
+void nv_rs_vbios_pool_unlock(void)
+{
+    mutex_unlock(&nv_rs_vbios_pool_mtx);
+}
 static void *nv_rs_rmapi_state;
 static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
 static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
@@ -12842,10 +12856,15 @@ static void nv_rs_rmapi_bar1_publish_state(u32 gpu_id, bool runtime_live, u64 st
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     mutex_unlock(&nv_rs_dyn_bar1_lock);
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
-    /* Run without holding nv_rs_dyn_bar1_lock or nv_rs_rmapi_lock: revoke any raw BAR1 dma-buf
-     * exported before activation that extends beyond the verified static BAR1 ceiling. */
+    /* Run without holding nv_rs_dyn_bar1_lock or nv_rs_rmapi_lock (importers take the latter to
+     * unmap): revoke any dma-buf exported before activation that extends beyond the verified
+     * static BAR1 ceiling, then drop the pins of those that hold video memory. */
     if (pdev) {
-        nv_rs_dmabuf_revoke_raw_bar1_above(pdev, static_end);
+        nv_rs_dmabuf_revoke_bar1_above(pdev, static_end);
+        nv_rs_dmabuf_flush_unpins();
+        nv_rs_rmapi_lock_acquire();
+        nv_rs_dmabuf_drop_pdev_pins(pdev);
+        mutex_unlock(&nv_rs_rmapi_lock);
         pci_dev_put(pdev);
     }
 }

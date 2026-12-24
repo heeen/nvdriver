@@ -109,6 +109,10 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u32 physical_location; /* GET_CONNECTOR_DATA data[0].location, or U32_MAX */
+	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
+	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
+	u32 or_location;      /* OR_GET_INFO location (0 = chip) */
 };
 
 struct nv_rs_kms_mode_timings {

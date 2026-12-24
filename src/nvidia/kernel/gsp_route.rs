@@ -4201,6 +4201,7 @@ pub(crate) fn pre(
                 let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
                 let compute_res = ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
                 node.gpu_nice.record_channel_preempt_result(
+                    m.gpu,
                     client,
                     h_channel,
                     gfx_res,
@@ -4214,6 +4215,7 @@ pub(crate) fn pre(
                     flags, gfxp_mode, cilp_mode,
                 );
                 node.gpu_nice.observe_channel_preempt_ioctl(
+                    m.gpu,
                     client,
                     h_channel,
                     obs_gfx,
@@ -5657,6 +5659,8 @@ pub(crate) fn post(
                     ga10x::each_active(|g| unbind_freed_ctxdmas(g, node, root));
                 }
             }
+            // the free may have emptied a client-heap chunk lent for context buffers (#2489)
+            crate::rmapi_node::spill_after_free(node);
             clear_pre_unmapped_dma();
         }
         0x34 if top.len() >= 28 => {
@@ -5669,8 +5673,25 @@ pub(crate) fn post(
                 if rd(top, 24) == 0 && owner == KERNEL_MODESET_OWNER {
                     register_fast_semsurf(node, rd(top, 0), rd(top, 8));
                 }
+            } else {
+                // NVOS55: hClient +0, hClientSrc +12, hObjectSrc +16, status +24
+                trace(
+                    b"dup refused (dst client, src client, src object, status)\0",
+                    rd(top, 0),
+                    rd(top, 12),
+                    rd(top, 16),
+                    rd(top, 24),
+                );
             }
         }
+        // NVOS57: hObject +4, RS_SHARE_POLICY target +8, type (u16) and action (u8) +16, status +20
+        0x35 if top.len() >= 24 => trace(
+            b"share (object, target, type | action << 16, status)\0",
+            rd(top, 4),
+            rd(top, 8),
+            rd(top, 16),
+            rd(top, 20),
+        ),
         // NV_ESC_RM_ALLOC_CONTEXT_DMA2 (`0x54`): 100% host-side in 580.196.07 (`ctxdmaConstruct_IMPL`);
         // display channels reference `0x0002` solely through host-managed `disp_instmem_pa` and
         // `0x2080_0a58` (`kdispSetPushBufferParamsToPhysical_IMPL`), avoiding per-frame GSP RPCs.
@@ -7789,6 +7810,14 @@ fn post_alloc(
             let g = ga10x::get(par.gpu)?;
             if !has_mirror_slots(1) {
                 return Some(ST_NO_MEMORY);
+            }
+            // Context buffers of a GR or media object may outgrow the kernel-side area (#2489): lend it client-heap
+            // video memory first, room for two GR context sets.
+            if is_gsp_gr_class(class)
+                || matches!(class, 0x902d | 0xa040 | 0xa140)
+                || is_gsp_media_class(class)
+            {
+                crate::rmapi_node::spill_top_up(node, g, par.gpu, g.ctx_sizes());
             }
             let len = params.len().min(0x400);
             let p = scratch(len);
@@ -25249,7 +25278,7 @@ mod tests {
                         let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                         assert!(key.is_some());
                         wr(&mut vp, 8, 2_100_000);
-                        g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                        g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                     }
                     let mut params = want_params.clone();
                     let r = pre(
@@ -25353,7 +25382,7 @@ mod tests {
                         let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                         assert!(key.is_some());
                         wr(&mut vp, 8, 2_100_000);
-                        g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                        g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                     }
                     let mut params = want_params.clone();
                     let r = pre(
@@ -25490,7 +25519,7 @@ mod tests {
                             let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
                             assert!(key.is_some());
                             wr(&mut vp, 8, 2_100_000);
-                            g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                            g.rm_ctrl_cache.note_answer(0x2080, 0x2080_a026, key, 0, Some(&mut vp));
                         }
                         let mut params = req_params;
                         let r = pre(
