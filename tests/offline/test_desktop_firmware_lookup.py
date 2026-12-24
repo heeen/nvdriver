@@ -175,10 +175,17 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         self.assertIn("fmc-620.73.04.bin (missing)", missing.stderr)
         self.assertNotIn("extract_gsp_boot_ucode", missing.stderr)
         self.assertEqual(run(ucode_620, "620.73.04").returncode, 0)
-        # a checkout without the record of the pair's names cannot tell whether it is installed: not a pass
+        # a checkout without the release's profile cannot tell whether the pair is installed: not a pass
         unnamed = run(ucode_580 + ucode_620, "620.73.04", root="/nonexistent")
         self.assertNotEqual(unnamed.returncode, 0)
-        self.assertIn("no /nonexistent/analysis/driver-profiles/620.73.04 to name it", unnamed.stderr)
+        self.assertIn("no /nonexistent/src/nvidia/src/profile/v620_73_04.rs to name it", unnamed.stderr)
+        # the generator's input is not needed: the profile that the module was built from names the pair
+        with tempfile.TemporaryDirectory() as checkout:
+            profile = Path(checkout) / "src/nvidia/src/profile/v620_73_04.rs"
+            profile.parent.mkdir(parents=True)
+            profile.write_text((ROOT / "src/nvidia/src/profile/v620_73_04.rs").read_text())
+            self.assertNotEqual(run(ucode_580, "620.73.04", root=checkout).returncode, 0)
+            self.assertEqual(run(ucode_620, "620.73.04", root=checkout).returncode, 0)
 
     def test_gmcapi_preflight_refuses_a_chip_the_profile_does_not_boot(self):
         """With every firmware file in place, a GMCAPI release still refuses the chips its driver profile does not

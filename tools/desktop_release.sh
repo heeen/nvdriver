@@ -456,16 +456,22 @@ nv_rs_fw_problem() { # nv_rs_fw_problem KVER RELATIVE... LABEL
     fi
 }
 
-# The GB20x FSP/FMC firmware paths (bootloader, then FMC) a GMCAPI RELEASE boots with, from the record the driver
-# profile is generated from (analysis/driver-profiles/<release>/gb20x-firmware.json, tools/driver_profile.py;
-# Firmware::gsp_fmc_gb20x / gsp_bootloader_gb20x). Prints nothing when the release names none and boots with 580's.
+# The GB20x FSP/FMC firmware paths (bootloader, then FMC) a GMCAPI RELEASE boots with, from the driver profile that is
+# compiled into nvidia_rs.ko (Firmware::gsp_bootloader_gb20x / gsp_fmc_gb20x). Prints nothing when the profile names
+# none and boots with 580's; fails when the checkout has no profile that says so.
 nv_rs_gb20x_fw_names() { # nv_rs_gb20x_fw_names REPO_ROOT RELEASE
-    local json="$1/analysis/driver-profiles/$2/gb20x-firmware.json"
-    [ -r "${json}" ] || return 0
-    python3 -I -c 'import json, sys
-d = json.load(open(sys.argv[1]))
-if d.get("bootloader") and d.get("fmc"):
-    print(d["bootloader"], d["fmc"])' "${json}"
+    local profile field name names=""
+    profile="$(nv_rs_profile_source "$1" "$2")"
+    for field in gsp_bootloader_gb20x gsp_fmc_gb20x; do
+        name="$(sed -nE "s/^ *${field}: (b\"[^\"]*\"),\$/\1/p" "${profile}" 2>/dev/null)"
+        [ -n "${name}" ] || return 1
+        name="${name#b\"}" name="${name%\"}"
+        names+=" ${name%\\0}"
+    done
+    echo ${names}
+}
+nv_rs_profile_source() { # nv_rs_profile_source REPO_ROOT RELEASE
+    echo "$1/src/nvidia/src/profile/v${2//./_}.rs"
 }
 
 # Checks that PCI_BDF's chip can cold-boot: on a GMCAPI release, that the nvidia_rs.ko KO boots the chip under it at
@@ -498,10 +504,9 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
     elif [ "${family}" = gb20x ]; then
         chip=gb202 kind="Blackwell" what="GSP-FMC"
         if [ "${gmcapi}" = 1 ]; then
-            names="$(nv_rs_gb20x_fw_names "$4" "$3")"
-            # without the release's record nobody knows which pair it names: not a pass
-            [ -d "$4/analysis/driver-profiles/$3" ] ||
-                missing=" the FSP/FMC pair (no $4/analysis/driver-profiles/$3 to name it)"
+            # without the release's profile nobody knows which pair it names: not a pass
+            names="$(nv_rs_gb20x_fw_names "$4" "$3")" ||
+                missing=" the FSP/FMC pair (no $(nv_rs_profile_source "$4" "$3") to name it)"
         fi
         for fw in ${names:-nvidia/gb202/gsp/bootloader-580.bin nvidia/gb202/gsp/fmc-580.bin}; do
             missing+="$(nv_rs_fw_problem "$1" "${fw}" "${fw##*/}")"
