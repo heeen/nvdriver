@@ -1,7 +1,6 @@
 """Offline host-compiled tests for NVKMS ENABLE/DISABLE_VBLANK_SEM_CONTROL."""
 
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import unittest
@@ -44,21 +43,23 @@ def extract_function(source: str, name: str) -> str:
 class ModesetVblankSemTests(unittest.TestCase):
     def test_sysmem_is_mapped_with_the_caching_of_its_linear_map(self) -> None:
         rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
-        reported = re.search(r"\*out_cache = (.*);", rmapi).group(1)
+        self.assertIn("*out_cache = nv_rs_rmapi_user_cache(alloc);", rmapi)
         code = f"""
 #include <assert.h>
 #include <stdbool.h>
-typedef unsigned char u8;
+typedef unsigned int u32;
 typedef int pgprot_t;
 enum {{ PAGE_KERNEL = 10 }};
 #define pgprot_noncached(p) ((p) + 1)
 #define pgprot_writecombine(p) ((p) + 2)
-struct a {{ bool kernel_uc, kernel_wc; }};
+struct nv_rs_rmapi_alloc {{ bool kernel_uc, wc; }};
+static bool nv_rs_rmapi_kernel_is_wc(const struct nv_rs_rmapi_alloc *alloc) {{ return alloc->wc; }}
+{extract_function(rmapi, "nv_rs_rmapi_user_cache")}
 {extract_function(MODESET_C.read_text(encoding="utf-8"), "kms_sysmem_prot")}
 static pgprot_t prot(bool uc, bool wc)
 {{
-    struct a s = {{ uc, wc }}, *alloc = &s;
-    return kms_sysmem_prot({reported});
+    struct nv_rs_rmapi_alloc alloc = {{ uc, wc }};
+    return kms_sysmem_prot(nv_rs_rmapi_user_cache(&alloc));
 }}
 int main(void)
 {{

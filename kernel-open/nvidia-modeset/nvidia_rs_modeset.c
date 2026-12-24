@@ -13596,7 +13596,7 @@ static pgprot_t kms_sysmem_prot(u32 cpu_cache)
 /*
  * shortcut: stock imports a useFd surface's RM object at REGISTER_SURFACE
  * (`nvkms-surface.c:506-526`); here the retained export file is imported at
- * ENABLE time (stock divergence SD-70). Vidmem uses an existing BAR1 mapping
+ * ENABLE time (stock divergence SD-99). Vidmem uses an existing BAR1 mapping
  * only; ENABLE does not create a new one.
  */
 static struct nv_rs_kms_memory *kms_vblank_sem_map(struct nv_rs_kms_device *dev,
