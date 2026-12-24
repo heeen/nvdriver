@@ -24,6 +24,12 @@ class C9CoreDefaults(unittest.TestCase):
         for m in re.finditer(r"hbase \+ NVDISP_HEAD_SET_CONTEXT_DMA_CRC", self.src):
             self.assertIn("if (hs->crc_notifier_ready", self.src[max(0, m.start() - 900):m.start()])
 
+    def test_a_modeset_never_arms_crc_capture(self):
+        body = self.src[self.src.index("static int kms_hw_commit_head("):]
+        body = body[:body.index("\n}\n")]
+        self.assertNotIn("NVDISP_HEAD_SET_CRC_CONTROL", body)
+        self.assertNotIn("NVDISP_HEAD_SET_CONTEXT_DMA_CRC", body)
+
     def test_only_system_memory_address_zero_is_refused(self):
         body = self.src[self.src.index("static int kms_hw_commit_head("):]
         check = re.search(r"window_channel_class >= 0xc97eU &&\s*!scanout_vid && commit->primary_dma_addr == 0ULL\)"
