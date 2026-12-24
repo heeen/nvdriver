@@ -308,3 +308,37 @@ int short_circuit_comma(int debug)
 		return -EIO;
 	return 0;
 }
+
+/* The comma belongs to the operand that `?` may skip. */
+int conditional_comma(int debug)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	debug ? touch(), ret = 1 : 0;
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
+
+/* A test of a member says nothing about the local of that name. */
+int spaced_member_test(struct demo *state)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	if (state-> ret == 0)
+		pr_warn("demo: member is zero\n");
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}
+
+/* Nor does a write to one. */
+int commented_member_write(struct demo *state)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	state-> /* the member */ ret = 1;
+	if (!ret) /* expect R1 */
+		return -EIO;
+	return 0;
+}

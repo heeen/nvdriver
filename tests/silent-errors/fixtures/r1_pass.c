@@ -196,3 +196,14 @@ int write_after_comma(int debug)
 		return -EIO;
 	return 0;
 }
+
+/* The same after a complete conditional expression. */
+int write_after_conditional(int debug)
+{
+	long ret = wait_event_timeout(wq, ready, HZ);
+
+	debug ? touch() : 0, ret = 1;
+	if (!ret)
+		return -EIO;
+	return 0;
+}

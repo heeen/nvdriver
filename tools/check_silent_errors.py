@@ -297,7 +297,8 @@ def enclosing_parens(code, paren_back, pos):
 class CFile:
     def __init__(self, src, pick, polarity=None):
         self.src = src
-        self.code = strip_c(src, pick, polarity)
+        # `p-> /* x */ ret` as `p      ->ret`: the patterns find a member's selector right before its name
+        self.code = re.sub(r"(->|\.)(\s+)(?=[A-Za-z_])", r"\2\1", strip_c(src, pick, polarity))
         self.braces, _ = match_pairs(self.code, "{", "}")
         self.parens, self.paren_back = match_pairs(self.code, "(", ")")
         self.line_starts = [0] + [m.end() for m in re.finditer("\n", src)]
@@ -458,8 +459,9 @@ class CFile:
 
 def may_skip(before):
     """Whether a `&&`, `||` or `?` in `before`, the text of an expression up to an operand, can skip that operand. One
-    inside closed parentheses, or before a comma of the same level, cannot."""
-    depth, passed_comma = 0, False
+    inside closed parentheses, or before a comma of the same level, cannot; but a comma between `?` and its `:` is
+    skipped with that whole operand."""
+    depth, passed_comma, colons = 0, False, 0
     for i in reversed(range(len(before))):
         c = before[i]
         if c in ")]":
@@ -468,9 +470,16 @@ def may_skip(before):
             if depth:
                 depth -= 1
             else:
-                passed_comma = False  # out into the enclosing expression
-        elif depth or passed_comma:
+                passed_comma, colons = False, 0  # out into the enclosing expression
+        elif depth:
             continue
+        elif passed_comma:
+            if c == ":":
+                colons += 1
+            elif c == "?" and colons:
+                colons -= 1  # a complete conditional before the comma
+            elif c == "?":
+                return True
         elif c == ",":
             passed_comma = True
         elif c == "?" or before[i:i + 2] in ("&&", "||"):
