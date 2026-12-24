@@ -116,6 +116,9 @@ class Capture(unittest.TestCase):
         m2, m4 = 3 << 56 | 2 << 48 | 0x1000, 3 << 56 | 4 << 48 | 0x2000
         old, new = [m2, 5, m2, 10, m4, 30], [m2, 5, m2, 10, m4 + 8, 40]  # `m2, 10` are the arguments of `m4`
         self.assertEqual(self.capture(lambda _: new, qwords=old), (False, [5]))
+        # only the second read has the metadata that says where the record begins
+        m5 = 3 << 56 | 5 << 48 | 0x2000
+        self.assertEqual(self.capture(lambda _: [m2, 5, 7, m2, 10, m5, 30], qwords=[m2, 5, 7, m2, 10, 0, 30]), (False, [5]))
 
 
 class CaptureAcrossTeardown(unittest.TestCase):

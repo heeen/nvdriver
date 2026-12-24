@@ -110,7 +110,7 @@ def capture(path):
         _, _, q = _ring_reader(data[ring:off])
         _, _, q_again = _ring_reader(again)
         bad = {i for i in range(floor, put) if i < refilled or q(i) != q_again(i)}
-        for i in _whole_packed_records(q, put, floor, bad):
+        for i in _whole_packed_records(q, q_again, put, floor, bad):
             if q(i) != LOG_LOST_POISON:
                 struct.pack_into("<Q", data, ring + 8 * (1 + i % cap), LOG_LOST_POISON)
                 lost += 1
@@ -207,12 +207,14 @@ def _poison_floor(q, end, stop):
     return None
 
 
-def _whole_packed_records(q, end, floor, bad):
+def _whole_packed_records(q, q_again, end, floor, bad):
     """`bad` and every other qword of the packed records it hits: what is left of a record that lost its metadata could
-    decode as another record."""
+    decode as another record. Metadata that is invalid in the first read is taken from the second, `q_again`."""
     out = set(bad)
     while end is not None and end >= floor + 2:
         n = (q(end - 2) >> 48) & 0xFF
+        if not 2 <= n <= RECORD_MAX_QWORDS:
+            n = (q_again(end - 2) >> 48) & 0xFF
         if 2 <= n <= RECORD_MAX_QWORDS and end - n >= floor:
             record = range(end - n, end)
             if not bad.isdisjoint(record):
