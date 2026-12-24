@@ -14268,7 +14268,8 @@ static const s32 kms_identity_csc[12] = {
  *   left 0, output[1024] repeating output[1023].
  * A NULL LUT selects the default (C57E+) or no LUT (C37E), as stock's input.end == 0 /
  * output.enabled == FALSE do.  Stock divergence SD-17: no LUT notifier wait; the next buffer is
- * never the one scanned out or armed because commits on a head go out one per vblank.
+ * never the one scanned out or armed as long as commits on a head go out one per vblank, which
+ * async flips do not keep.
  * The filled buffer is hs->lut_next; hs->lut_slot and lut_next publish only after the commit
  * succeeds, so a failed commit leaves the previously scanned-out buffer untouched.
  */
