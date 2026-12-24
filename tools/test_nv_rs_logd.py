@@ -927,6 +927,22 @@ class RotationBudget(unittest.TestCase):
                 daemon.terminate()
                 self.assertEqual(daemon.wait(timeout=20), 0)
 
+    def test_budget_goes_on_after_a_file_it_cannot_stat(self):
+        with tempfile.TemporaryDirectory() as root:
+            bad, old = (os.path.join(root, n) for n in ("gsp-bad.log.zst", "gsp-old.log.zst"))
+            for path in (bad, old):
+                with open(path, "wb") as f:
+                    f.write(b"z" * 400)
+            real = os.lstat
+
+            def lstat(path, **kw):
+                if path == bad:
+                    raise OSError(errno.EIO, "Input/output error", path)
+                return real(path, **kw)
+            with unittest.mock.patch.object(d.os, "lstat", lstat):
+                d.enforce_budget(root, 100)
+            self.assertEqual(os.listdir(root), ["gsp-bad.log.zst"])
+
     def test_a_segment_that_cannot_be_deleted_is_no_failed_write(self):
         with tempfile.TemporaryDirectory() as root:
             old = os.path.join(root, "gsp-old.log.zst")
@@ -971,6 +987,19 @@ class RotationBudget(unittest.TestCase):
             self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
             self.assertEqual(os.stat(kept).st_mode & 0o777, 0o600)
             self.assertTrue(os.path.islink(os.path.join(tree, "link")))
+
+    def test_privatize_leaves_a_file_with_a_second_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            tree, outside = os.path.join(root, "tree"), os.path.join(root, "outside")
+            os.makedirs(tree)
+            with open(outside, "w") as f:
+                f.write("keep\n")
+            os.chmod(outside, 0o644)
+            for name in ("current.log", "state.json"):
+                os.link(outside, os.path.join(tree, name))
+            d.privatize_tree(tree)
+            self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
+            self.assertEqual(sorted(os.listdir(tree)), ["current.log", "state.json"])
 
     def test_directory_symlink_and_open_ancestor_are_refused(self):
         with tempfile.TemporaryDirectory() as root:

@@ -144,7 +144,8 @@ def privatize_tree(root):
     """Force every directory under `root` to 0700 and every file to 0600. A log that was more open ends here and a new
     file begins: somebody may still have the old one open.
 
-    Symlink entries are left alone: `chmod` would follow a file symlink and change the target."""
+    Symlink entries are left alone: `chmod` would follow a file symlink and change the target. So is a file with a
+    second name, which may be outside `root`; `open_regular` refuses it later."""
     for d, _, files in os.walk(root):
         make_private_dir(d)
         for f in files:
@@ -153,6 +154,9 @@ def privatize_tree(root):
                 continue
             try:
                 st = os.lstat(p)
+                if st.st_nlink != 1:
+                    log(f"{p}: has a second name, permissions left as they are")
+                    continue
                 os.chmod(p, FILE_MODE)
                 if f == "current.log" and st.st_mode & 0o077 and st.st_uid == os.geteuid():
                     os.rename(p, segment_name(d, "gsp", ".log"))
@@ -239,6 +243,9 @@ def enforce_budget(root, budget):
             try:
                 st = os.lstat(p)
             except FileNotFoundError:
+                continue
+            except OSError as e:  # the collection goes on without counting it
+                log(f"budget: {e}")
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue  # a symlink's target is not in the archive
