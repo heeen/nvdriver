@@ -95,6 +95,9 @@ check:
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
+	cd $(ROOT) && python3 tests/p106/p106_inventory.py --self-test
+	cd $(ROOT) && python3 tests/p106/p106_hw_suite.py self-test
+	cd $(ROOT) && python3 tests/p106/p106_cuda_bench.py --self-test
 	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
 		$(MAKE) check-maintainer; \
 	else \
@@ -256,7 +259,7 @@ test-host-adapters:
 	cd $(ROOT) && tools/check_irq_mock.sh
 	cd $(ROOT) && tools/test_pci_bridge.sh
 	cd $(ROOT) && mkdir -p target
-	cd $(ROOT) && $(CC) -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
+	cd $(ROOT) && $(CC) -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
 	cd $(ROOT) && target/pci-fixtures
 # Requires QEMU/KVM and sudo access for reading the host kernel and /dev/kvm.
 # No host device is passed through to the guest.

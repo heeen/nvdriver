@@ -74,8 +74,6 @@ static uint32_t rm_alloc_class_param_size(uint32_t class_id) {
 
 enum { RM_TOP_MAX = 1024, UVM_TOP_MAX = 512 };
 
-enum { RM_ALLOC_EVENT_PARAMS = 24 }; /* NV0005_ALLOC_PARAMETERS */
-
 struct uvm_layout { size_t size, status; };
 
 /* CUDA replay subset of uvm_ioctl.h and uvm_linux_ioctl.h. */
@@ -299,12 +297,9 @@ int ioctl(int fd, unsigned long req, ...) {
                 memcpy(&l, top_in + 24, 4);
                 memcpy(&class_id, top_in + 12, 4);
             }
-            if (nr == 0x2b && l == 0) {
-                /* A zero paramsSize lets RM choose the class's fixed layout. */
+            /* A zero paramsSize lets RM choose the class's fixed layout. */
+            if (nr == 0x2b && l == 0)
                 l = rm_alloc_class_param_size(class_id);
-                if (l == 0 && class_id == 0x05) /* NV01_EVENT: not in the generated table */
-                    l = RM_ALLOC_EVENT_PARAMS;
-            }
             if (pptr != 0)
                 req_plen = l;
         } else if (is_nvkms && nr == 0 && top_in_n >= 16) {
