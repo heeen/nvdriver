@@ -1197,8 +1197,13 @@ fn vid_heap_replies_match_the_stock_capture() {
 #[test]
 fn types_without_a_kind_reply_the_invalid_kind_uncompressed() {
     let (mut node, who, client) = tu104_node();
-    // system memory; video memory with 64 KiB pages and COMPR_ANY; with 4 KiB pages and COMPR_REQUIRED
-    for attr in [0x0a00_0000u32, 0x0100_2000, 0x0080_1000] {
+    // system memory; video memory with 64 KiB pages and COMPR_ANY; with 4 KiB pages and COMPR_REQUIRED, which
+    // `memmgrAllocHal_GM107` refuses for a type with a compressible kind; and the status for VIDEO (3)
+    for (attr, video) in [
+        (0x0a00_0000u32, 0),
+        (0x0100_2000, 0),
+        (0x0080_1000, status::NOT_SUPPORTED.0),
+    ] {
         for (kind, format) in [(4u32, 7), (7, 7), (9, 7), (3, 0)] {
             let mut request = [0u8; 0xb8];
             for (at, value) in [
@@ -1212,8 +1217,13 @@ fn types_without_a_kind_reply_the_invalid_kind_uncompressed() {
             }
             request[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
             let reply = vid_heap(&mut node, who, client, &request);
+            let expected = if format != 0 { 0 } else { video };
+            assert_eq!(
+                word(&reply, 0x14),
+                expected,
+                "type {kind} attr {attr:#x}: status"
+            );
             if format != 0 {
-                assert_eq!(word(&reply, 0x14), 0, "type {kind} attr {attr:#x}: status");
                 assert_eq!(word(&reply, 0x3c), format, "type {kind} attr {attr:#x}");
                 assert_eq!(
                     word(&reply, 0x38) >> 12 & 3,
