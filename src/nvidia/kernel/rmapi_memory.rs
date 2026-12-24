@@ -182,6 +182,7 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
@@ -513,7 +514,7 @@ fn map_video_user_hybrid(
     }
     let mut bar1_extents = AutoKernelVec::new();
     let cookie = super::map_hybrid_bar1_pieces(
-        gpu,
+        &mut super::GpuHybridBar1Ops(gpu),
         pieces.0.as_slice(),
         dyn_pairs.0.as_slice(),
         false,
@@ -685,8 +686,8 @@ impl OsMemory for KernelOs {
     }
     /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: GB20x evicts through
     /// `gb20x_evict_sysmem`; a GSP GPU before Hopper does the sysmembar then the L2 writeback and sysmem
-    /// invalidate of `kmemsysCacheOp_GM200`. Hopper and the native families do nothing here: stock
-    /// divergence SD-25. The node mutex keeps the published GPU alive until eviction completes.
+    /// invalidate of `kmemsysCacheOp_GM200`. Hopper and GB10x do nothing (stock divergence SD-25); the
+    /// native families evict in `Engine::evict_sysmem_from_l2` (SD-70). The node mutex keeps the published GPU alive until eviction completes.
     fn flush_gpu_cache(&mut self, _gpu: u32) {
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(g) = crate::ga10x::get(_gpu) {
@@ -1126,6 +1127,14 @@ impl OsMemory for KernelOs {
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
         match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
             0 => Ok(dma),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {
+        let mut count = max;
+        // SAFETY: only a kernel client reaches this, and its `out` holds `max` pointers or is null.
+        match unsafe { nv_rs_rmapi_os_page_structs(pages, out as *mut *mut c_void, &mut count) } {
+            0 => Ok(count),
             error => Err(NvStatus(error)),
         }
     }
