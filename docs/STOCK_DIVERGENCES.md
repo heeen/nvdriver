@@ -1282,7 +1282,8 @@ a new entry starts at SD-26.
 - **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
 - **nvdriver:** copies the raw rings at the same points, and once more at teardown, into a fixed 128-ring host mirror,
   read out by tools; nothing at frame rate reaches dmesg. The mirrors stay readable through debugfs after GSP-RM
-  teardown until the GPU is removed or GSP-RM boots again. A saved copy of a mirror can hold unmarked newer data too:
+  teardown until the GPU is removed or the next boot attempt sets up its log buffers, which drops them even if that boot
+  then fails: save them before a reload or another attempt. A saved copy of a mirror can hold unmarked newer data too:
   the driver may copy new records into it between two chunks of the read.
 - **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_decode.py`,
   `tools/gsp_log_sites.tsv`).
@@ -1298,7 +1299,8 @@ a new entry starts at SD-26.
   that has already lapped that qword at the first look cannot be told from the old one going on, and neither can one
   after a drain whose second read of `put` failed, because that drain marked the qword as lost. The mirror then keeps
   what is left of the old log below the new one, and the old loss count.
-- **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure.
+- **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure, or the log of a
+  failure is gone after a boot attempt that failed as well.
 - **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
 - **Status:** open.
 

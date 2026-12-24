@@ -1628,7 +1628,7 @@ impl Ga10xGsp {
     /// Copies the log records GSP-RM wrote since the last call into the host mirrors (`kgspDumpGspLogs`).
     /// Records it overwrote first, before or during the copy, are counted in `log_lost` and their slots filled
     /// with [`LOG_LOST_POISON`], so a decoder stops there. A slot below the mirror's `put` does not change until
-    /// the mirror laps it or GSP-RM boots again.
+    /// the mirror laps it or a new boot is attempted.
     #[inline(never)]
     fn drain_logs(&mut self) {
         for i in 0..self.logs.len() {

@@ -6803,7 +6803,7 @@ pub(crate) fn hwmon_poll(
 
 /// Copies part of GPU `gpu_id`'s GSP log stream ([`Ga10xGsp::log_read`]) into `dst[..len]`.
 /// After GSP-RM teardown the live GPU is unpublished; the host mirrors retained from that session are served
-/// until the GPU is removed or GSP-RM boots again.
+/// until the GPU is removed or a new boot is attempted.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 pub(crate) fn gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize) -> isize {
     if dst.is_null() {
