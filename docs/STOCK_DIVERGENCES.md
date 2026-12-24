@@ -287,7 +287,8 @@ a new entry starts at SD-26.
   the chipset the way RM does.
 - **Stock's likely reason:** `osinit.c` says it: these chipsets are incapable of PCIe peer-to-peer.
 - **Suspect it when:** an importer on such an ARM server attaches here, is refused on stock, and its data is wrong.
-  dmesg: `dma-buf: the kernel does not list the PCIe path`.
+  dmesg: `dma-buf: the kernel does not list the PCIe path`. The line is missing on a kernel without
+  `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
 
