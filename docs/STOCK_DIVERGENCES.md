@@ -332,6 +332,41 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
 
+### SD-24: the Turing membar WAR is set on every client TLB invalidate, not only on downgrades
+- **Stock:** `kgmmuInvalidateTlb_GM107` (`kern_gmmu_gm107.c:230-235`, 620.85.02) calls
+  `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop). On Turing
+  (`kern_gmmu_tu102.c:181-182`) that sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in `MMU_INVALIDATE`. On Ampere and
+  later the callback does nothing.
+- **nvdriver:** `Ga10xMem::tlb_invalidate` sets both bits on every Turing client invalidate (`0x8000_00c1`, or
+  `0x8000_00c3` for all PDBs). Its callers do not say whether the change was a downgrade. Before this entry, both
+  bits were missing on every invalidate.
+- **Why:** without the barrier, an engine write already translated through a dropped entry can land after the pages
+  go back to the kernel. That is the leading suspect for the 2026-12-17 memory corruption, which showed
+  up once the PAT pool no longer held freed WC/UC pages back. Setting the bits on upgrades too costs a little
+  latency and is never wrong.
+- **Stock's likely reason:** guess: it skips the system membar on upgrades because nothing in flight can be using a mapping
+  that does not exist yet.
+- **Suspect it when:** map-heavy workloads (UVM, many small allocations) have noticeably higher latency on Turing
+  than stock. The fix is to pass a downgrade flag from the unmap callers.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`VfTlbInvalidate::MEMBAR_WAR`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`tlb_invalidate`).
+- **Status:** open.
+
+### SD-25: GPU-cacheable sysmem frees do not evict the L2 on Hopper and GB10x
+- **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
+  before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
+  `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
+  Hopper and later use `kmemsysCacheOp_GH100`.
+- **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
+  its own sequence (`gb20x_evict_sysmem`, #1835). Maxwell, Pascal and Volta evict through the live engine (SD-70).
+  Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
+- **Why:** the GH100 sequence was not derived for this change.
+- **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs.
+- **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
+  (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
+- **Status:** open (Hopper and GB10x).
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -436,6 +471,40 @@ a new entry starts at SD-26.
 - **Suspect it when**: `/proc/<pid>/smaps` counts UVM pages as dirty that were never written, or `pfn_pte()` warns about a
   dirty entry without write permission.
 - **Code**: `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_page_prot`, comment `stock divergence SD-78`).
+- **Status**: Open.
+
+### SD-84: an external sysmem mapping is looked up as a whole or in batches of up to 32 MiB, not per PTE buffer
+
+- **Stock**: 580.178.04 `uvm_map_external.c`. `uvm_pte_buffer_get` (`:133-210`) queries as many PTEs from RM as fit in
+  its buffer (`MAX_PTE_BUFFER_SIZE`, 96 KiB) or as the mapping still needs, in one call: 12,288 4 KiB PTEs (48 MiB)
+  or 6,144 2 MiB PTEs of 16 bytes (12 GiB). `map_rm_pt_range` (`:280-352`) writes the queried PTEs chunk by chunk
+  (`copy_ptes`) and queries again only when the next chunk is not fully in the buffer. So a mapping up to one buffer
+  is queried whole before its first PTE is written, a failed query writes none of its PTEs, and a failed write is
+  followed by no further query.
+- **nvdriver**: `map_external_sysmem_runs_with` first asks whether one DMA segment holds the whole range. If so, that is
+  the only lookup, before the first PTE write and for any length. Otherwise `map_external_sysmem_runs_source` looks up
+  one 2 MiB window per call. In both cases a window that takes a 2 MiB PTE is staged, and the staged run is written when
+  it holds 16 windows (32 MiB), when a window does not continue it, or at the end. With one lookup per window, a full
+  batch is written before the next lookup. The differences on failure:
+  - One segment: a failed lookup writes nothing (after `NO_MEMORY` the mapping goes on with one lookup per window). For a
+    mapping larger than stock's buffer, stock has written the PTEs of the queries before the failed one. When a write
+    fails, the whole range has already been looked up.
+  - One lookup per window: up to 15 windows after a window whose write fails have already been looked up. Stock looks
+    further ahead inside one buffer, but never past its end.
+  - One lookup per window: a failed lookup first writes the windows staged before it. A failure of that write
+    (`NO_MEMORY`) is returned instead of the lookup's status.
+  - Pages that were looked up may stay DMA-mapped until the allocation is freed. The caller unmaps the written prefix
+    from the GPU in every case, with the windows of a failed batch whose PTE may be in place.
+- **Why**: Each batch is one BAR1 write-combining run and one `sfence`. A 2 MiB window has one PTE, so writing each
+  window before the next lookup leaves nothing to batch: 512 writes per GiB instead of 32. The DMA scratch buffer
+  holds one window, so a 96 KiB query as in stock does not fit it. Writing the staged windows on a failed lookup
+  reports the first failure in VA order, as with one write per window.
+- **Stock's likely reason**: The comment at `MAX_PTE_BUFFER_SIZE` says it: large enough to amortize the call into RM,
+  small enough for the CPU caches.
+- **Suspect it when**: A failed `UVM_MAP_EXTERNAL_ALLOCATION` of system memory returns another status than stock or
+  leaves DMA mappings of pages after the failed window.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external_sysmem_runs_with`, `map_external_sysmem_runs_source`,
+  comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
 ## GSP
