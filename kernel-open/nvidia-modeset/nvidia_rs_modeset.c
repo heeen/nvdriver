@@ -8161,7 +8161,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u64 cur_handle_id, scanout_addr = 0ULL;
 	u32 crop_xy = 0U, crop_wh = 0U;
 	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface, interlock, scanout_vid = false;
-	bool core_interlocked = false, color_deferred;
+	bool core_interlocked = false, modeset_done = false, color_deferred;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -8657,11 +8657,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
-		if (commit->connector_type == NV_RS_KMS_CONN_HDMI && dev->caps.is_gsp_rm) {
-			(void)kms_wait_core_idle_gsp(dev);
-			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
-		}
-		kms_audio_enable_head(dev, head, hs, commit);
+		modeset_done = true;
 	} else {
 		bool need_core = cursor_changed || hs->olut_dirty;
 		bool core_room = true;
@@ -8816,6 +8812,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * window may still show the old surface. */
 		*out_wait_win_ctrl = win_ctrl;
 		*out_wait_win_put = dev->win_put[head];
+	}
+	/* Only now: a core update interlocked with the window stays pending until the window's update is sent. */
+	if (modeset_done) {
+		if (commit->connector_type == NV_RS_KMS_CONN_HDMI && dev->caps.is_gsp_rm) {
+			(void)kms_wait_core_idle_gsp(dev);
+			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		}
+		kms_audio_enable_head(dev, head, hs, commit);
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */

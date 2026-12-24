@@ -971,8 +971,10 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ### SD-17: colour pipeline: no dither, wider format bounds, no LUT notifier wait, NVKMS SET_LUT refused, LUTs and CTM adjusted
-- **Stock:** sets `HEAD_SET_DITHER_CONTROL` (0x221 on a TU104 8 bpc DP head) and core window format usage
-  bounds 0x7. `nvEvoSetLut` waits for the LUT notifier before reusing one of a head's three LUT buffers, and the
+- **Stock:** sets `HEAD_SET_DITHER_CONTROL` (`EvoSetDitherC3`, 580.178.04 `nvkms-evo3.c:6847-6909`) and the core
+  window format usage bounds (`SetFormatUsageBoundsOneWindow3`, `:2567-2635`). Read back from the display's register
+  copy of the core state on a TU104 with one DP monitor under stock 620.73.04: dither 0x221 (on, to 10 bits, dynamic
+  2x2; head 3, 0x2c18) and bounds 0x7 (packed RGB at 1, 2 and 4 bytes; window 6, 0x1304). `nvEvoSetLut` waits for the LUT notifier before reusing one of a head's three LUT buffers, and the
   NVKMS `SET_LUT` ioctl programs client LUTs.
 - **nvdriver:** the default LUT, the three LUT buffers per head and the DRM `DEGAMMA_LUT` / `CTM` / `GAMMA_LUT`
   properties follow stock per class (C37E: UNORM14 LUTs by ctxdma, no default LUT; C57E..C67E: FP16 ILUT / UNORM16
@@ -1017,9 +1019,7 @@ a new entry starts at SD-26.
 - **nvdriver:** the fbdev console (`fbdev=1`), and a buffer that found no BAR1 window, live in system memory and are
   flipped all the same, on every class without the core interlock. Exception: from C97E on the flip needs a DMA
   address. A dumb buffer in system memory has none, nor does an fbdev buffer whose mapping failed or has several
-  segments: `commit_head` then returns `-EINVAL` without a flip and nvidia-drm logs a warning. The DRM commit itself
-  reports success in all these cases, except an async flip to such a buffer, which the atomic check refuses with
-  `-EINVAL`. DRM colour state
+  segments: the atomic check then refuses the commit with `-EINVAL`, as stock does. DRM colour state
   waits for the next flip from video memory, so a client that shows only system memory keeps the previous colours.
 - **Why:** the kernel console needs a CPU mapping, and system memory is what has one without BAR1. A TU104 refuses the
   flip (`CMDre 1 200 1 5 1d`); a core update interlocked with it waits forever, and with it every later modeset.

@@ -1814,8 +1814,16 @@ typedef uint64_t u64;
 
 struct drm_device { int dummy; };
 struct drm_format_info { u32 format; };
-struct drm_framebuffer { const struct drm_format_info *format; };
+struct drm_framebuffer { const struct drm_format_info *format; u32 width, height, offsets[4]; };
 struct drm_plane_state { struct drm_framebuffer *fb; };
+struct scatterlist { u64 dma; };
+struct sg_table { struct scatterlist *sgl; u32 nents; };
+#define sg_dma_address(sg) ((sg)->dma)
+enum { NV_RS_GEM_NVKMS, NV_RS_GEM_DMABUF };
+struct nv_rs_kms_memory { u8 is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
+struct nv_rs_gem_object { int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt, *fbdev_sgt; };
+struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; };
+#define to_nv_fb(f) ((struct nv_rs_drm_fb *)(f))
 struct drm_plane { struct drm_plane_state *state; };
 struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; struct { int id; } base; };
 struct drm_connector_state { struct drm_crtc *crtc; };
@@ -1856,7 +1864,7 @@ struct nv_rs_kms_mode_timings {
 };
 struct nv_rs_kms_gpu_caps {
     u8  display_present;
-    u32 core_channel_class;
+    u32 core_channel_class, window_channel_class;
     u8  color_ready;
 };
 struct nv_rs_kms_connector_info {
@@ -1927,11 +1935,6 @@ static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_s
                                                               struct drm_plane *p) {
     (void)s; (void)p;
     return mock_new_ps;
-}
-static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
-                                             struct drm_plane_state *ps) {
-    (void)nv_dev; (void)ps;
-    return true;
 }
 static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s,
                                                               struct drm_plane *p) {
@@ -2077,6 +2080,43 @@ int main(void) {
     mock_new_ps = &ps10;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
+
+    /* From C97E on modeset refuses a framebuffer without a DMA address: a commit that shows one fails here,
+     * synchronous or not. */
+    {
+        struct nv_rs_kms_memory mem = { .rm_ctxdma_handle = 1U };
+        struct scatterlist sg = { 0 };
+        struct sg_table sgt = { &sg, 1U };
+        struct nv_rs_gem_object gem = { .kind = NV_RS_GEM_NVKMS, .kms_mem = &mem };
+        struct nv_rs_drm_fb fb = { .base = { .format = &fmt8, .width = 1920, .height = 1080, .offsets = { 0x1000 } },
+                                   .nv_gem = &gem };
+        struct drm_plane_state ps = { .fb = &fb.base }, off = { 0 };
+
+        mock_validate_rc = 0;
+        mock_new_ps = mock_old_ps = &ps;
+        for (int async = 0; async < 2; async++) {
+            st.async_flip = async;
+            mock_nv_dev.caps.window_channel_class = 0xc57eU;
+            assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+            mock_nv_dev.caps.window_channel_class = 0xc97eU;
+            assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL); /* a dumb buffer: no address at all */
+            gem.fbdev_sgt = &sgt;
+            assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL); /* the offset alone is no address */
+            sg.dma = 0x100000U;
+            assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0); /* the console */
+            gem.fbdev_sgt = NULL;
+            sg.dma = 0U;
+            mem.is_vidmem = 1U;
+            assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+            mem.is_vidmem = 0U;
+        }
+        st.async_flip = false;
+        mock_nv_dev.caps.display_present = 0; /* no display hardware: nothing is programmed */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        mock_nv_dev.caps.display_present = 1;
+        mock_new_ps = &off; /* no framebuffer: the window goes off */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    }
     return 0;
 }
 """
@@ -2460,7 +2500,9 @@ fn main() {{
         drm_source = DRM_SOURCE.read_text()
         timings_helper = extract_function(drm_source, "static void nv_rs_drm_mode_to_kms_timings(")
         pclk_helper = extract_function(drm_source, "static bool nv_rs_drm_pclk_exceeds_31bit_limit(")
-        atomic_check = (extract_function(drm_source, "static int nv_rs_crtc_atomic_check_kms(") + "\n\n" +
+        atomic_check = (extract_function(drm_source, "static bool nv_rs_has_window(") + "\n\n" +
+                        extract_function(drm_source, "static bool nv_rs_flip_fb_programmable(") + "\n\n" +
+                        extract_function(drm_source, "static int nv_rs_crtc_atomic_check_kms(") + "\n\n" +
                         extract_function(drm_source, "static int nv_rs_crtc_atomic_check("))
         mode_valid_typedef = extract_block(
             drm_source,
@@ -4491,7 +4533,11 @@ static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) 
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{ (void)d; (void)hs; (void)pre_modeset; }}
-static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; core_idle_waits++; return true; }}
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{
+    /* a core update that waits for a window finishes only once that window's update is sent */
+    assert(!mock_core_win_mask || (kick_log_n && kick_log[kick_log_n - 1U] == win_ctrl_watch));
+    (void)d; core_idle_waits++; return true;
+}}
 static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{
     (void)d; (void)dpy; (void)head;
     assert(core_idle_waits == ++hdmi_packet_calls);
@@ -4982,6 +5028,19 @@ int main(void) {{
     c.enable = 1U;
     assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
     assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 1U);
+    /* The same when the modeset interlocks with its flip. */
+    {{
+        struct nv_rs_kms_memory fb = {{ .is_vidmem = 1, .rm_ctxdma_handle = 0x10U }};
+
+        dev.caps.window_channel_class = 0xc57eU;
+        memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        dev.win_ready[0] = true;
+        dev.win_pb[0].cpu_va = &pb;
+        c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U;
+        win_ctrl_watch = bar0 + 0x10000U;
+        clear_logs();
+        assert(!kms_hw_commit_head(&dev, &c, NULL, NULL) && hdmi_packet_calls == 2U && mock_core_win_mask == 1U);
+    }}
 
     /* A colour failure of any kind defers the colour, never the picture: the modeset enables the head
      * and the flip after it still kicks off its window channel. */

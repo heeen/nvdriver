@@ -4377,8 +4377,9 @@ static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv
 	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
 }
 
-static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
-					     struct drm_plane_state *ps)
+/* Whether commit_head can program the framebuffer: from C97E on it refuses one without a DMA address (SD-68). */
+static bool nv_rs_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+				       struct drm_plane_state *ps)
 {
 	struct nv_rs_drm_fb *afb;
 	struct nv_rs_gem_object *agem;
@@ -4394,10 +4395,13 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 		    agem->import_sgt &&
 		    agem->import_sgt->nents == 1 &&
 		    agem->import_sgt->sgl)
-			return (sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0]) != 0;
-		return agem->kms_mem != NULL &&
-		       agem->kms_mem->is_vidmem != 0 &&
-		       (agem->kms_mem->vram_offset + ps->fb->offsets[0]) != 0;
+			return sg_dma_address(agem->import_sgt->sgl) != 0;
+		if (agem->kms_mem == NULL)
+			return false;
+		if (agem->kms_mem->is_vidmem == 0)
+			return agem->fbdev_sgt && agem->fbdev_sgt->sgl &&
+			       sg_dma_address(agem->fbdev_sgt->sgl) != 0;
+		return (agem->kms_mem->vram_offset + ps->fb->offsets[0]) != 0;
 	}
 	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
 }
@@ -4445,17 +4449,20 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
-		if (crtc_state->async_flip) {
-			struct drm_plane_state *aps = crtc->primary ?
+		/* without `kms` the removal may be giving the backing's KMS memory back: nothing to look at
+		 * and nothing to flip to */
+		if (crtc_state->async_flip && !kms)
+			return -ENODEV;
+		if (kms) {
+			struct drm_plane_state *ps = crtc->primary ?
 				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
 
-			/* without `kms` the removal may be giving the backing's KMS memory back: nothing to look at
-			 * and nothing to flip to */
-			if (!kms)
-				return -ENODEV;
-			if (!aps && crtc->primary)
-				aps = crtc->primary->state;
-			if (!nv_rs_async_flip_fb_programmable(nv_dev, aps))
+			if (!ps && crtc->primary)
+				ps = crtc->primary->state;
+			if ((crtc_state->async_flip ||
+			     (ps && ps->fb && nv_rs_has_window(nv_dev) &&
+			      nv_dev->caps.window_channel_class >= 0xc97eU)) &&
+			    !nv_rs_flip_fb_programmable(nv_dev, ps))
 				return -EINVAL;
 		}
 		if (kms && nv_kms.validate_mode) {
