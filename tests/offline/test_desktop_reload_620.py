@@ -18,13 +18,16 @@ BDF = "0000:01:00.0"
 
 # LOADED: the modules lsmod lists. RMMOD_HANG: a module whose rmmod never returns. INSMOD_REJECT: the content of a
 # module file insmod refuses. INSTALL_FAIL: a file name install cannot copy. UDEVADM_FAIL: the udevadm command line that
-# fails. PINNED: nvidia_rs stays pinned until its release_retained is written; its wait for that then only moves the
+# fails the first UDEVADM_FAILS times. PINNED: nvidia_rs stays pinned until its release_retained is written; its wait for that then only moves the
 # shell's clock. A module's build ID is its content.
 HOOKS = r'''
 for cmd in modprobe sv systemctl depmod chmod mknod; do
     eval "$cmd() { echo \"$cmd \$*\" >> /work/ops; }"
 done
-udevadm() { echo "udevadm $*" >> /work/ops; [ "$*" != "${UDEVADM_FAIL:-}" ]; }
+udevadm() {
+    echo "udevadm $*" >> /work/ops
+    [ "$*" != "${UDEVADM_FAIL:-}" ] || [ "$(grep -cxF "udevadm $*" /work/ops)" -gt "${UDEVADM_FAILS}" ]
+}
 insmod() {
     echo "insmod $*" >> /work/ops
     cp /run/modprobe.d/nvidia-rs-mask.conf /work/mask
@@ -83,7 +86,7 @@ OLD = {ko: f"old {ko}" for ko in STAGE2}
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class Reload620Tests(unittest.TestCase):
     def reload(self, loaded, rmmod_hang="", pair_refused="", installed=OLD, running=OLD,
-               insmod_reject="", install_fail="", udevadm_fail="", pinned=False, release="0"):
+               insmod_reject="", install_fail="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0"):
         """Reload with the build's modules, each holding its own name, over the files INSTALLED (name: content), while
         the loaded modules are the builds RUNNING. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,7 +124,8 @@ class Reload620Tests(unittest.TestCase):
             (work / "sys/module/nvidia_rs/holders").mkdir()
             (work / "sys/module/nvidia_rs/refcnt").write_text(f"{int(pinned)}\n")
             (work / "sys/module/nvidia_rs/parameters").mkdir()
-            (work / "sys/module/nvidia_rs/parameters/open_trace").write_text("Y\n")
+            for switch in ("gsp_strict", "open_trace"):
+                (work / "sys/module/nvidia_rs/parameters" / switch).write_text("Y\n")
             retained = work / "sys/bus/pci/drivers/nvidia_rs/release_retained"
             retained.touch()
             result = subprocess.run(
@@ -145,6 +149,7 @@ class Reload620Tests(unittest.TestCase):
                  "--setenv", "LOADED", " ".join(loaded),
                  "--setenv", "RMMOD_HANG", rmmod_hang, "--setenv", "INSMOD_REJECT", insmod_reject,
                  "--setenv", "INSTALL_FAIL", install_fail, "--setenv", "UDEVADM_FAIL", udevadm_fail,
+                 "--setenv", "UDEVADM_FAILS", str(udevadm_fails),
                  "--setenv", "PINNED", "1" if pinned else "", "--setenv", "NV_RS_RELEASE_RETAINED", release,
                  "--setenv", "PAIR_REFUSED", pair_refused,
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
@@ -263,8 +268,9 @@ class Reload620Tests(unittest.TestCase):
                          ["nvidia_rs.ko", "installed-nvidia_rs.ko", "installed-nvidia_rs_modeset.ko",
                           "installed-nvidia_rs_drm.ko"])
         # the same configuration, with the switches of the core that ran, not those of this reload
-        self.assertIn("open_trace=Y", insmods[1])
-        self.assertEqual(insmods[0][2:], [arg for arg in insmods[1][2:] if arg != "open_trace=Y"])
+        live = {"gsp_strict=Y", "open_trace=Y"}
+        self.assertLessEqual(live, set(insmods[1]))
+        self.assertEqual(insmods[0][2:], [arg for arg in insmods[1][2:] if arg not in live])
         self.assertEqual(self.installed, OLD)
 
     def test_a_rejected_core_of_a_stage1_reload_gets_the_old_core_and_its_bridge_back(self):
@@ -309,6 +315,14 @@ class Reload620Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertTrue(any(op.startswith("systemctl start ") for op in ops), ops)
         self.assertEqual(self.installed, OLD)
+
+    def test_a_udev_queue_that_restarts_at_the_exit_is_no_failure(self):
+        for reject, status in (("", 0), ("nvidia_rs_drm", 1)):
+            with self.subTest(reject=reject):
+                result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject=reject,
+                                          udevadm_fail="control --start-exec-queue", udevadm_fails=2)
+                self.assertEqual(ops.count("udevadm control --start-exec-queue"), 3)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
 
     def test_a_udev_queue_that_does_not_stop_ends_the_reload_with_the_desktop_on(self):
         result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"],

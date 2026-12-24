@@ -17,7 +17,8 @@
 # NV_RS_EXTRA_ARGS adds diagnostic switches to the nvidia_rs load, split at blanks and newlines (for example
 # NV_RS_EXTRA_ARGS="gsp_route_trace=1" for the GSP route trace from the first open). Only the switches in
 # RS_EXTRA_ALLOWED below are taken, each as name=value with the values listed there (booleans 0, 1, Y or N; the UVM
-# fault service only its documented modes), so the load cannot fail on them: the trace switches leave the release,
+# fault service only its documented modes), so the load cannot fail on them, except that gsp_strict=1 asks for just that
+# where stock's GSP-RM boot only logs a failure: the trace switches leave the release,
 # the GPU path and the hardware the script prepared alone, the UVM pair (uvm_kchan=1 uvm_r620_faults=2) only adds
 # the UVM kernel channel and the replayable fault service after GSP-RM is up. Each switch must be a parameter of the
 # nvidia_rs.ko being loaded, and uvm_r620_faults=2 needs uvm_kchan=1 as the last word of each name leaves them.
@@ -84,11 +85,13 @@ STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 # Set the path before installing the trap: even early failures must ignore an inherited cleanup path.
 UDEV_STOPPED=0
 INSTALLED=() # the module names this run replaced in MOD_DIR and puts back when it fails (put_back_installed)
+QUEUE_OK_STATUS="" # set with exit 4: the status instead when the EXIT trap still gets udev's queue to run
 trap 'rm -f -- "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")" \
     "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_drm.ko")" \
     "${NV_RS_RUNNING_BRIDGE}.new"
     put_back_installed || true
-    rm -rf -- "${STAGE}"; start_udev_queue || true; nv_rs_show_log' EXIT
+    rm -rf -- "${STAGE}"; start_udev_queue || true; nv_rs_show_log
+    if [ -n "${QUEUE_OK_STATUS}" ] && [ "${UDEV_STOPPED}" = 0 ]; then exit "${QUEUE_OK_STATUS}"; fi' EXIT
 start_udev_queue() { # starts udev's queue if this run stopped it; a failure is reported and tried again at the exit
     [ "${UDEV_STOPPED}" = 1 ] || return 0
     if ! udevadm control --start-exec-queue; then
@@ -367,7 +370,8 @@ read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "${NV_RS_FORM}" "${DRIVER_VER}
 # The caller's diagnostic switches, checked now, before anything is torn down.
 # name=value pattern per switch (quoted: a pattern is a regex, never a glob): the booleans take 0, 1, Y or N;
 # uvm_r620_faults only 0 (off) or 2 (register and service, needs uvm_kchan=1), the modes ga10x_adapter.c documents.
-RS_EXTRA_ALLOWED=('gsp_route_trace=[01YNyn]' 'open_trace=[01YNyn]' 'uvm_kchan=[01YNyn]' 'uvm_r620_faults=[02]')
+RS_EXTRA_ALLOWED=('gsp_route_trace=[01YNyn]' 'gsp_strict=[01YNyn]' 'open_trace=[01YNyn]' 'uvm_kchan=[01YNyn]'
+    'uvm_r620_faults=[02]')
 # The parameters the nvidia_rs.ko about to be loaded declares: a switch it does not know would be ignored by the load.
 RS_KO_PARAMS="$(modinfo -F parm "${RS_KO}" 2>/dev/null | cut -d: -f1 || true)"
 # The value each switch ends up with: the kernel applies module parameters in order, so the last word of a name wins.
@@ -841,7 +845,9 @@ finish_recovery() {
         fi
         echo "  ${DM_SERVICE} restarted" >&2
     fi
+    QUEUE_OK_STATUS=1
     start_udev_queue || exit 4
+    QUEUE_OK_STATUS=""
     exit 1
 }
 
@@ -1051,5 +1057,7 @@ fi
 rm -f -- "${NV_RS_RUNNING_BRIDGE}"
 echo "=== Loaded modules ==="
 lsmod | grep -iE 'nvidia|drm'
+QUEUE_OK_STATUS=0
 start_udev_queue || exit 4
+QUEUE_OK_STATUS=""
 echo "=== Reload complete ==="
