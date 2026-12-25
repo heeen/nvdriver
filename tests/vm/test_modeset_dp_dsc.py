@@ -6552,6 +6552,7 @@ static u32 kms_rm_alloc_sized(u32 c, u32 p, u32 n, u32 cl, void *pr, u32 sz) {{
     (void)c; (void)p; (void)n; (void)cl; (void)pr; (void)sz;
     return 0U;
 }}
+static void kms_alloc_luts(struct nv_rs_kms_device *dev) {{ (void)dev; }}
 static void kms_register_hotplug_event(u32 c) {{ (void)c; }}
 static u32 kms_get_boot_displays(u32 c) {{ (void)c; return 0U; }}
 static void ca_capture_boot_route(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
