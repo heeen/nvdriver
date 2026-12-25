@@ -73,6 +73,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static void kms_release_retained_mem_list("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
+                extract_function(source, "static bool kms_scanout_vram_unresolved("),
                 extract_function(source, "static int kms_map_bar1("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
                 extract_function(source, "static void kms_free_memory("),
@@ -133,8 +134,9 @@ static int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
 struct mutex { int dummy; };
 static inline void mutex_init(struct mutex *m) { m->dummy = 0; }
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
-static inline void mutex_lock(struct mutex *m) { (void)m; }
-static inline void mutex_unlock(struct mutex *m) { (void)m; }
+static int locks_held = 0;
+static inline void mutex_lock(struct mutex *m) { (void)m; locks_held++; }
+static inline void mutex_unlock(struct mutex *m) { (void)m; locks_held--; }
 
 typedef struct { int dummy; } spinlock_t;
 #define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
@@ -272,6 +274,7 @@ static bool mock_fail_ctx_alloc = false;
 static bool mock_fail_ctx_bind = false;
 static bool mock_bar1_map_zero_phys = false;
 static bool mock_bump_revoke_in_bar1_map = false;
+static struct nv_rs_kms_memory *mock_racing_mem = NULL;
 static struct nv_rs_kms_device *mock_active_dev = NULL;
 static u32 mock_rm_free_mem_rc = 0U;
 static u32 mock_rm_free_ctx_rc = 0U;
@@ -359,8 +362,14 @@ static int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_off, u64 size, u64 
 static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_off, u64 size,
                                   u64 *out_phys, u64 *out_cookie) {
     (void)gpu_id; (void)vram_off; (void)size;
+    if (locks_held != 0)
+        return -EDEADLK;
     bar1_map_calls++;
     push_ev(EV_BAR1_MAP);
+    if (mock_racing_mem) { /* another caller publishes its mapping first */
+        mock_racing_mem->bar1_phys = mock_bar1_base;
+        mock_racing_mem->bar1_cookie = 0x77ULL;
+    }
     if (mock_bump_revoke_in_bar1_map && mock_active_dev)
         mock_active_dev->bar1_revoke_epoch++;
     *out_cookie = mock_next_cookie++;
@@ -581,6 +590,24 @@ int run_tests(void) {
     kms_free_memory(&dev, mem);
     if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
         return 32;
+
+    /* 6b. An import RM could not resolve carries userspace's size and offset 0: never mapped, on a static
+     *     window or a dynamic one. Of two concurrent maps the second gives its cookie back. */
+    reset_evs();
+    mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
+    if (!mem) return 60;
+    container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid = 0;
+    mem->vram_offset = 0;
+    if (kms_map_bar1(&dev, mem) != -EINVAL || mem->bar1_phys != 0ULL || find_ev(EV_BAR1_MAP) >= 0) return 61;
+    mem->vram_offset = 0x10000000ULL;
+    container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid = 1;
+    mock_racing_mem = mem;
+    if (kms_map_bar1(&dev, mem) != 0 || mem->bar1_cookie != 0x77ULL || live_bar1_cookies != 0) return 62;
+    mock_racing_mem = NULL;
+    mem->bar1_cookie = 0;
+    mem->bar1_phys = 0;
+    kms_free_memory(&dev, mem);
+    if (locks_held != 0) return 63;
 
     /* 7. Blackwell C9+ (window_channel_class >= 0xc97e) + block_linear=1:
      *    succeeds via 0x0040 without gsp_register_mem or ctxdma; BAR1 maps on demand. */

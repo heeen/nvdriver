@@ -770,8 +770,8 @@ a new entry starts at SD-26.
   when a mapping is requested and unmapped with it.
 - **nvdriver:** a userspace dumb buffer comes from the static BAR1 window (`NV_RS_KMS_ALLOC_STATIC_BAR1`). If that has
   no room, or the GPU has none, it is any video memory, mapped through the dynamic window at creation, and system
-  memory when that fails; if display cannot reach that either (before C97E), creation fails, as stock's does without a
-  CPU mapping. For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
+  memory when that fails. If RM has no video memory left, creation can still succeed with system memory that display
+  cannot reach (before C97E); the commit then fails with -EINVAL (SD-23). For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
   `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap or prime fence context. Every mapping stays until the
   memory is freed, except that a suspend or a runtime teardown revokes the dynamic ones for good.
 - **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the
@@ -1849,8 +1849,7 @@ a new entry starts at SD-26.
   `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation waits for
   in-flight blits to drain before `iounmap`, asks for memory in the static BAR1 window only
   (`NV_RS_KMS_ALLOC_STATIC_BAR1`), and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when that allocation
-  returns `-ENOMEM` (no static window, or it is full), lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or
-  returns unscannable system memory.
+  returns `-ENOMEM` (no static window, or it is full) or unscannable system memory.
   Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
   with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
   system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
@@ -1962,7 +1961,7 @@ a new entry starts at SD-26.
   succeeds; the plane check (`nvidia-drm-crtc.c:1241`, cursor `:317`) returns -EINVAL on commit.
 - **nvdriver:** ADDFB2 calls `prepare_scanout`, which tries an NV01_CONTEXT_DMA over the sysmem and binds it.
   If that bind fails, or sysmem is missing an RM handle, slot, or confirmed ContextDma cleanup, the memory
-  is marked `no_scanout` and ADDFB2 still succeeds; the plane check returns -EINVAL. The user-visible
+  is marked `no_scanout` for as long as the buffer lives and ADDFB2 still succeeds; the plane check returns -EINVAL. The user-visible
   result matches stock. Our own forced-sysmem fbdev fallback buffers rely on the same path to scan out
   when they are DMA-contiguous; stock would refuse them.
 - **Why:** the fbdev console fallback (fbdev=1 without vidmem) needs sysmem scanout.

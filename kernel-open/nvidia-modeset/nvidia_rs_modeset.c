@@ -4424,11 +4424,21 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 	return 0;
 }
 
+/* is_vidmem of an import starts as what userspace asked for: only a video memory address that RM or the allocator
+ * returned may be scanned out or mapped. Offset 0 is such an address, fbdev's buffer gets it on GB203 and GB206. */
+static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem)
+{
+	return mem && mem->is_vidmem &&
+	       !container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid;
+}
+
 /*
  * Gives vidmem a BAR1 address on first CPU access (drm mmap, prime fence context), as stock
  * NVKMS maps surface memory only when a CPU mapping is requested; scanout reads VRAM
  * through the ContextDma and needs none. Order: RM's own BAR1 mapping, the static BAR1
  * window, then the dynamic arena. The arena pages stay until the memory is freed.
+ * No lock is held across the RM calls; the result is published under nv_rs_kms_lock ->
+ * bar1_lock, and of two callers the second gives its arena mapping back.
  * shortcut: no unmap on the last CPU unmap (stock drops it then); add when the arena fills
  * (stock divergence SD-3).
  */
@@ -4436,55 +4446,51 @@ static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *m
 {
 	struct nv_rs_modeset_vram_alloc q;
 	u64 phys = 0, cookie = 0, epoch;
+	bool done;
 	int rc = 0;
 
-	if (!dev || !mem || !mem->is_vidmem)
+	if (!dev || !mem || !mem->is_vidmem || kms_scanout_vram_unresolved(mem))
 		return -EINVAL;
 	mutex_lock(&mem->bar1_lock);
-	if (mem->bar1_phys)
-		goto out;
-	if (mem->bar1_revoked) {
+	done = mem->bar1_phys != 0;
+	if (!done && mem->bar1_revoked)
 		rc = -ENODEV;
-		goto out;
-	}
+	mutex_unlock(&mem->bar1_lock);
+	if (done || rc)
+		return rc;
+
+	epoch = READ_ONCE(dev->bar1_revoke_epoch);
 	memset(&q, 0, sizeof(q));
 	if (mem->rm_mem_handle && dev->h_client &&
-	    nv_rs_modeset_query_rm_mem(dev->h_client, mem->rm_mem_handle, &q) == 0 &&
-	    q.bar1_phys) {
-		mem->bar1_phys = q.bar1_phys;
-		goto out;
+	    nv_rs_modeset_query_rm_mem(dev->h_client, mem->rm_mem_handle, &q) == 0)
+		phys = q.bar1_phys;
+	if (!phys && nv_rs_modeset_vram_bar1_info(dev->gpu_id, mem->vram_offset, mem->size, &phys) != 0)
+		phys = 0;
+	if (!phys) {
+		rc = nv_rs_modeset_bar1_map(dev->gpu_id, mem->vram_offset, mem->size, &phys, &cookie);
+		if (rc == 0 && (!phys || !cookie))
+			rc = -ENOMEM;
+		if (rc)
+			kms_fail(0, "vidmem 0x%llx at 0x%llx: no BAR1 mapping (rc %d)",
+				 mem->size, mem->vram_offset, rc);
 	}
-	if (nv_rs_modeset_vram_bar1_info(dev->gpu_id, mem->vram_offset, mem->size, &phys) == 0 &&
-	    phys) {
-		mem->bar1_phys = phys;
-		goto out;
+	if (rc == 0) {
+		/* kms_revoke_bar1 bumps the epoch under nv_rs_kms_lock before it picks the
+		 * mappings to revoke; one published after that would be missed. */
+		mutex_lock(&nv_rs_kms_lock);
+		mutex_lock(&mem->bar1_lock);
+		if (mem->bar1_revoked || (cookie && dev->bar1_revoke_epoch != epoch)) {
+			rc = -ENODEV;
+		} else if (!mem->bar1_phys) {
+			mem->bar1_cookie = cookie;
+			mem->bar1_phys = phys;
+			cookie = 0;
+		}
+		mutex_unlock(&mem->bar1_lock);
+		mutex_unlock(&nv_rs_kms_lock);
 	}
-	epoch = READ_ONCE(dev->bar1_revoke_epoch);
-	rc = nv_rs_modeset_bar1_map(dev->gpu_id, mem->vram_offset, mem->size, &phys, &cookie);
-	if (rc == 0 && (!phys || !cookie))
-		rc = -ENOMEM;
-	if (rc) {
-		if (cookie)
-			nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
-		kms_fail(0, "vidmem 0x%llx at 0x%llx: no BAR1 mapping (rc %d)",
-			 mem->size, mem->vram_offset, rc);
-		goto out;
-	}
-	/* kms_revoke_dyn_bar1 bumps the epoch under nv_rs_kms_lock before it picks the
-	 * cookies to revoke; a map published after that would be missed. */
-	mutex_lock(&nv_rs_kms_lock);
-	if (dev->bar1_revoke_epoch == epoch) {
-		mem->bar1_cookie = cookie;
-		mem->bar1_phys = phys;
-		cookie = 0;
-	} else {
-		rc = -ENODEV;
-	}
-	mutex_unlock(&nv_rs_kms_lock);
 	if (cookie)
 		nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
-out:
-	mutex_unlock(&mem->bar1_lock);
 	return rc;
 }
 
@@ -8116,14 +8122,6 @@ static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commi
 	*out_point_in = ((src_y & 0xffffU) << 16) | (src_x & 0xffffU);
 	*out_crop_wh = ((src_h & 0x7fffU) << 16) | (src_w & 0x7fffU);
 	return 0;
-}
-
-/* is_vidmem of an import starts as what userspace asked for: only a video memory address that RM or the allocator
- * returned may be scanned out. Offset 0 is such an address, fbdev's buffer gets it on GB203 and GB206. */
-static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem)
-{
-	return mem && mem->is_vidmem &&
-	       !container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid;
 }
 
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
