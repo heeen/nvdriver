@@ -140,8 +140,14 @@ directory and keep `%c` in the filename. A forked child reads its own
 settings on its first captured call. The shim opens and closes the regular
 file for each record, refuses final symlinks and checks device and inode
 on reopen. Avoid replacing or rotating files during capture. A shared
-path needs `flock`; lock failures can drop records. `capture_stock.sh run`
-requires a literal path and refuses `%` in `NV_CAPTURE_ROOT`.
+path needs `flock`; lock failures can drop records. If an append fails, the
+shim rolls back its own bytes under the exclusive lock when the size still
+matches. If a partial write cannot be undone or close fails, that process
+stops appending. Check the last line before reusing the file. With
+`NV_CAPTURE_OUT` unset or set to `/dev/stderr`, the shim skips writes after
+stderr changes device or inode and never truncates stderr. A forked child
+drops the active descriptor without waiting for the parent's record write.
+`capture_stock.sh run` requires a literal path and refuses `%` in `NV_CAPTURE_ROOT`.
 
 Run this preparation block before any driver swap, whichever capture workflow
 you choose.  It validates the private directory, compiles the shim, validates

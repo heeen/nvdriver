@@ -1315,6 +1315,96 @@ int main(void) {
             return subprocess.run([str(probe_bin)], cwd=td, env=dict(os.environ, NV_CAPTURE_OUT=f"{td}/{out}"),
                                   capture_output=True, text=True, timeout=30)
 
+    def test_stderr_redirect_does_not_redirect_capture(self) -> None:
+        result = self._run_probe(r"""
+int main(void) {
+    unsetenv("NV_CAPTURE_OUT");
+    if (!freopen("first", "w", stderr)) return 1;
+    configure_capture();
+    int fd = open_record();
+    if (fd < 0 || close(fd)) return 2;
+    if (!freopen("second", "w", stderr)) return 3;
+    return open_record() >= 0;
+}
+""", "unused")
+        self.assertEqual(result.returncode, 0)
+
+    def test_a_partial_append_is_removed_before_the_next_record(self) -> None:
+        body = r"""
+#include <signal.h>
+#include <sys/resource.h>
+static int refuse_rollback;
+int ftruncate(int fd, off_t length) {
+    if (refuse_rollback) { errno = EIO; return -1; }
+    return syscall(SYS_ftruncate, fd, length);
+}
+static int fail_ioctl(int fd, unsigned long req, ...) { errno = EPERM; return -1; }
+ssize_t readlink(const char *p, char *b, size_t n) { memcpy(b, "/dev/nvidiactl", 14); return 14; }
+int main(void) {
+    unsigned char arg[32] = {0};
+    struct rlimit old;
+    struct stat st;
+    signal(SIGXFSZ, SIG_IGN);
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = fail_ioctl;
+    if (getrlimit(RLIMIT_FSIZE, &old)) return 1;
+    if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM || stat(capture_path, &st)) return 2;
+    off_t size = st.st_size;
+    refuse_rollback = strstr(capture_path, "fail-truncate.jsonl") != NULL;
+    if (!size || setrlimit(RLIMIT_FSIZE, &(struct rlimit){size + 32, old.rlim_max})) return 3;
+    for (int i = 0; i < 2; i++) {
+        if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) return 4;
+        if (stat(capture_path, &st) || st.st_size != size + 32 * refuse_rollback) return 5;
+    }
+    if (setrlimit(RLIMIT_FSIZE, &old)) return 6;
+    if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) return 7;
+    if (refuse_rollback) return stat(capture_path, &st) || st.st_size != size + 32;
+    FILE *f = fopen(capture_path, "r");
+    if (!f) return 8;
+    char line[2048];
+    while (fgets(line, sizeof line, f)) fputs(line, stdout);
+    return fclose(f);
+}
+"""
+        result = self._run_probe(body, "fail-truncate.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("capture write failed"), 1)
+        result = self._run_probe(body, "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("capture write failed"), 1)
+        self.assertEqual([json.loads(line)["rc"] for line in result.stdout.splitlines()], [-1, -1])
+
+    def test_fork_during_a_stalled_record_drops_only_the_capture_fd(self) -> None:
+        result = self._run_probe(r"""
+#include <sys/wait.h>
+static int ready[2], resume[2];
+int flock(int fd, int op) {
+    if (syscall(SYS_flock, fd, op)) return -1;
+    if (write(ready[1], &fd, sizeof fd) != sizeof fd || read(resume[0], &op, 1) != 1) _exit(9);
+    return 0;
+}
+static int fake_ioctl(int fd, unsigned long req, ...) { return 0; }
+ssize_t readlink(const char *p, char *b, size_t n) { memcpy(b, "/dev/nvidiactl", 14); return 14; }
+static void *captured(void *arg) { ioctl(0, 0xc020462aUL, arg); return NULL; }
+int main(void) {
+    unsigned char arg[32] = {0};
+    int fd, status;
+    pthread_t writer;
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = fake_ioctl;
+    alarm(5);
+    if (pipe(ready) || pipe(resume) || pthread_create(&writer, NULL, captured, arg)) return 1;
+    if (read(ready[0], &fd, sizeof fd) != sizeof fd) return 2;
+    pid_t pid = fork();
+    if (!pid) _exit(fcntl(fd, F_GETFD) != -1 || errno != EBADF || fcntl(ready[0], F_GETFD) < 0);
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status) return 3;
+    if (write(resume[1], "x", 1) != 1 || pthread_join(writer, NULL)) return 4;
+    struct stat st;
+    return stat(capture_path, &st) || !st.st_size;
+}
+""", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_record_reopen_refuses_a_replacement_or_symlink(self) -> None:
         result = self._run_probe(r"""
 int main(void) {
