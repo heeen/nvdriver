@@ -40,13 +40,17 @@ secure_capture_file() { # restrict an existing capture artifact without changing
         exit 2
     fi
     [ -e "$1" ] || return 0
+    [ -f "$1" ] || { echo "not a regular capture file '$1'" >&2; exit 2; }
     chmod 600 "$1" || { echo "cannot secure capture file '$1'" >&2; exit 2; }
 }
 
-private_capture_file() { # create/truncate one capture artifact and restrict its mode
-    secure_capture_file "$1"
-    : > "$1" || { echo "cannot create capture file '$1'" >&2; exit 2; }
-    secure_capture_file "$1"
+private_capture_file() {
+    # A previous writer may still truncate its open file to roll back a partial record.
+    fresh=$(mktemp "${1%/*}/.capture.XXXXXX") || exit 2
+    if ! mv -fT -- "$fresh" "$1"; then
+        rm -f -- "$fresh"
+        exit 2
+    fi
 }
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time

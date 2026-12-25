@@ -1359,7 +1359,17 @@ int main(void) {
 #include <sys/wait.h>
 static int refuse_rollback;
 int ftruncate(int fd, off_t length) {
-    if (refuse_rollback) { errno = EIO; return -1; }
+    if (refuse_rollback) {
+        pid_t pid = fork();
+        if (!pid) {
+            pthread_once(&out_once, configure_capture);
+            _exit(capture_path[0] != 0);
+        }
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid || status) _exit(15);
+        errno = EIO;
+        return -1;
+    }
     return syscall(SYS_ftruncate, fd, length);
 }
 static int fail_ioctl(int fd, unsigned long req, ...) { errno = EPERM; return -1; }
@@ -1398,8 +1408,11 @@ int main(void) {
             }
             int status;
             if (pid < 0 || waitpid(pid, &status, 0) != pid || status) return 12 + own;
+            if (own == 1) {
+                printf("%ld\n", (long)pid);
+                snprintf(capture_path, sizeof capture_path, "child-%ld.jsonl", (long)pid);
+            }
         }
-        return 0;
     }
     FILE *f = fopen(capture_path, "r");
     if (!f) return 8;
@@ -1411,6 +1424,9 @@ int main(void) {
         result = self._run_probe(body, "fail-truncate.jsonl")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr.count("capture write failed"), 1)
+        pid, line = result.stdout.splitlines()
+        child = json.loads(line)
+        self.assertEqual((child["tid"], child["seq"], child["rc"]), (int(pid), 0, -1))
         result = self._run_probe(body, "out.jsonl")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr.count("capture write failed"), 1)

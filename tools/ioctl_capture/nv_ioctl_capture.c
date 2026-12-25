@@ -450,11 +450,11 @@ int ioctl(int fd, unsigned long req, ...) {
         // One active writer per process. Other threads have the same wait bound as other processes.
         int locked = -1, wait_ms = lock_timed_out ? 0 : FILE_LOCK_WAIT_MS;
         for (;;) {
-            if (record_incomplete && have_file) {
-                pthread_mutex_unlock(&lock);
-                goto done;
-            }
             if (active_fd < 0) {
+                if (record_incomplete && have_file) {
+                    pthread_mutex_unlock(&lock);
+                    goto done;
+                }
                 active_fd = open_record();
                 if (active_fd < 0) {
                     pthread_mutex_unlock(&lock);
@@ -465,6 +465,8 @@ int ioctl(int fd, unsigned long req, ...) {
                 int why = errno;
                 pthread_mutex_lock(&lock);
                 if (!locked || (per_process && why != EWOULDBLOCK && why != EINTR)) {
+                    // A child forked during the write cannot see whether rollback succeeds.
+                    record_incomplete = 1;
                     lock_timed_out = 0;
                     break;
                 }

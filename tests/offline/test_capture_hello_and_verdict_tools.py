@@ -156,14 +156,17 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
                 artifact = tmp_root / f"captures/sub/ok_case.{suffix}"
                 artifact.write_text("old private data\n")
                 artifact.chmod(0o644)
-            ok = subprocess.run(
-                ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
-                env=capture_env(),
-                capture_output=True,
-                text=True,
-            )
+            # A previous writer can still roll back a short write on its open descriptor.
+            with (tmp_root / "captures/sub/ok_case.jsonl").open("r+b") as previous:
+                ok = subprocess.run(
+                    ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],
+                    env=capture_env(),
+                    capture_output=True,
+                    text=True,
+                )
+                previous.truncate(8)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-            self.assertTrue((tmp_root / "captures/sub/ok_case.jsonl").is_file())
+            self.assertEqual((tmp_root / "captures/sub/ok_case.jsonl").read_bytes(), b"")
             self.assertEqual((tmp_root / "captures/sub/ok_case.stdout").read_text(), "hi\n")
             self.assertEqual(
                 (tmp_root / "captures/sub/ok_case.verdict").read_text(),

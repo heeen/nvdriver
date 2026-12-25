@@ -116,9 +116,11 @@ legacy entries are not matched exactly as stored.
 ## Protect raw captures
 
 Raw JSONL files contain unmasked RM payloads and machine-specific identifiers,
-including the GPU UUID.  `capture_stock.sh run` now applies `umask 077` and
-creates or truncates its raw JSONL, stdout, and stderr artifacts with mode
-`0600`; this also tightens the mode of existing files.  `NV_CAPTURE_ROOT`
+including the GPU UUID.  `capture_stock.sh run` applies `umask 077`, tightens
+existing files to `0600` and starts each artifact on a fresh inode after
+preflight. A rollback on an old descriptor cannot truncate the new capture.
+Stop previous writers before reusing a name: concurrent launches can still
+open each other's paths or overwrite the verdict.  `NV_CAPTURE_ROOT`
 lets one invocation use a private artifact root.  The preload library is
 always compiled into a unique mode-`0700` run directory under this checkout's
 trusted `captures/.build` tree and removed after the capture; it is never built
@@ -143,9 +145,11 @@ on reopen. Avoid replacing or rotating files during capture. A shared
 path needs `flock`; lock failures can drop records. If an append fails, the
 shim rolls back its own bytes under the exclusive lock when the size still
 matches. If a partial write cannot be undone or close fails, that process
-stops appending. Its forked children can resume only with a `%p` path
-that opens a different file. Other processes can still append after a
-damaged record. Stop all writers and validate every JSONL record before
+stops appending. A child forked during the write or after such a failure
+can resume only with a `%p` path that opens a different file, even if the
+parent later finishes the write successfully. Earlier children and other
+processes can still append after a damaged record. Stop all writers and
+validate every JSONL record before
 reusing a shared capture. With
 `NV_CAPTURE_OUT` unset or set to `/dev/stderr`, the shim skips writes after
 stderr changes device or inode and never truncates stderr. A forked child
