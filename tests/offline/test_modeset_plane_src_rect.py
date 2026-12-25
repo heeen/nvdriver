@@ -391,7 +391,7 @@ int main(void) {
     struct drm_crtc crtc = { 0 };
     struct drm_crtc_state cs = { 0 };
     struct nv_rs_drm_fb fb = {
-        .base = { 3840, 1080, { 3840U * 4U } },
+        .base = { .width = 3840, .height = 1080, .pitches = { 3840U * 4U } },
         .has_unscannable_import = false,
     };
     struct nv_rs_kms_device kms = { 0 };
