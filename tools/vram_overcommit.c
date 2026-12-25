@@ -3,9 +3,11 @@
  * tools/vram_overcommit.py runs it in the scenarios that matter for eviction.
  *
  *   cc -O2 -Wall -Wextra tools/vram_overcommit.c -o vram_overcommit -lcuda -lvulkan -lEGL -lOpenGL
- *   vram_overcommit cuda|vk|gl [-c CHUNK_MIB] [-l LIMIT_MIB] [-s SEED] [-w]
+ *   vram_overcommit cuda|vk|gl [-c CHUNK_MIB] [-l LIMIT_MIB] [-s SEED] [-u UUID_HEX] [-w]
  *
- * -l: at least 2 MiB. If omitted, stop at one and a half times the card's memory to avoid filling RAM.
+ * -l: test data in MiB (at least 2), excluding one extra scratch chunk. Defaults to 1.5 times the
+ *     card's memory. This does not account for available system RAM: spilling can exhaust it.
+ * -u: require this device UUID (32 lowercase hex digits) before allocating buffers.
  * -w: wait for a line on stdin after the fill, and for another one after the check, before the memory goes.
  * Prints one JSON line after the fill and one after the check.
  * Exit status: 0 good (being refused memory is a result, not an error), 1 wrong contents, 2 any other failure.
@@ -44,6 +46,16 @@ enum dir { UPLOAD, DOWNLOAD, LOCAL };
 
 static struct chunk chunks[MAX_CHUNKS], scratch;
 static uint8_t *staging; /* pinned, one chunk */
+static const char *target_uuid;
+
+static void check_uuid(const unsigned char *uuid)
+{
+    char hex[33];
+    for (int i = 0; i < 16; ++i)
+        snprintf(hex + 2 * i, 3, "%02x", uuid[i]);
+    if (strcmp(hex, target_uuid))
+        DIE("GPU mismatch: expected %s, got %s", target_uuid, hex);
+}
 
 struct backend {
     uint64_t (*init)(uint64_t chunk);           /* returns the size of video memory as the API reports it */
@@ -58,6 +70,11 @@ static uint64_t cu_init(uint64_t chunk)
     size_t total;
     CU(cuInit(0));
     CU(cuDeviceGet(&dev, 0));
+    if (target_uuid) {
+        CUuuid uuid;
+        CU(cuDeviceGetUuid(&uuid, dev));
+        check_uuid((const unsigned char *)uuid.bytes);
+    }
     CU(cuDeviceTotalMem(&total, dev));
 #if CUDA_VERSION >= 13000
     CU(cuCtxCreate(&ctx, NULL, CU_CTX_SCHED_BLOCKING_SYNC, dev));
@@ -154,6 +171,12 @@ static uint64_t vk_init(uint64_t chunk)
     }
     if (!phys)
         DIE("no NVIDIA Vulkan device");
+    if (target_uuid) {
+        VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+        vkGetPhysicalDeviceProperties2(phys, &props);
+        check_uuid(id.deviceUUID);
+    }
     vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
 
     /* queue family 0 of the NVIDIA driver does graphics, compute and transfer */
@@ -249,6 +272,19 @@ static uint64_t gl_init(uint64_t chunk)
     EGLContext ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attrs);
     if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
         DIE("no OpenGL 4.5 context: %#x", eglGetError());
+    if (target_uuid) {
+        PFNGLGETUNSIGNEDBYTEI_VEXTPROC get_uuid =
+            (PFNGLGETUNSIGNEDBYTEI_VEXTPROC)eglGetProcAddress("glGetUnsignedBytei_vEXT");
+        GLint count = 0;
+        GLubyte uuid[16] = {0};
+        glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &count);
+        gl_check("GL_NUM_DEVICE_UUIDS_EXT");
+        if (!get_uuid || count != 1)
+            DIE("cannot identify a single OpenGL GPU");
+        get_uuid(GL_DEVICE_UUID_EXT, 0, uuid);
+        gl_check("GL_DEVICE_UUID_EXT");
+        check_uuid(uuid);
+    }
 
     const GLbitfield map = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
     glCreateBuffers(1, &staging_gl);
@@ -312,13 +348,14 @@ int main(int argc, char **argv)
     const char *api = argc > 1 ? argv[1] : "";
     const struct backend *b = !strcmp(api, "cuda") ? &cuda : !strcmp(api, "vk") ? &vulkan : &opengl;
     if (b == &opengl && strcmp(api, "gl"))
-        DIE("usage: %s cuda|vk|gl [-c CHUNK_MIB] [-l LIMIT_MIB] [-s SEED] [-w]", argv[0]);
+        DIE("usage: %s cuda|vk|gl [-c CHUNK_MIB] [-l LIMIT_MIB] [-s SEED] [-u UUID_HEX] [-w]", argv[0]);
     optind = 2;
-    while ((o = getopt(argc, argv, "c:l:s:w")) != -1)
+    while ((o = getopt(argc, argv, "c:l:s:u:w")) != -1)
         switch (o) {
         case 'c': chunk = arg_mib(optarg); break;
         case 'l': limit = arg_mib(optarg); break;
         case 's': seed = strtoull(optarg, NULL, 0); break;
+        case 'u': target_uuid = optarg; break;
         case 'w': wait = true; break;
         default: return 2;
         }

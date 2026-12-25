@@ -9,12 +9,14 @@ card's memory for a few seconds: other programs, the desktop included, may be re
 Scenarios: one program alone (cuda, vk, gl), two programs that want 60 % each (cuda+cuda, cuda+vk, vk+cuda, vk+gl,
 gl+vk), and with --beside a program that holds 60 % (or --hold) while CMD (a game, llama.cpp) runs. A program alone asks for one
 and a half times the card's memory. NVIDIA's OpenGL library is never refused: it places what does not fit in system
-memory itself, seen as slow chunks.
+memory itself, seen as slow chunks. Spilling can exhaust system RAM. Each helper also needs a 64 MiB scratch
+allocation on the GPU before it can fill test chunks. Use a single NVIDIA GPU; all backends must match its UUID.
 """
 import argparse
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,12 +33,14 @@ def output(*cmd):
 
 
 def environment():
-    # shortcut: one NVIDIA GPU only. CUDA, Vulkan and EGL each choose theirs, match them by UUID to test on more.
-    if len(output("nvidia-smi", "-L").splitlines()) != 1:
-        sys.exit("this test needs a machine with exactly one NVIDIA GPU")
-    row = output("nvidia-smi", "-i", "0", f"--query-gpu={','.join(SMI)}", "--format=csv,noheader,nounits")
-    env = dict(zip(SMI, (v.strip() for v in row.split(","))))
-    bar1 = output("nvidia-smi", "-i", "0", "-q", "-d", "MEMORY").split("BAR1 Memory Usage", 1)[1]
+    match = re.fullmatch(r"GPU \d+: .* \(UUID: (GPU-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\)",
+                         output("nvidia-smi", "-L").strip(), re.I | re.ASCII)
+    if not match or match[1][4:] == "00000000-0000-0000-0000-000000000000":
+        sys.exit("this test needs exactly one NVIDIA GPU with a UUID")
+    gpu = match[1]
+    row = output("nvidia-smi", "-i", gpu, f"--query-gpu={','.join(SMI)}", "--format=csv,noheader,nounits")
+    env = dict(zip(SMI, (v.strip() for v in row.split(","))), uuid=gpu)
+    bar1 = output("nvidia-smi", "-i", gpu, "-q", "-d", "MEMORY").split("BAR1 Memory Usage", 1)[1]
     env["bar1_total"] = bar1.split("Total", 1)[1].splitlines()[0].strip(" :")
     env["module"] = pathlib.Path("/proc/driver/nvidia/version").read_text().splitlines()[0]
     env["kernel"] = os.uname().release
@@ -46,8 +50,10 @@ def environment():
 class Program:
     """One vram_overcommit process: filled on return, checked by check(), its memory freed by finish()."""
 
-    def __init__(self, binary, api, seed, limit=None):
-        cmd = [binary, api, "-w", "-s", str(seed)] + (["-l", str(limit)] if limit is not None else [])
+    def __init__(self, binary, api, seed, limit, gpu):
+        cmd = [binary, api, "-w", "-s", str(seed), "-u", gpu[4:].lower().replace("-", "")]
+        if limit is not None:
+            cmd += ["-l", str(limit)]
         self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             self.result = self.line()
@@ -89,13 +95,13 @@ class Program:
         self.process.wait(TIMEOUT)
 
 
-def together(binary, apis, limit=None, beside=None):
+def together(binary, apis, limit=None, beside=None, *, gpu):
     """Fills one program after the other, then checks them all while all hold their memory."""
     programs = []
     result = {}
     try:
         for seed, api in enumerate(apis, 1):
-            programs.append(Program(binary, api, seed, limit))
+            programs.append(Program(binary, api, seed, limit, gpu))
         if beside:
             result["beside"] = {"command": beside, "exit": subprocess.run(beside, shell=True, stdout=sys.stderr).returncode}
         for p in programs:
@@ -115,7 +121,7 @@ def main():
     parser.add_argument("--out", type=pathlib.Path, help="also write the results as JSON to this file")
     parser.add_argument("--only", help="run the scenario with this name")
     parser.add_argument("--beside", help="shell command to run while another program holds 60 %% of video memory")
-    parser.add_argument("--hold", type=int, help="MiB that the program next to --beside holds")
+    parser.add_argument("--hold", type=int, help="test chunk limit in MiB for --beside, plus 64 MiB of scratch")
     args = parser.parse_args()
     if args.hold is not None and not 2 <= args.hold <= 1 << 30:
         parser.error("--hold must be between 2 and 1073741824 MiB")
@@ -138,7 +144,7 @@ def main():
         binary = f"{tmp}/vram_overcommit"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", SOURCE, "-o", binary, "-lcuda", "-lvulkan", "-lEGL", "-lOpenGL"], check=True)
         for name, scenario in scenarios.items():
-            r = results[name] = together(binary, *scenario)
+            r = results[name] = together(binary, *scenario, gpu=results["environment"]["uuid"])
             failed |= "error" in r or any(p["exit"] for p in r["programs"]) or r.get("beside", {}).get("exit", 0) != 0
             print(name, json.dumps(r), flush=True)
     if args.out:
