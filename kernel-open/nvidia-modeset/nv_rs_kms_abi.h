@@ -155,8 +155,9 @@ struct nv_rs_modeset_dma_buf {
 struct sg_table;
 struct device;
 
-/* The host backing of a scanout sysmem entry that a retained session still holds when the modeset
- * module unloads: its pages, the RM page pin and the DMA mapping the firmware may still read through.
+/* The backing of a scanout entry that a retained session still holds when the modeset module unloads:
+ * for sysmem its pages, the RM page pin and the DMA mapping the firmware may still read through, for
+ * video memory the token of its allocation.
  * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
  * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
  * Must match modeset_iface_exports.c. */
@@ -170,6 +171,7 @@ struct nv_rs_modeset_sysmem_park {
 	struct sg_table *sgt;
 	struct device *dma_dev;
 	void *owner;
+	u64 vram_token;
 };
 
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
@@ -268,7 +270,8 @@ struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+/* err: 0, or -ENODEV when the wait ended because its GPU went away. */
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
 
 bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss);
 int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
@@ -370,7 +373,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      7U
+#define NV_RS_KMS_ABI_VERSION      8U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

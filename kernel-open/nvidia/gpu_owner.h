@@ -41,6 +41,8 @@ unsigned int nv_rs_gpu_owner_waiters(struct nv_rs_gpu_owner *);
 /* Opt-in persistent runtime bring-up lifecycle (`runtime_engines=1`). */
 bool nv_rs_runtime_engines(void);
 bool nv_rs_pascal_cold_post_unverified(void);
+bool nv_rs_gp100_cold_post(void);
+unsigned int nv_rs_gp100_cold_fb(void);
 /* Policy only; callers still require the exact target/profile/hash admission. */
 bool nv_rs_preserve_tu106_bar1(void);
 /* Owned immutable CPU bytes, 1..64 MiB, process context only. Output is
@@ -108,6 +110,8 @@ u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
 u32 nv_rs_v100_p0_volt_uv(void);
 bool nv_rs_v100_pmu_volt(void);
+bool nv_rs_v100_fan_control(void);
+void nv_rs_fan_start_log(u32 gpu_id, u32 step, u32 status, bool open_fails);
 bool nv_rs_v100_pmu_power(void);
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c);
 u32 nv_rs_force_pcie_gen(void);
