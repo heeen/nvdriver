@@ -103,7 +103,11 @@ def together(binary, apis, limit=None, beside=None, *, gpu):
         for seed, api in enumerate(apis, 1):
             programs.append(Program(binary, api, seed, limit, gpu))
         if beside:
-            result["beside"] = {"command": beside, "exit": subprocess.run(beside, shell=True, stdout=sys.stderr).returncode}
+            if not programs[0].result["held_mib"]:
+                result["error"] = "skipped --beside: no test chunks held"
+            else:
+                status = subprocess.run(beside, shell=True, stdout=sys.stderr).returncode
+                result["beside"] = {"command": beside, "exit": status}
         for p in programs:
             p.check()
         result["programs"] = [p.finish() for p in programs]

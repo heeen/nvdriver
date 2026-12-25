@@ -43,6 +43,16 @@ class VramOvercommit(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 env.assert_not_called()
 
+    def test_scratch_only_skips_companion_and_keeps_refusal(self):
+        with patch.object(runner, "Program") as program, patch.object(subprocess, "run") as run:
+            helper = program.return_value
+            helper.result = {"held_mib": 0, "refused": 2}
+            helper.finish.return_value = {**helper.result, "exit": 0}
+            result = runner.together("helper", ["cuda"], 2, "exit 7", gpu=self.gpu)
+            run.assert_not_called()
+            self.assertIn("no test chunks", result["error"])
+            self.assertEqual(result["programs"][0]["refused"], 2)
+
     def test_failed_check_keeps_both_results(self):
         with patch.object(runner, "Program") as program, patch.object(subprocess, "run") as run:
             helper = program.return_value
