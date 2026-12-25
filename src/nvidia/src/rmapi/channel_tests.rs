@@ -669,7 +669,9 @@ impl OsMemory for TestOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
     fn map_video(&mut self, _: u32, offset: u64, length: u64, _: i32) -> Result<u64, NvStatus> {
         self.video_maps.push((offset, length));
         Ok(0xd000_0000 + offset)
@@ -5727,14 +5729,15 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
 }
 
 #[test]
-fn gp10x_video_classes_are_reported_but_allocation_is_unsupported() {
-    // Chip, PCI device and number of encoders.
-    for (boot0, pci, encoders) in [
-        (0x1320_00a1, 0x1b06_10de, 2),
-        (0x1340_00a1, 0x1bb3_10de, 2),
-        (0x1360_00a1, 0x1c03_10de, 1),
-        (0x1370_00a1, 0x1c82_10de, 1),
-        (0x1380_00a1, 0x1d01_10de, 0),
+fn pascal_video_classes_are_reported_but_allocation_is_unsupported() {
+    // Chip, PCI device and the numbers of decoders and encoders with the GP100 and the GP10x classes.
+    for (boot0, pci, gp100, gp10x) in [
+        (0x1300_00a1, 0x15f8_10de, [1, 3], [0, 0]),
+        (0x1320_00a1, 0x1b06_10de, [0, 0], [1, 2]),
+        (0x1340_00a1, 0x1bb3_10de, [0, 0], [1, 2]),
+        (0x1360_00a1, 0x1c03_10de, [0, 0], [1, 1]),
+        (0x1370_00a1, 0x1c82_10de, [0, 0], [1, 1]),
+        (0x1380_00a1, 0x1d01_10de, [0, 0], [1, 0]),
     ] {
         let mut world = World::bare();
         let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
@@ -5762,8 +5765,10 @@ fn gp10x_video_classes_are_reported_but_allocation_is_unsupported() {
         world.engine.take();
         let handle = 0x5c00_0050;
         for (class, instances) in [
-            (channel::CLASS_NVDEC_GP104, 1),
-            (channel::CLASS_NVENC_GP104, encoders),
+            (channel::CLASS_NVDEC_GP100, gp100[0]),
+            (channel::CLASS_NVENC_GP100, gp100[1]),
+            (channel::CLASS_NVDEC_GP104, gp10x[0]),
+            (channel::CLASS_NVENC_GP104, gp10x[1]),
             // The Volta classes belong to GV100 only.
             (channel::CLASS_NVDEC, 0),
             (channel::CLASS_NVENC, 0),
@@ -5836,8 +5841,18 @@ fn gm107_video_classes_are_reported_but_allocation_is_unsupported() {
 
 #[test]
 fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
+    let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
+    group_refuses_one_channel_more_than(63, gp100, channel::CLASS_CHANNEL_PASCAL);
+}
+
+#[test]
+fn maxwell_group_refuses_the_thirty_third_channel_before_touching_the_engine() {
+    let gm107 = GpuFacts::new(0x1170_00a2, 0x13bd_10de, 0x0000_10de, 0xa2);
+    group_refuses_one_channel_more_than(32, gm107, channel::CLASS_CHANNEL_MAXWELL);
+}
+
+fn group_refuses_one_channel_more_than(limit: u32, mut facts: GpuFacts, class: u32) {
     let mut world = World::bare();
-    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x0000_10de, 0xa1);
     facts.video = v100().facts.unwrap().video;
     world.node.gpus.set_facts(GPU, facts).unwrap();
     world.populate(world.client);
@@ -5846,29 +5861,17 @@ fn pascal_group_refuses_the_sixty_fourth_channel_before_touching_the_engine() {
     params.userd = 0;
     params.userd_offset = 0;
     let params = params.bytes();
-    for index in 0..63 {
-        assert_eq!(
-            world
-                .alloc(TSG, CH0 + index, channel::CLASS_CHANNEL_PASCAL, &params)
-                .0,
-            0
-        );
+    for index in 0..limit {
+        assert_eq!(world.alloc(TSG, CH0 + index, class, &params).0, 0);
     }
     world.engine.take();
     assert_eq!(
-        world
-            .alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params)
-            .0,
+        world.alloc(TSG, CH0 + limit, class, &params).0,
         status::INSUFFICIENT_RESOURCES.0
     );
     assert!(world.engine.take().is_empty());
     assert_eq!(world.free(CH0), 0);
-    assert_eq!(
-        world
-            .alloc(TSG, CH0 + 63, channel::CLASS_CHANNEL_PASCAL, &params)
-            .0,
-        0
-    );
+    assert_eq!(world.alloc(TSG, CH0 + limit, class, &params).0, 0);
 }
 
 #[test]
@@ -9128,7 +9131,10 @@ fn promote_context(world: &mut World) {
     assert_eq!(result, status::OK);
 }
 
-/// Fault recovery of the group of `CH0`.
+/// INFO of a write to an address without a PDE, by GPC client T1_0 (`NV_PFAULT_*` of GP100).
+const WRITE_FAULT_INFO: u32 = 0x0001_0100;
+
+/// Recovery from an MMU fault of the group of `CH0`.
 fn recover(world: &mut World) {
     let faulted = record(world, CH0);
     let recovered = world.node.classes.channels.rc_recover_by_instance(
@@ -9140,6 +9146,8 @@ fn recover(world: &mut World) {
         1,
     );
     assert!(recovered.is_some());
+    let channels = &mut world.node.classes.channels;
+    channels.keep_mmu_fault(faulted.gpu, faulted.instance.address, WRITE_FAULT_INFO);
 }
 
 /// The logged engine steps that start or stop a channel, without the runlist image.
@@ -10357,8 +10365,10 @@ fn an_mmu_fault_is_reported_to_the_debugger_of_its_context_only() {
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
 
     recover(&mut world);
-    let [info, valid, same] = mmu_fault_of(&mut world, SESSION);
-    assert!(valid == 1 && info != 0 && info == same);
+    assert_eq!(
+        mmu_fault_of(&mut world, SESSION),
+        [WRITE_FAULT_INFO, 1, WRITE_FAULT_INFO]
+    );
     (world.client, world.who.owner) = first;
     assert_eq!(mmu_fault_of(&mut world, SESSION), [0; 3]);
 

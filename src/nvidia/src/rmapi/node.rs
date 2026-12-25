@@ -2274,7 +2274,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let pte_adjust = eff_offset & 0xfff;
         let mem_off_aligned = eff_offset & !0xfff;
-        let Some(mem) = self
+        let Some(mut mem) = self
             .classes
             .memory
             .find(client, mem_h)
@@ -2282,7 +2282,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         else {
             return status::INVALID_OBJECT_HANDLE;
         };
-        let (phys_gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
+        let (phys_gpu, size) = (mem.gpu, mem.size);
         // Mapping target: the GPU of the virtual (DMA) object; backing pins remain on `phys_gpu`.
         let gpu = dma_gpu.unwrap_or(phys_gpu);
         self.server.record_client_gpu(client, gpu);
@@ -2290,7 +2290,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if space_dir_gpu != 0 && space_dir_gpu != gpu {
             return status::INVALID_ARGUMENT;
         }
-        if matches!(backing, Backing::Video { .. }) && gpu != phys_gpu {
+        if matches!(mem.backing, Backing::Video { .. }) && gpu != phys_gpu {
             return status::NOT_SUPPORTED;
         }
         let Some(avail) = size.checked_sub(eff_offset) else {
@@ -2321,7 +2321,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        if let Err(st) = memory::dma_map_read_only(&backing, flags) {
+        if let Err(st) = memory::dma_map_read_only(&mem.backing, flags) {
             return st;
         }
         let req_map = if let Some(range) = virt_range {
@@ -2347,6 +2347,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             avail
         };
+        if req_map != 0
+            && gpu == phys_gpu
+            && handle == mem_h
+            && matches!(mem.backing, Backing::System { .. })
+            && let Some(heap) = self.gpus.facts(gpu).and_then(|f| f.video)
+            && let Some(ce) = engine.eviction_engine(gpu)
+            && let Some(local) = self.classes.promote_before_map(os, ce, mem, heap)
+        {
+            mem.backing = local;
+        }
+        let backing = mem.backing;
         let Some(map_len) = req_map.checked_add(pte_adjust) else {
             return status::INVALID_ARGUMENT;
         };
@@ -5446,6 +5457,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             self.handle_pid_control(os, caller, request, params)
         } else {
+            // the only object control whose answer follows the caller's release (`gpu::compute_policy_config`)
+            let userspace_major = if request.cmd == crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY {
+                self.negotiated_major(file_owner)
+            } else {
+                None
+            };
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -5453,9 +5470,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 engine,
                 nested,
             };
-            self.server.control_with_version(
+            bound.classes.control_userspace_major = userspace_major;
+            let result = self.server.control_with_version(
                 caller, request, params, &NoSystem, &mut bound, writes, store, neg_slice,
-            )
+            );
+            bound.classes.control_userspace_major = None;
+            result
         }
     }
 
@@ -5491,6 +5511,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Err(st) => return st,
                 };
                 let mut count = 0usize;
+                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5532,17 +5553,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(n) => n,
                     Err(st) => return st,
                 };
-                let server = &self.server;
-                match self
-                    .classes
-                    .memory
-                    .video_usage(gpu, |client, bytes, share| {
-                        let pid = os.caller_ns_pid(server.client_pid(client).unwrap_or(0));
-                        pi::pid_info_add(params, count, pid, bytes, share);
-                    }) {
-                    Ok(()) => status::OK,
-                    Err(st) => st,
-                }
+                self.classes.memory.video_usage(
+                    gpu,
+                    |client| os.caller_ns_pid(self.server.client_pid(client).unwrap_or(0)),
+                    |pid, bytes, share| pi::pid_info_add(params, count, pid, bytes, share),
+                );
+                status::OK
             }
             _ => status::NOT_SUPPORTED,
         }
@@ -8365,6 +8381,9 @@ mod version_negotiation_tests {
                 self.0.push(None);
                 Some(idx)
             }
+            fn pop_slot(&mut self) {
+                self.0.pop();
+            }
         }
         struct CappedAlloc<const N: usize>;
         impl<const N: usize> RmAlloc for CappedAlloc<N> {
@@ -8885,7 +8904,7 @@ mod version_negotiation_tests {
         fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
             NoOs.reserve_page_tables(gpu, base, size)
         }
-        fn flush_gpu_cache(&mut self, gpu: u32) {
+        fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
             NoOs.flush_gpu_cache(gpu)
         }
         fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
@@ -10004,7 +10023,7 @@ mod version_negotiation_tests {
             fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
                 NoOs.reserve_page_tables(gpu, base, size)
             }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
+            fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
                 NoOs.flush_gpu_cache(gpu)
             }
             fn map_video(
