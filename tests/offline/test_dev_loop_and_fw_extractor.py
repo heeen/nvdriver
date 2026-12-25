@@ -2,6 +2,7 @@
 """Offline tests for development scripts and the GV100 firmware extractor."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import hashlib
 import importlib.util
@@ -18,6 +19,7 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
+HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
 
 
@@ -192,7 +194,9 @@ class TestDevLoopScripts(unittest.TestCase):
                         mutate_between_stage=False, vermagic_map=None,
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
-                        lock_readonly_dir=False, check_lock_mode=False):
+                        lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
+                        selected_bound=False, late_gpu=None):
+        """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -206,6 +210,10 @@ class TestDevLoopScripts(unittest.TestCase):
             tmp_dir.mkdir()
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
+            if other_gpu:
+                (root / "sys/bus/pci/drivers/nvidia_rs" / other_gpu).mkdir(parents=True)
+            if selected_bound:
+                (root / "sys/bus/pci/drivers/nvidia_rs" / bdf).mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)
@@ -309,7 +317,10 @@ class TestDevLoopScripts(unittest.TestCase):
             script = tools / "dev_reload.sh"
             script.write_text(source)
             commands = {
-                "sudo": 'printf "sudo:%s\\n" "$*" >&2\ncase "$1" in\n'
+                "sudo": 'printf "sudo:%s\\n" "$*" >&2\n'
+                'case "$*" in "$TEST_LATE_AT"*) mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_LATE_GPU" ;; esac\n'
+                'case "$1" in\n'
+                'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2; rmdir "${2%/*}/$gpu" ;;\n'
                 'sh) shift; exec /bin/sh "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
@@ -427,7 +438,6 @@ class TestDevLoopScripts(unittest.TestCase):
                 test_path = f"{bin_dir}:{os.defpath}"
             env = dict(os.environ, PATH=test_path, TEST_ROOT=td,
                        TMPDIR=str(tmp_dir),
-                       NV_RS_DEV_RELOAD_LOCK=str(lock_path),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
@@ -444,11 +454,13 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status),
                        TEST_BRIDGE_FAIL=bridge_insmod_fail,
                        TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)),
-                       TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "")
+                       TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "",
+                       TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
+                       TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             try:
                 proc = subprocess.run(
                     ["sh", str(script), "driver.ko", *extra_args],
-                    env=env, capture_output=True, text=True, timeout=5,
+                    env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
                 )
             finally:
                 if lock_readonly_dir:
@@ -889,6 +901,45 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertIn("is a symlink", proc.stderr)
                 self.assertEqual(calls, "")
 
+    def test_dev_reload_looks_for_other_gpus_under_the_lock(self):
+        # Whoever has the lock can still leave another GPU bound, so before the lock the answer says nothing.
+        for options, said in (({"hold_lock": True}, "another dev_reload.sh is already running"),
+                              ({}, "nvidia_rs is also bound to 0000:02:00.0"),
+                              ({"lock_readonly_dir": True}, "nvidia_rs is also bound to 0000:02:00.0")):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(other_gpu="0000:02:00.0", persisted=True, **options)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn(said, proc.stdout + proc.stderr)
+                for action in ("unbind", "sudo:rmmod", "sudo:insmod"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr)
+                self.assertEqual(calls, "")
+
+    def test_dev_reload_unbinds_the_selected_gpu(self):
+        proc, _ = self.exercise_reload(selected_bound=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([line for line in proc.stderr.splitlines() if line.startswith("tee:")],
+                         ["tee:unbind:0000:01:00.0"])
+
+    def test_dev_reload_stops_at_a_gpu_that_was_bound_meanwhile(self):
+        # Bound by hand after the check under the lock: the reload must neither unbind it nor unload its driver.
+        for late_at, unbound, said in (("rmmod nvidia_rs_uvm_bridge", [], "not attempting unbind, rmmod or insmod"),
+                                       ("tee", ["tee:unbind:0000:01:00.0"], "not attempting rmmod or insmod")):
+            for other in ("0000:02:00.0", "0001:01:00.0"):
+                with self.subTest(late_at=late_at, other=other):
+                    proc, calls = self.exercise_reload(
+                        selected_bound=True, late_gpu=(late_at, other), persisted=True,
+                        bridges=("nvidia_rs_uvm_bridge",), loaded_srcversion="OLD", rebuilt_srcversion="OLD")
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIn(f"nvidia_rs is now also bound to {other}; {said}", proc.stderr)
+                    lines = proc.stderr.splitlines()
+                    self.assertEqual([line for line in lines if line.startswith("tee:")], unbound)
+                    self.assertNotIn("sudo:rmmod nvidia_rs", lines)
+                    self.assertFalse([line for line in lines if "insmod" in line and "driver.ko" in line])
+                    # What was taken away so far comes back.
+                    self.assertTrue([line for line in lines if line.startswith("insmod-payload:nvidia_rs_uvm_bridge")])
+                    self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                    self.assertIn("start nvidia-persistenced", calls)
+
     def test_display_load_failure_names_bridge_that_failed_to_load(self):
         proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), display_status=1,
                                        bridge_insmod_fail="nvidia_rs_uvm_bridge")
@@ -1139,7 +1190,7 @@ class TestDevLoopScripts(unittest.TestCase):
                                NV_RS_CAPTURE_BDF="0000:01:00.0",
                                TRIGGER_STATUS=str(trigger_rc))
                     proc = subprocess.run(["sh", str(script), "restore"], env=env,
-                                          capture_output=True, text=True, timeout=5)
+                                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
                     self.assertIn("prepare-memory", proc.stdout)
                     if state is None:
@@ -1281,7 +1332,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(extra_env or {})
             proc = subprocess.run(
                 [bash, str(script), *args],
-                env=env, capture_output=True, text=True, timeout=5,
+                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             return proc, log.read_text() if log.exists() else ""
 
@@ -1389,7 +1440,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
             proc = subprocess.run(
                 [bash, str(script), "--bind"],
-                env=env, capture_output=True, text=True, timeout=5,
+                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             lines = log.read_text().splitlines()
@@ -1478,7 +1529,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
             proc = subprocess.run(["bash", str(script), *args], env=env,
-                                  capture_output=True, text=True, timeout=5)
+                                  capture_output=True, text=True, timeout=HANG_TIMEOUT)
             log = root / "calls"
             return proc, log.read_text().splitlines() if log.exists() else []
 
@@ -1852,5 +1903,71 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
 
 
+# TestDevLoopScripts mostly waits on the one-second polls of the scripts it runs, and each test has its own temporary tree, so its tests run in a thread pool.
+# The slowest are submitted first, so that a free worker always takes the longest one left; a stale list only costs time.
+SLOWEST_FIRST = (
+    "test_staged_module_set_validates_vermagic_and_elf_abi_before_teardown",
+    "test_restores_original_persistence_after_core_load",
+    "test_persistence_needs_live_core_after_passive_check",
+    "test_dev_reload_forwards_live_uvm_sysfs_compat_value",
+    "test_unsafe_replacement_does_not_restart_persistence",
+    "test_core_removal_refusal_restores_removed_bridges",
+    "test_absent_or_inactive_persistence_needs_no_service_change",
+    "test_mid_reload_rebuild_cannot_mix_staged_modules",
+    "test_persistence_start_timeout_stops_reload_without_gpu_probe",
+    "test_settle_failure_restores_persistence_before_reporting_exit_three",
+)
+
+
+class RecordedResult(unittest.TestResult):
+    """One test's outcome calls, kept to be replayed on the run's result from the main thread."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+
+for _name in ("addSuccess", "addError", "addFailure", "addSkip", "addExpectedFailure",
+              "addUnexpectedSuccess", "addSubTest", "addDuration"):
+    setattr(RecordedResult, _name, lambda self, *args, _name=_name: self.calls.append((_name, args)))
+
+
+def run_recorded(test, failfast):
+    recorded = RecordedResult()
+    recorded.failfast = failfast  # a failed subtest then ends its test, as on the run's own result
+    test.run(recorded)
+    return test, recorded.calls
+
+
+class ConcurrentSuite(unittest.TestSuite):
+    """A suite that runs concurrently when it holds only TestDevLoopScripts tests, and as usual otherwise."""
+
+    def run(self, result, debug=False):
+        tests = list(self)
+        if debug or not tests or not all(isinstance(test, TestDevLoopScripts) for test in tests):
+            return super().run(result, debug)
+        rank = {name: i for i, name in enumerate(SLOWEST_FIRST)}
+        tests.sort(key=lambda test: rank.get(test._testMethodName, len(rank)))
+        pool = ThreadPoolExecutor(min(8, 4 * (os.cpu_count() or 1)))
+        try:
+            futures = [pool.submit(run_recorded, test, result.failfast) for test in tests]
+            for future in as_completed(futures):
+                if future.cancelled():
+                    continue
+                test, calls = future.result()
+                result.startTest(test)
+                for name, args in calls:
+                    getattr(result, name)(*args)
+                result.stopTest(test)
+                if result.shouldStop:  # -f after a failure, or -c after Ctrl-C: start no queued test, report the running ones
+                    for queued in futures:
+                        queued.cancel()
+        finally:
+            pool.shutdown(cancel_futures=True)  # an interrupted run starts no further test
+        return result
+
+
 if __name__ == "__main__":
-    unittest.main()
+    loader = unittest.TestLoader()
+    loader.suiteClass = ConcurrentSuite
+    unittest.main(testLoader=loader)

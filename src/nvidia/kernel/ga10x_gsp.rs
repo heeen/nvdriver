@@ -1329,7 +1329,7 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    fn turing(&self) -> bool {
+    pub(crate) fn turing(&self) -> bool {
         fw::is_turing(self.fw_family)
     }
 
