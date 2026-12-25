@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""What programs get when they want more video memory than the card has.
+
+Stock refuses the allocation. Run this on stock for the baseline, then on a driver that spills or evicts. It fills the
+card's memory for a few seconds: other programs, the desktop included, may be refused memory meanwhile.
+
+  vram_overcommit.py [--out FILE] [--only NAME] [--beside CMD [--hold MIB]]
+
+Scenarios: one program alone (cuda, vk, gl), two programs that want 60 % each (cuda+cuda, cuda+vk, vk+cuda, vk+gl,
+gl+vk), and with --beside a program that holds 60 % (or --hold) while CMD (a game, llama.cpp) runs. A program alone asks for one
+and a half times the card's memory. NVIDIA's OpenGL library is never refused: it places what does not fit in system
+memory itself, seen as slow chunks.
+"""
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+
+SOURCE = pathlib.Path(__file__).with_suffix(".c")
+TIMEOUT = 60  # seconds for one step of a program
+SMI = ["name", "driver_version", "memory.total", "memory.reserved", "memory.used", "memory.free", "pcie.link.gen.max",
+       "pcie.link.width.current"]
+
+
+def output(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=20).stdout
+
+
+def environment():
+    # shortcut: one NVIDIA GPU only. CUDA, Vulkan and EGL each choose theirs, match them by UUID to test on more.
+    if len(output("nvidia-smi", "-L").splitlines()) != 1:
+        sys.exit("this test needs a machine with exactly one NVIDIA GPU")
+    row = output("nvidia-smi", "-i", "0", f"--query-gpu={','.join(SMI)}", "--format=csv,noheader,nounits")
+    env = dict(zip(SMI, (v.strip() for v in row.split(","))))
+    bar1 = output("nvidia-smi", "-i", "0", "-q", "-d", "MEMORY").split("BAR1 Memory Usage", 1)[1]
+    env["bar1_total"] = bar1.split("Total", 1)[1].splitlines()[0].strip(" :")
+    env["module"] = pathlib.Path("/proc/driver/nvidia/version").read_text().splitlines()[0]
+    env["kernel"] = os.uname().release
+    return env
+
+
+class Program:
+    """One vram_overcommit process: filled on return, checked by check(), its memory freed by finish()."""
+
+    def __init__(self, binary, api, seed, limit=None):
+        cmd = [binary, api, "-w", "-s", str(seed)] + (["-l", str(limit)] if limit else [])
+        self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.result = self.line()
+        except BaseException:
+            self.stop()
+            raise
+
+    def line(self):
+        # readline has no timeout: killing the program ends it
+        timer = threading.Timer(TIMEOUT, self.process.kill)
+        timer.start()
+        try:
+            text = self.process.stdout.readline()
+        finally:
+            timer.cancel()
+        if not text:
+            raise RuntimeError(f"{self.process.args} ended with {self.process.wait(TIMEOUT)}")
+        return json.loads(text)
+
+    def go_on(self):
+        try:
+            self.process.stdin.write("\n")
+            self.process.stdin.flush()
+        except BrokenPipeError:
+            raise RuntimeError(f"{self.process.args} ended with {self.process.wait(TIMEOUT)}") from None
+
+    def check(self):
+        self.go_on()
+        self.result |= self.line()
+        del self.result["event"]
+
+    def finish(self):
+        self.go_on()
+        self.result["exit"] = self.process.wait(TIMEOUT)
+        return self.result
+
+    def stop(self):
+        self.process.kill()
+        self.process.wait(TIMEOUT)
+
+
+def together(binary, apis, limit=None, beside=None):
+    """Fills one program after the other, then checks them all while all hold their memory."""
+    programs = []
+    try:
+        for seed, api in enumerate(apis, 1):
+            programs.append(Program(binary, api, seed, limit))
+        result = {}
+        if beside:
+            result["beside"] = {"command": beside, "exit": subprocess.run(beside, shell=True, stdout=sys.stderr).returncode}
+        for p in programs:
+            p.check()
+        result["programs"] = [p.finish() for p in programs]
+        return result
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        return {"error": str(e), "programs": [p.result for p in programs]}
+    finally:
+        for p in programs:
+            if p.process.poll() is None:
+                p.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--out", type=pathlib.Path, help="also write the results as JSON to this file")
+    parser.add_argument("--only", help="run the scenario with this name")
+    parser.add_argument("--beside", help="shell command to run while another program holds 60 %% of video memory")
+    parser.add_argument("--hold", type=int, help="MiB that the program next to --beside holds")
+    args = parser.parse_args()
+
+    results = {"environment": environment()}
+    print(json.dumps(results["environment"], indent=1))
+    limit = int(results["environment"]["memory.total"]) * 6 // 10
+    scenarios = {api: ([api],) for api in ("cuda", "vk", "gl")}
+    for pair in ("cuda+cuda", "cuda+vk", "vk+cuda", "vk+gl", "gl+vk"):
+        scenarios[pair] = (pair.split("+"), limit)
+    if args.beside:
+        scenarios["beside"] = (["cuda"], args.hold or limit, args.beside)
+    if args.only:
+        if args.only not in scenarios:
+            parser.error(f"no scenario {args.only}, there are {', '.join(scenarios)}")
+        scenarios = {args.only: scenarios[args.only]}
+
+    failed = False
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = f"{tmp}/vram_overcommit"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", SOURCE, "-o", binary, "-lcuda", "-lvulkan", "-lEGL", "-lOpenGL"], check=True)
+        for name, scenario in scenarios.items():
+            r = results[name] = together(binary, *scenario)
+            failed |= "error" in r or any(p["exit"] for p in r["programs"]) or r.get("beside", {}).get("exit", 0) != 0
+            print(name, json.dumps(r), flush=True)
+    if args.out:
+        args.out.write_text(json.dumps(results, indent=1) + "\n")
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
