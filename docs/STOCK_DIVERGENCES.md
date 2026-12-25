@@ -766,25 +766,28 @@ a new entry starts at SD-26.
 
 ### SD-3: KMS memory gets BAR1 on first CPU use and keeps it until free
 - **Stock:** nvidia-drm maps dumb buffers up front at creation (`nv_drm_dumb_create`: "Always map dumb buffer
-  memory up front", `nvidia-drm-gem-nvkms-memory.c:491-498`); other NVKMS memory is CPU-mapped through `mapMemory`
+  memory up front", 580.178.04 `nvidia-drm-gem-nvkms-memory.c:373-381`); other NVKMS memory is CPU-mapped through `mapMemory`
   when a mapping is requested and unmapped with it.
-- **nvdriver:** dumb buffers as stock, with system memory as the fallback when BAR1 is full; if display cannot reach
-  that either (before C97E), creation fails, as stock's does without a CPU mapping. Other memory takes no BAR1
-  in `kms_alloc_memory` or at import: `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap, vmap or prime fence
-  context. Either mapping stays until the memory is freed.
+- **nvdriver:** a userspace dumb buffer comes from the static BAR1 window (`NV_RS_KMS_ALLOC_STATIC_BAR1`). If that has
+  no room, or the GPU has none, it is any video memory, mapped through the dynamic window at creation, and system
+  memory when that fails; if display cannot reach that either (before C97E), creation fails, as stock's does without a
+  CPU mapping. For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
+  `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap or prime fence context. Every mapping stays until the
+  memory is freed, except that a suspend or a runtime teardown revokes the dynamic ones for good.
 - **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the
-  arena with the greeter's buffers.
+  arena with the greeter's buffers. A static mapping survives a suspend.
 - **Stock's likely reason (guess):** an up-front dumb-buffer map turns mmap failure into creation failure, which
   userspace handles better than a failing mmap.
-- **Suspect it when:** an mmap/vmap of a DRM buffer fails with -ENOMEM (`kms_map_bar1: ... no BAR1 mapping`);
-  arena use grows with buffers that were once CPU-mapped.
+- **Suspect it when:** an mmap of a DRM buffer fails with -ENOMEM (`kms_map_bar1: ... no BAR1 mapping`);
+  arena use grows with buffers that were once CPU-mapped; a program gets SIGBUS on a mapped buffer after a resume.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_map_bar1`), `kernel-open/nvidia-drm/nvidia_rs_drm.c`
-  (`nv_rs_kms_mem_bar1`).
+  (`nv_rs_kms_mem_bar1`, `nv_rs_gem_create_user_dumb`).
 - **Status:** open; planned: unmap with the last CPU mapping.
 
 ### SD-6: block-linear KMS memory carries a kind hint
 - **Stock:** `nvKmsKapiAllocateVideoMemory` (`nvkms-kapi.c:761-837`) sends no PTE kind; RM picks it from the attr bits.
-- **nvdriver:** passes `caps.generic_page_kind` for block-linear allocations.
+- **nvdriver:** passes `caps.generic_page_kind` for block-linear allocations. That kind is not compressible, so a
+  request for compression is not passed on either, and the reply says `compressible` 0 (#2772).
 - **Why:** kept from before the request was aligned with stock; not re-derived.
 - **Suspect it when:** block-linear or compressed surfaces show corruption or fail to allocate.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`, `req_pte_kind`).
@@ -1844,8 +1847,10 @@ a new entry starts at SD-26.
   objects (#1525). Only the DRM device's registered `drm_fbdev_ttm` `drm_fb_helper` client (`nv_rs_is_fbdev_ttm_client`,
   whose damage worker copies from a `vzalloc` shadow buffer via transient `vmap_local`/`vunmap_local` pairs) is tagged
   `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation waits for
-  in-flight blits to drain before `iounmap`, and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when the initial allocation
-  returns `-ENOMEM`, lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or returns unscannable system memory.
+  in-flight blits to drain before `iounmap`, asks for memory in the static BAR1 window only
+  (`NV_RS_KMS_ALLOC_STATIC_BAR1`), and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when that allocation
+  returns `-ENOMEM` (no static window, or it is full), lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or
+  returns unscannable system memory.
   Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
   with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
   system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
@@ -1858,7 +1863,7 @@ a new entry starts at SD-26.
 - **Suspect it when:** a non-`fbdev_ttm` kernel DRM client (e.g. `drm_log`) or a `C97E+` forced-sysmem fallback fails
   `-ENOMEM` above single-segment DMA / `MAX_PAGE_ORDER` contiguous system-memory limits, an importer of a userspace dumb
   buffer receives `-EOPNOTSUPP` on kernel `vmap`, or `drm_fbdev_ttm` falls back to system memory on a small-BAR1 GPU
-  (`bar1_cookie != 0`).
+  (no room in the static window).
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
   `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
   `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
