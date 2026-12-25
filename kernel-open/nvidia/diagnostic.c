@@ -299,3 +299,5 @@ MODULE_VERSION("0.4.0");
 MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES);
 /* The chip families each of them boots (`modinfo -F nv_rs_profile_chips`). */
 MODULE_INFO(nv_rs_profile_chips, NV_RS_PROFILE_CHIPS);
+/* The GB20x FSP/FMC files each of them requests (`modinfo -F nv_rs_profile_gb20x_fw`). */
+MODULE_INFO(nv_rs_profile_gb20x_fw, NV_RS_PROFILE_GB20X_FW);

@@ -378,6 +378,27 @@ fn the_stated_chips_are_the_ones_each_profile_boots() {
     }
 }
 
+/// `modinfo -F nv_rs_profile_gb20x_fw`, by which the desktop scripts look for the GB20x boot files before they stop the
+/// desktop, names the files each profile requests.
+#[test]
+fn the_stated_gb20x_firmware_is_what_each_profile_requests() {
+    let header = include_str!("../../../kernel-open/nvidia/nv-rs-profiles.h");
+    let (_, line) = header.split_once("NV_RS_PROFILE_GB20X_FW \"").unwrap();
+    let stated = line.split('"').next().unwrap();
+    let requested: std::vec::Vec<_> = crate::profile::PROFILES
+        .iter()
+        .map(|p| {
+            let path =
+                |name: &'static [u8]| core::str::from_utf8(name).unwrap().trim_end_matches('\0');
+            let fw = &p.firmware;
+            let names = [path(fw.gsp_bootloader_gb20x), path(fw.gsp_fmc_gb20x)];
+            let sep = if names[0].is_empty() { "" } else { "," };
+            std::format!("{}:{}", p.version, names.join(sep))
+        })
+        .collect();
+    assert_eq!(stated, requested.join(" "));
+}
+
 /// GB20x boots under every profile, with or without GB20x names of its own (the 580 files stand in).
 #[test]
 fn every_profile_boots_gb20x() {

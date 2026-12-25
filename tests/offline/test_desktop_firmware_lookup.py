@@ -71,9 +71,16 @@ class FirmwareLookupTests(unittest.TestCase):
         self.assertTrue(found([NAME], config=""))
 
 
-# what nvidia_rs.ko states (`modinfo -F nv_rs_profile_chips`): the generated header's line, or CORE_CHIPS
-CHIPS = re.search(r'NV_RS_PROFILE_CHIPS "(.*)"', (ROOT / "kernel-open/nvidia/nv-rs-profiles.h").read_text()).group(1)
-MODINFO = 'modinfo() { [ "$*" = "-F nv_rs_profile_chips core.ko" ] && echo "%s"; }; '
+# what nvidia_rs.ko states (`modinfo -F nv_rs_profile_chips`, `nv_rs_profile_gb20x_fw`): the generated header's lines
+HEADER = (ROOT / "kernel-open/nvidia/nv-rs-profiles.h").read_text()
+CHIPS = re.search(r'NV_RS_PROFILE_CHIPS "(.*)"', HEADER).group(1)
+GB20X_FW = re.search(r'NV_RS_PROFILE_GB20X_FW "(.*)"', HEADER).group(1)
+
+
+def modinfo(chips=CHIPS, gb20x_fw=GB20X_FW):
+    """A shell `modinfo` for a core.ko that states CHIPS and GB20X_FW."""
+    return (f'modinfo() {{ case "$*" in "-F nv_rs_profile_chips core.ko") echo "{chips}" ;; '
+            f'"-F nv_rs_profile_gb20x_fw core.ko") echo "{gb20x_fw}" ;; *) return 1 ;; esac; }}; ')
 
 
 class UnknownCompressionTests(unittest.TestCase):
@@ -149,7 +156,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         ucode_620 = ["nvidia/gb202/gsp/bootloader-620.73.04.bin", "nvidia/gb202/gsp/fmc-620.73.04.bin"]
         check = 'nv_rs_boot_ucode_ok 0.0.0-x 0000:01:00.0 {} "$3" "testing" core.ko'
 
-        def run(files, release, root=ROOT):
+        def run(files, release, gb20x_fw=GB20X_FW):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 for relative in files:
@@ -159,8 +166,8 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
                 (work / "pci/0000:01:00.0/device").write_text("0x2b85\n")
                 return subprocess.run(
                     ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
-                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + MODINFO % CHIPS + check.format(release),
-                     "x", str(ROOT / "tools/desktop_release.sh"), tmp, str(root)], capture_output=True, text=True,
+                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + modinfo(gb20x_fw=gb20x_fw) + check.format(release),
+                     "x", str(ROOT / "tools/desktop_release.sh"), tmp, str(ROOT)], capture_output=True, text=True,
                     timeout=10)
 
         self.assertEqual(run(ucode_580, "580.178.04").returncode, 0)
@@ -175,17 +182,14 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         self.assertIn("fmc-620.73.04.bin (missing)", missing.stderr)
         self.assertNotIn("extract_gsp_boot_ucode", missing.stderr)
         self.assertEqual(run(ucode_620, "620.73.04").returncode, 0)
-        # a checkout without the release's profile cannot tell whether the pair is installed: not a pass
-        unnamed = run(ucode_580 + ucode_620, "620.73.04", root="/nonexistent")
-        self.assertNotEqual(unnamed.returncode, 0)
-        self.assertIn("no /nonexistent/src/nvidia/src/profile/v620_73_04.rs to name it", unnamed.stderr)
-        # the generator's input is not needed: the profile that the module was built from names the pair
-        with tempfile.TemporaryDirectory() as checkout:
-            profile = Path(checkout) / "src/nvidia/src/profile/v620_73_04.rs"
-            profile.parent.mkdir(parents=True)
-            profile.write_text((ROOT / "src/nvidia/src/profile/v620_73_04.rs").read_text())
-            self.assertNotEqual(run(ucode_580, "620.73.04", root=checkout).returncode, 0)
-            self.assertEqual(run(ucode_620, "620.73.04", root=checkout).returncode, 0)
+        # the module decides, not the checkout: one that requests 580's pair under 620 does not need 620's
+        self.assertEqual(run(ucode_580, "620.73.04", gb20x_fw="620.73.04:").returncode, 0)
+        self.assertNotEqual(run(ucode_620, "620.73.04", gb20x_fw="620.73.04:").returncode, 0)
+        # a core that does not say, for any release or for this one, is no pass, whatever is installed
+        for stated in ("", "615.71.09: 620.85.02:"):
+            silent = run(ucode_580 + ucode_620, "620.73.04", gb20x_fw=stated)
+            self.assertNotEqual(silent.returncode, 0)
+            self.assertIn("does not state which GB20x firmware it loads under driver release 620.73.04", silent.stderr)
 
     def test_gmcapi_preflight_refuses_a_chip_the_profile_does_not_boot(self):
         """With every firmware file in place, a GMCAPI release still refuses the chips its driver profile does not
@@ -205,7 +209,7 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
                 (work / "pci/0000:01:00.0/device").write_text(device + "\n")
                 return subprocess.run(
                     ["bash", "-c", '. "$1"; export NV_RS_FIRMWARE_DIR="$2/firmware" NV_RS_FW_CLASS_PATH="" '
-                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + MODINFO % chips + check, "x",
+                     'NV_RS_KERNEL_CONFIG="$2/none" NV_RS_PCI_SYSFS="$2/pci"; ' + modinfo(chips) + check, "x",
                      str(ROOT / "tools/desktop_release.sh"), tmp, str(root)], capture_output=True, text=True,
                     timeout=10)
 

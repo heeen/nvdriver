@@ -456,31 +456,31 @@ nv_rs_fw_problem() { # nv_rs_fw_problem KVER RELATIVE... LABEL
     fi
 }
 
-# The GB20x FSP/FMC firmware paths (bootloader, then FMC) a GMCAPI RELEASE boots with, from the driver profile that is
-# compiled into nvidia_rs.ko (Firmware::gsp_bootloader_gb20x / gsp_fmc_gb20x). Prints nothing when the profile names
-# none and boots with 580's; fails when the checkout has no profile that says so.
-nv_rs_gb20x_fw_names() { # nv_rs_gb20x_fw_names REPO_ROOT RELEASE
-    local profile field name names=""
-    profile="$(nv_rs_profile_source "$1" "$2")"
-    for field in gsp_bootloader_gb20x gsp_fmc_gb20x; do
-        name="$(sed -nE "s/^ *${field}: (b\"[^\"]*\"),\$/\1/p" "${profile}" 2>/dev/null)"
-        [ -n "${name}" ] || return 1
-        name="${name#b\"}" name="${name%\"}"
-        names+=" ${name%\\0}"
+# The GB20x FSP/FMC firmware paths (bootloader, then FMC) the nvidia_rs.ko KO requests under a GMCAPI RELEASE: its
+# `nv_rs_profile_gb20x_fw` (MODULE_INFO, "RELEASE:[BOOTLOADER,FMC] ..."). Asked of the module, as
+# nv_rs_check_core_chip does. Prints nothing when it boots with 580's; fails when the module does not say.
+nv_rs_gb20x_fw_names() { # nv_rs_gb20x_fw_names KO RELEASE
+    local entry stated
+    stated="$(modinfo -F nv_rs_profile_gb20x_fw "$1" 2>/dev/null)" || stated=""
+    for entry in ${stated}; do
+        [ "${entry%%:*}" = "$2" ] || continue
+        entry="${entry#*:}"
+        echo "${entry//,/ }"
+        return 0
     done
-    echo ${names}
-}
-nv_rs_profile_source() { # nv_rs_profile_source REPO_ROOT RELEASE
-    echo "$1/src/nvidia/src/profile/v${2//./_}.rs"
+    echo "error: $1 does not state which GB20x firmware it loads under driver release $2" \
+        "(built before nv_rs_profile_gb20x_fw); rebuild it: make modules" >&2
+    return 1
 }
 
 # Checks that PCI_BDF's chip can cold-boot: on a GMCAPI release, that the nvidia_rs.ko KO boots the chip under it at
-# all (nv_rs_check_core_chip; the kernel refuses it at first open otherwise, after the desktop is gone), which always
-# fails; then the boot ucodes it needs: the 580 ones on 580 (the AD10x SEC2 scrubber with the GSP bootloader and
-# booters, the Blackwell GSP-FMC; src/nvidia/kernel/ga10x_gsp.rs), and on a GMCAPI release that names its own GB20x
-# FSP/FMC pair that one, which the kernel loads there instead of 580's. Prints what is missing and how to get it and fails,
-# unless NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next. NV_RS_PCI_SYSFS overrides the PCI device
-# directory (the offline tests).
+# all (nv_rs_check_core_chip; the kernel refuses it at first open otherwise, after the desktop is gone), and for a
+# GB20x that it states its boot files (nv_rs_gb20x_fw_names): both always fail; then the boot ucodes it needs: the 580
+# ones on 580 (the AD10x SEC2 scrubber with the GSP bootloader and booters, the Blackwell GSP-FMC;
+# src/nvidia/kernel/ga10x_gsp.rs), and on a GMCAPI release that names its own GB20x FSP/FMC pair that one, which the
+# kernel loads there instead of 580's. Prints what is missing and how to get it and fails, unless
+# NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next. NV_RS_PCI_SYSFS overrides the PCI device directory
+# (the offline tests).
 nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT KO
     local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex family chip kind what missing="" fw names="" hint
     local gmcapi=0
@@ -504,9 +504,7 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
     elif [ "${family}" = gb20x ]; then
         chip=gb202 kind="Blackwell" what="GSP-FMC"
         if [ "${gmcapi}" = 1 ]; then
-            # without the release's profile nobody knows which pair it names: not a pass
-            names="$(nv_rs_gb20x_fw_names "$4" "$3")" ||
-                missing=" the FSP/FMC pair (no $(nv_rs_profile_source "$4" "$3") to name it)"
+            names="$(nv_rs_gb20x_fw_names "$6" "$3")" || return 1
         fi
         for fw in ${names:-nvidia/gb202/gsp/bootloader-580.bin nvidia/gb202/gsp/fmc-580.bin}; do
             missing+="$(nv_rs_fw_problem "$1" "${fw}" "${fw##*/}")"
