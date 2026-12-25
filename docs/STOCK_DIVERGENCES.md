@@ -1155,9 +1155,10 @@ a new entry starts at SD-26.
   memory in place. `/proc/driver/nvidia/gpus/<address>/memory`, which stock does not have, shows the free memory and,
   apart from it, the memory of idle processes other than the reader's that could move (`Movable`), by the
   last sample. It is `unknown` while
-  the UVM lock is busy, the copy engine is not ready or kernel memory is short. It is a sum: one request gets at most
-  `MoveMaxRequest` out of it from at most 64 objects, and only when the freed pieces are contiguous or the request can
-  use scattered pages. Memory that UVM has not mapped is not in it. GPUs without GSP firmware show `# unavailable`.
+  the UVM lock is busy, the copy engine is not ready or kernel memory is short. It is a sum: a request above
+  `MoveMaxRequest` moves nothing. A smaller one moves whole objects, at most 64, until it is covered, so the last one
+  can take the total above the request. It helps only when the freed pieces are contiguous or the request can use
+  scattered pages. Memory that UVM has not mapped is not in it. GPUs without GSP firmware show `# unavailable`.
   `HEAP_FREE`, and so `cuMemGetInfo`, does not count movable memory.
 - **Why**: more than one program can use more video memory than the card has, as on Windows.
 - **Stock's likely reason**: guess: such memory may have been handed to a peer device by its physical address, so stock
