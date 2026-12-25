@@ -33,6 +33,7 @@ case "$configured_root" in
 esac
 BUILD_ROOT=$repo_root/captures/.build
 SHIM_DIR=
+fresh=
 
 secure_capture_file() { # restrict an existing capture artifact without changing its contents
     if [ -L "$1" ]; then
@@ -51,6 +52,7 @@ private_capture_file() {
         rm -f -- "$fresh"
         exit 2
     fi
+    fresh=
 }
 
 bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return in time
@@ -123,6 +125,10 @@ run)
     cleanup_build() {
         if [ -n "$SHIM_DIR" ]; then
             rm -rf "$SHIM_DIR"
+        fi
+        # private_capture_file() was interrupted before its rename
+        if [ -n "$fresh" ]; then
+            rm -f -- "$fresh"
         fi
     }
     trap cleanup_build 0

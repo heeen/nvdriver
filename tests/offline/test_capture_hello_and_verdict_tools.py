@@ -371,6 +371,21 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             )
             self.assertIn("could not persist the capture verdict", status_preserved.stderr)
 
+            # A signal between mktemp and the rename must not leave the temporary file behind.
+            interrupt_bin = tmp_root / "interrupt-bin"
+            interrupt_bin.mkdir()
+            fake_mv = interrupt_bin / "mv"
+            fake_mv.write_text("#!/bin/sh\nkill -TERM $PPID\n")
+            fake_mv.chmod(0o755)
+            interrupted = subprocess.run(
+                ["sh", tmp_script, "run", "sub/interrupted", "--", "true"],
+                env=capture_env(PATH=f"{interrupt_bin}:{os.environ['PATH']}"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(interrupted.returncode, 143, interrupted.stdout + interrupted.stderr)
+            self.assertEqual(list((tmp_root / "captures").rglob(".capture.*")), [])
+
             for bad_timeout in ("--help", "0", "00", "000", "-5", "abc"):
                 bad_to = subprocess.run(
                     ["sh", tmp_script, "run", "sub/bad_timeout", "--", "true"],
