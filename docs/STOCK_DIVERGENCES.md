@@ -1962,9 +1962,10 @@ a new entry starts at SD-26.
 - **nvdriver:** ADDFB2 calls `prepare_scanout`, which tries an NV01_CONTEXT_DMA over the sysmem and binds it.
   If that bind fails, or sysmem is missing an RM handle, slot, or confirmed ContextDma cleanup, the memory
   is marked `no_scanout` for as long as the buffer lives and ADDFB2 still succeeds; the plane check returns -EINVAL. The user-visible
-  result matches stock. Our own forced-sysmem fbdev fallback buffers rely on the same path to scan out
-  when they are DMA-contiguous; stock would refuse them.
-- **Why:** the fbdev console fallback (fbdev=1 without vidmem) needs sysmem scanout.
+  result matches stock. Our own forced-sysmem fbdev fallback buffers use the same path. On
+  an RTX 2080 (TU104, C57E) the ContextDma binds but the display then refuses every window update that
+  shows such a buffer (Xid 56, `CMDre 1 0x200 1 5 0x1d`) and the console stays black, on master as well.
+- **Why:** kept for the fbdev console fallback (SD-241), which needs another way on such cards.
 - **Stock's likely reason (guess):** a pre-C9 ContextDma is base plus limit, so display cannot reach
   non-contiguous sysmem; stock does not try.
 - **Suspect it when:** dmesg shows `no sysmem pages`, `sysmem ContextDma alloc/bind failed; not scannable`,
