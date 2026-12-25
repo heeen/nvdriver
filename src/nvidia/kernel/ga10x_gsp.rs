@@ -8547,11 +8547,13 @@ mod log_ring_tests {
 
     /// A GSP-RM state whose only log ring is mapped, with a host mirror if `mirror`.
     fn open_ring(mirror: bool) -> (*mut c_void, Heap<Ga10xGsp>) {
+        // SAFETY: the fixture hands out a new device, or null, which is refused below.
         let pci = unsafe { fixture_pci_create() };
         assert!(!pci.is_null());
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
         gsp.suspend_gen = 1;
+        // SAFETY: `pci` is the live fixture device made above; only this state uses it for DMA.
         gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.ok().unwrap();
         gsp.dma_open = true;
         gsp.logs[0].alloc_into(&mut gsp.dma, fw::LIBOS_LOG_BYTES).unwrap();
@@ -8562,8 +8564,10 @@ mod log_ring_tests {
     }
 
     fn close_ring(pci: *mut c_void, state: Heap<Ga10xGsp>) {
+        // SAFETY: `pci` is the live device of `open_ring`; it is closed below.
         drop_retained_logs(unsafe { nv_rs_pci_gpu_id(pci) });
         drop(state);
+        // SAFETY: `pci` comes from `open_ring`, and the state that used it is dropped.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
@@ -8580,11 +8584,14 @@ mod log_ring_tests {
     /// Runs `body` with `hook`, GSP-RM's writes, called at each `dma_rmb`; [`SKIP`] starts at `skip`.
     fn publish_at_barrier(gsp: &mut Ga10xGsp, skip: u32, hook: extern "C" fn(), body: impl FnOnce(&mut Ga10xGsp)) {
         let ring = &gsp.logs[0];
+        // SAFETY: the ring stays mapped while the hooks use the pointer: `gsp` outlives `body`.
         let (cpu, _) = unsafe { gsp.dma.shared_cpu_ptr(&ring.backing, &ring.mapping) }.ok().unwrap();
         RING.store(cpu.cast(), Ordering::Relaxed);
         SKIP.store(skip, Ordering::Relaxed);
+        // SAFETY: the hook is a plain function; it is taken out again below.
         unsafe { fixture_on_dma_rmb(Some(hook)) };
         body(gsp);
+        // SAFETY: no hook to keep alive.
         unsafe { fixture_on_dma_rmb(None) };
     }
 
@@ -8592,6 +8599,7 @@ mod log_ring_tests {
     fn live_ring_read_pairs_put_with_the_slots_behind_the_barrier() {
         extern "C" fn second_record() {
             let ring = RING.load(Ordering::Relaxed);
+            // SAFETY: `RING` is the mapped ring of `publish_at_barrier`; both words are inside it.
             unsafe {
                 ring.add(2).write_volatile(0x22);
                 ring.write_volatile(2);
@@ -8614,11 +8622,13 @@ mod log_ring_tests {
         /// At the second barrier, after the copy: GSP-RM has written 10 more qwords than the ring holds.
         extern "C" fn lap() {
             if SKIP.fetch_sub(1, Ordering::Relaxed) == 0 {
+                // SAFETY: `RING` is the mapped ring of `publish_at_barrier`.
                 unsafe { RING.load(Ordering::Relaxed).write_volatile(CAP + 10) };
             }
         }
         extern "C" fn restart() {
             if SKIP.fetch_sub(1, Ordering::Relaxed) == 0 {
+                // SAFETY: `RING` is the mapped ring of `publish_at_barrier`.
                 unsafe { RING.load(Ordering::Relaxed).write_volatile(1) };
             }
         }
@@ -8644,6 +8654,7 @@ mod log_ring_tests {
         extern "C" fn restart() {
             if SKIP.fetch_sub(1, Ordering::Relaxed) == 0 {
                 let ring = RING.load(Ordering::Relaxed);
+                // SAFETY: `RING` is the mapped ring of `publish_at_barrier`; both words are inside it.
                 unsafe {
                     ring.add(1).write_volatile(0x33);
                     ring.write_volatile(1);
@@ -8701,6 +8712,7 @@ mod log_ring_tests {
             }
             // the 24-byte stream header, `put`, then the two qwords
             let mut out = [0u8; 48];
+            // SAFETY: `pci` is the live device of `open_ring`.
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
             assert_eq!(retained_log_read(gpu_id, 0, &mut out), Some(48));
             let qword = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
