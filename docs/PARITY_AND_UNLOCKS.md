@@ -182,8 +182,9 @@ copy channel (offline tests only). On VRAM exhaustion,
 RM tries one unmapped, unaliased victim across clients and retries the grant
 once after a completed copy to coherent host memory. Before the first RM map
 (`NVOS46`), each tracked displaced grant can return to its original extent if still
-free. A grant that CUDA maps, which goes through UVM, returns only with
-`gtt_evict_mapped=1`, and not on GV100 or on Ampere and later.
+free. While CUDA maps a grant, which goes through UVM, it returns only with
+`gtt_evict_mapped=1`, and not on GV100 or on Ampere and later. Once CUDA has
+unmapped it, the next RM map can return it again, with `gtt_evict=1` alone too.
 CPU mappings, exports and aliases cancel only that grant's opportunity. Active mappings
 are not migrated. A grant that is in system memory, spilled or displaced, cannot become the USERD of a new channel: the
 channel allocation fails. On a Tesla V100 SXM2 16 GB a 32 MiB allocation moved to system memory and back before its first map
