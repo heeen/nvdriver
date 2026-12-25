@@ -126,7 +126,7 @@ static void unlock_after_fork(void) {
 static void reset_after_fork(void) {
     if (active_fd >= 0) close(active_fd);
     active_fd = -1;
-    have_file = lock_timed_out = warned = warned_write = record_incomplete = 0;
+    have_file = lock_timed_out = warned = warned_write = 0;
     capture_path[0] = 0;
     seq = 0;
     out_once = (pthread_once_t)PTHREAD_ONCE_INIT;
@@ -179,6 +179,7 @@ static void configure_capture(void) {
         name[n] = 0;
         path = name;
     }
+    if (record_incomplete && !per_process) return;
     if (capture_stderr) {
         if (fstat(STDERR_FILENO, &capture_st)) return;
         have_file = 1;
@@ -209,10 +210,17 @@ static int open_record(void) {
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) || (!capture_stderr && !S_ISREG(st.st_mode)) ||
-        (have_file && (st.st_dev != capture_st.st_dev || st.st_ino != capture_st.st_ino))) {
+        (capture_stderr && fcntl(fd, F_SETFL, O_APPEND) < 0)) {
         close(fd);
         return -1;
     }
+    // A child's %p path may still alias the parent's torn record.
+    int same = st.st_dev == capture_st.st_dev && st.st_ino == capture_st.st_ino;
+    if ((have_file && !same) || (record_incomplete && same)) {
+        close(fd);
+        return -1;
+    }
+    record_incomplete = 0;
     capture_st = st;
     have_file = 1;
     return fd;
@@ -427,6 +435,7 @@ int ioctl(int fd, unsigned long req, ...) {
     clock_gettime(CLOCK_MONOTONIC, &ts0);
     int rc = real_ioctl(fd, req, arg);
     int err = errno;
+    int old_cancel_state = -1;
     clock_gettime(CLOCK_MONOTONIC, &ts1);
     long long dur_ns = (long long)(ts1.tv_sec - ts0.tv_sec) * 1000000000LL + (long long)(ts1.tv_nsec - ts0.tv_nsec);
     if (dur_ns < 0) dur_ns = 0;
@@ -436,11 +445,12 @@ int ioctl(int fd, unsigned long req, ...) {
         size_t pout_n = plen ? safe_read((void *)(uintptr_t)pptr, pout, plen) : 0;
         int param_truncated = param_alloc_failed ||
             (req_plen > 0 && (req_plen > MAX_PARAM_BYTES || pin_n < req_plen || pout_n < req_plen));
+        if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state)) goto done;
         pthread_mutex_lock(&lock);
         // One active writer per process. Other threads have the same wait bound as other processes.
         int locked = -1, wait_ms = lock_timed_out ? 0 : FILE_LOCK_WAIT_MS;
         for (;;) {
-            if (record_incomplete) {
+            if (record_incomplete && have_file) {
                 pthread_mutex_unlock(&lock);
                 goto done;
             }
@@ -557,6 +567,7 @@ done:
     free(pout);
     free(nin);
     free(nout);
+    if (old_cancel_state != -1) pthread_setcancelstate(old_cancel_state, NULL);
     errno = err;
     return rc;
 }

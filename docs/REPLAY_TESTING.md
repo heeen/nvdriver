@@ -143,10 +143,15 @@ on reopen. Avoid replacing or rotating files during capture. A shared
 path needs `flock`; lock failures can drop records. If an append fails, the
 shim rolls back its own bytes under the exclusive lock when the size still
 matches. If a partial write cannot be undone or close fails, that process
-stops appending. Check the last line before reusing the file. With
+stops appending. Its forked children can resume only with a `%p` path
+that opens a different file. Other processes can still append after a
+damaged record. Stop all writers and validate every JSONL record before
+reusing a shared capture. With
 `NV_CAPTURE_OUT` unset or set to `/dev/stderr`, the shim skips writes after
 stderr changes device or inode and never truncates stderr. A forked child
 drops the active descriptor without waiting for the parent's record write.
+Keep reading piped stderr: writes can block until the reader drains the
+pipe. Thread cancellation is deferred while the shim owns the descriptor.
 `capture_stock.sh run` requires a literal path and refuses `%` in `NV_CAPTURE_ROOT`.
 
 Run this preparation block before any driver swap, whichever capture workflow

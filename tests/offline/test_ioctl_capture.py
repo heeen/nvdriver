@@ -1329,10 +1329,34 @@ int main(void) {
 """, "unused")
         self.assertEqual(result.returncode, 0)
 
+    def test_stderr_pipe_accepts_a_record_larger_than_its_capacity(self) -> None:
+        result = self._run_probe(r"""
+static int fake_ioctl(int fd, unsigned long req, ...) { return 0; }
+ssize_t readlink(const char *p, char *b, size_t n) { memcpy(b, "/dev/nvidiactl", 14); return 14; }
+int main(void) {
+    static unsigned char payload[67396];
+    unsigned char arg[32] = {0};
+    uint64_t ptr = (uintptr_t)payload;
+    uint32_t len = sizeof payload;
+    memcpy(arg + 16, &ptr, sizeof ptr);
+    memcpy(arg + 24, &len, sizeof len);
+    unsetenv("NV_CAPTURE_OUT");
+    if (fcntl(2, F_SETPIPE_SZ, 4096) < 0) return 1;
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = fake_ioctl;
+    for (int i = 0; i < 2; i++)
+        if (ioctl(0, 0xc020462aUL, arg) || record_incomplete) return 2;
+    return 0;
+}
+""", "unused")
+        self.assertEqual(result.returncode, 0, result.stderr[-160:])
+        self.assertEqual([len(json.loads(line)["pout"]) for line in result.stderr.splitlines()], [2 * 67396] * 2)
+
     def test_a_partial_append_is_removed_before_the_next_record(self) -> None:
         body = r"""
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 static int refuse_rollback;
 int ftruncate(int fd, off_t length) {
     if (refuse_rollback) { errno = EIO; return -1; }
@@ -1358,7 +1382,25 @@ int main(void) {
     }
     if (setrlimit(RLIMIT_FSIZE, &old)) return 6;
     if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) return 7;
-    if (refuse_rollback) return stat(capture_path, &st) || st.st_size != size + 32;
+    if (refuse_rollback) {
+        for (int own = 0; own <= 2; own++) {
+            pid_t pid = fork();
+            if (!pid) {
+                if (own == 2) {
+                    char alias[64];
+                    snprintf(alias, sizeof alias, "child-%ld.jsonl", (long)getpid());
+                    if (link(getenv("NV_CAPTURE_OUT"), alias)) _exit(9);
+                }
+                if (own && setenv("NV_CAPTURE_OUT", "child-%p.jsonl", 1)) _exit(10);
+                if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) _exit(11);
+                _exit(stat(own ? capture_path : getenv("NV_CAPTURE_OUT"), &st) ||
+                      (own == 1 ? !st.st_size : st.st_size != size + 32));
+            }
+            int status;
+            if (pid < 0 || waitpid(pid, &status, 0) != pid || status) return 12 + own;
+        }
+        return 0;
+    }
     FILE *f = fopen(capture_path, "r");
     if (!f) return 8;
     char line[2048];
@@ -1385,7 +1427,7 @@ int flock(int fd, int op) {
 }
 static int fake_ioctl(int fd, unsigned long req, ...) { return 0; }
 ssize_t readlink(const char *p, char *b, size_t n) { memcpy(b, "/dev/nvidiactl", 14); return 14; }
-static void *captured(void *arg) { ioctl(0, 0xc020462aUL, arg); return NULL; }
+static void *captured(void *arg) { ioctl(0, 0xc020462aUL, arg); pthread_testcancel(); return NULL; }
 int main(void) {
     unsigned char arg[32] = {0};
     int fd, status;
@@ -1398,7 +1440,9 @@ int main(void) {
     pid_t pid = fork();
     if (!pid) _exit(fcntl(fd, F_GETFD) != -1 || errno != EBADF || fcntl(ready[0], F_GETFD) < 0);
     if (pid < 0 || waitpid(pid, &status, 0) != pid || status) return 3;
-    if (write(resume[1], "x", 1) != 1 || pthread_join(writer, NULL)) return 4;
+    void *result;
+    if (pthread_cancel(writer) || write(resume[1], "x", 1) != 1 || pthread_join(writer, &result)) return 4;
+    if (result != PTHREAD_CANCELED || active_fd != -1 || fcntl(fd, F_GETFD) != -1 || errno != EBADF) return 5;
     struct stat st;
     return stat(capture_path, &st) || !st.st_size;
 }
