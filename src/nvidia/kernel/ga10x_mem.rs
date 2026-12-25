@@ -873,21 +873,23 @@ impl Ga10xMem {
     fn drain_other_path(&self, path: PtPath) -> Result<(), i32> {
         use core::sync::atomic::Ordering::Relaxed;
         let last = self.pt_last.load(Relaxed);
-        if last == path as u8 {
-            return Ok(());
+        if last != path as u8 {
+            self.drain_path(last)?;
+            self.pt_last.store(path as u8, Relaxed);
         }
-        if last == PtPath::Pramin as u8 {
-            // stock reads PRAMIN to flush PRAMIN writes (`kbusFlushSingle_GV100`, kern_bus_gv100.c:261-275)
-            self.regs.try_rd(PRAMIN)?;
-        } else {
-            self.read_back(if last == PtPath::Bar2 as u8 {
-                self.pt_bar2
-            } else {
-                self.pt_wc_floor
-            })?;
-        }
-        self.pt_last.store(path as u8, Relaxed);
         Ok(())
+    }
+
+    /// A read through `path`, a [`PtPath`] as [`Self::pt_last`] keeps it.
+    fn drain_path(&self, path: u8) -> Result<(), i32> {
+        if path == PtPath::Pramin as u8 {
+            // stock reads PRAMIN to flush PRAMIN writes (`kbusFlushSingle_GV100`, kern_bus_gv100.c:261-275)
+            self.regs.try_rd(PRAMIN).map(|_| ())
+        } else if path == PtPath::Bar2 as u8 {
+            self.read_back(self.pt_bar2)
+        } else {
+            self.read_back(self.pt_wc_floor)
+        }
     }
 
     /// A read through the write-combined window at `fb` returns after the writes before it have landed.
@@ -1040,9 +1042,14 @@ impl Ga10xMem {
             return Ok(());
         }
         if self.pt_bar2 != 0 {
-            // the BAR2 read is needed even if this allocator wrote nothing there: UVM's writes are not in `pt_last`
-            self.drain_other_path(PtPath::Bar2)?;
-            self.read_back(self.pt_bar2)?;
+            // `pt_last` stays: HMM's invalidate callback comes here without the RM API node lock, and a path marked as
+            // drained while another thread writes through it would lose that thread's read
+            let last = self.pt_last.load(core::sync::atomic::Ordering::Relaxed);
+            if last != PtPath::Bar2 as u8 {
+                self.drain_path(last)?;
+            }
+            // needed even if this allocator wrote nothing there: UVM's writes are not in `pt_last`
+            self.drain_path(PtPath::Bar2 as u8)?;
         } else if self.pt_wc {
             self.read_back(self.pt_wc_floor)?;
         }
@@ -4507,6 +4514,10 @@ mod tests {
             mem.wr64(FLOOR, 1);
             mem.drain_pt_writes();
             assert_eq!(taken(), [('r', win), ('w', 0), ('r', 0), ('r', win)]);
+            // the flush may be HMM's callback on another thread, just before a write through BAR1 lands: the next
+            // write through BAR2 reads BAR1 all the same
+            mem.wr64(WINDOW, 1);
+            assert_eq!(taken(), [('r', 0), ('w', win)]);
             // a TLB invalidate must not overtake the entries it is for
             mem.wr64(WINDOW, 1);
             mem.tlb_invalidate(0).unwrap();
