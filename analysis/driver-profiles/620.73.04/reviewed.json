@@ -16,8 +16,8 @@
   "note": "INTERNAL_INTR_GET_KERNEL_TABLE grew 2112 -> 2128 B (disabledGinMessage appended, ctrl2080internal.h). ga10x_gsp::intr_kernel_table_param_size takes the size from the active export table, so the boot request is sent with 2128 B; a unit test covers 580 and every profile."
  },
  "control:0x4b01b3:0x20801112": {
-  "evidence": "d900b8e376435214",
-  "note": "FIFO_GET_DEVICE_INFO_TABLE grew 3340 -> 3468 B (entry 104 -> 108 B, engineData 17 -> 18). ga10x.rs already sizes the RPC and entry stride from rm_layout::device_info_table_bytes() (3468) and device_info_entry_bytes() (108), and RM_ENGINE_TYPE/RUNLIST field offsets are unchanged; native_body_applies is false. Covered in abi_tests.rs. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+  "evidence": "83d461fcdf476d52",
+  "note": "FIFO_GET_DEVICE_INFO_TABLE grew 3340 -> 3468 B (entry 104 -> 108 B, engineData 17 -> 18). ga10x.rs already sizes the RPC and entry stride from rm_layout::device_info_table_bytes() (3468) and device_info_entry_bytes() (108), and RM_ENGINE_TYPE/RUNLIST field offsets are unchanged; native_body_applies is false. Covered in abi_tests.rs. The new gsp_route.rs test checks that R620 user requests get INSUFFICIENT_PERMISSIONS at 3468 B and INVALID_ARGUMENT at the 580 size of 3212 B. (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
  },
  "control:0x4b01b3:0x20801303": {
   "evidence": "76df97d3041b8f11",
