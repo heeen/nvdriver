@@ -124,7 +124,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=pathlib.Path, help="also write the results as JSON to this file")
     parser.add_argument("--only", help="run the scenario with this name")
-    parser.add_argument("--beside", help="shell command to run while another program holds 60 %% of video memory")
+    parser.add_argument("--beside", help="foreground shell command; the shell must wait for the workload "
+                        "and return its exit status. Memory is checked and released when the shell exits.")
     parser.add_argument("--hold", type=int, help="test chunk limit in MiB for --beside, plus 64 MiB of scratch")
     args = parser.parse_args()
     if args.hold is not None and not 2 <= args.hold <= 1 << 30:
