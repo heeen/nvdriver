@@ -946,11 +946,10 @@ int main(void) {
     munmap(guard, 2 * page);
 
     /* 6. Allocation failure sentinel (70,000 B) */
-    unsigned char *oom_buf = calloc(1, 70000U);
-    if (!oom_buf) return 10;
+    /* Keep the caller's buffer out of the malloc fault injection, including on musl. */
+    static unsigned char oom_buf[70000];
     errno = EAGAIN;
     if (send_ctrl(0x2080deadU, oom_buf, 70000U) != 0 || errno != EAGAIN) return 11;
-    free(oom_buf);
 
     /* 7. 67,396 B NVKMS ioctl */
     memset(b67, 0x44, n67);
@@ -1220,7 +1219,7 @@ int main(void) {
             # The shim's helpers are static: compile them into the probe.
             probe_c.write_text(
                 f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
-                "int main(void) { open_capture_out(); return out ? 0 : 3; }\n"
+                "int main(void) { configure_capture(); return open_record() >= 0 ? 0 : 3; }\n"
             )
             subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
 
@@ -1263,7 +1262,7 @@ int main(void) {
             result = subprocess.run([str(probe_bin)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_child_drops_inherited_capture_fd_before_first_ioctl(self) -> None:
+    def test_child_opens_its_own_file_on_first_ioctl(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             probe_c, probe_bin = root / "fork_fd.c", root / "fork_fd"
@@ -1275,22 +1274,14 @@ int main(void) {
                 "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
                 'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
                 "int main(void) {\n"
-                "    pthread_once(&out_once, open_capture_out);\n"
-                "    if (!out || capture_fd < 0) return 3;\n"
-                "    if (flock(capture_fd, LOCK_EX) != 0) return 4;\n"
+                "    unsigned char arg[32] = {0};\n"
+                "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+                "    real_ioctl = fake_ioctl;\n"
+                "    if (ioctl(0, 0xc020462aUL, arg)) return 3;\n"
                 "    pid_t pid = fork();\n"
                 "    if (pid < 0) return 5;\n"
                 "    if (pid == 0) {\n"
-                "        /* capture_fd is cleared in the child; probe the old number via inherited_out. */\n"
-                "        int fd = inherited_out ? fileno(inherited_out) : -1;\n"
-                "        if (fd < 0) _exit(6);\n"
-                "        if (fcntl(fd, F_GETFD) != -1 || errno != EBADF) _exit(7);\n"
-                "        /* its first ioctl opens the output again, under its own name */\n"
-                "        unsigned char arg[32] = {0};\n"
-                "        pthread_once(&ioctl_once, resolve_real_ioctl);\n"
-                "        real_ioctl = fake_ioctl;\n"
-                "        ioctl(0, 0xc020462aUL, arg);\n"
-                "        _exit(out ? 0 : 12);\n"
+                "        _exit(ioctl(0, 0xc020462aUL, arg) ? 12 : 0);\n"
                 "    }\n"
                 "    int status = 0;\n"
                 "    if (waitpid(pid, &status, 0) != pid) return 8;\n"
@@ -1299,10 +1290,6 @@ int main(void) {
                 "    struct stat st;\n"
                 "    snprintf(name, sizeof name, \"%s/out-%d.jsonl\", getenv(\"PROBE_DIR\"), (int)pid);\n"
                 "    if (stat(name, &st) != 0 || st.st_size == 0) return 13;\n"
-                "    /* Parent still holds the lock; closing it must release the description. */\n"
-                "    close(capture_fd);\n"
-                "    capture_fd = -1;\n"
-                "    out = NULL;\n"
                 "    snprintf(name, sizeof name, \"%s/out-%d.jsonl\", getenv(\"PROBE_DIR\"), (int)getpid());\n"
                 "    int other = open(name, O_RDWR);\n"
                 "    if (other < 0) return 10;\n"
@@ -1325,23 +1312,71 @@ int main(void) {
             probe_c, probe_bin = Path(td) / "probe.c", Path(td) / "probe"
             probe_c.write_text(f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n' + body)
             subprocess.run(["gcc", "-O1", "-Wall", "-Werror", "-o", str(probe_bin), str(probe_c), "-ldl", "-pthread"], check=True)
-            return subprocess.run([str(probe_bin)], env=dict(os.environ, NV_CAPTURE_OUT=f"{td}/{out}"),
-                                  capture_output=True, text=True)
+            return subprocess.run([str(probe_bin)], cwd=td, env=dict(os.environ, NV_CAPTURE_OUT=f"{td}/{out}"),
+                                  capture_output=True, text=True, timeout=30)
 
-    def test_child_keeps_a_file_that_reused_the_capture_descriptor(self) -> None:
+    def test_record_reopen_refuses_a_replacement_or_symlink(self) -> None:
+        result = self._run_probe(r"""
+int main(void) {
+    configure_capture();
+    int fd = open_record();
+    if (fd < 0 || close(fd)) return 1;
+    if (rename(capture_path, "original")) return 2;
+    if (symlink("original", capture_path) || open_record() >= 0) return 3;
+    if (unlink(capture_path)) return 4;
+    fd = open(capture_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0 || close(fd)) return 5;
+    return open_record() >= 0;
+}
+""", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_metadata_failure_closes_the_record_descriptor(self) -> None:
+        result = self._run_probe(r"""
+static int observed = -1;
+int fstat(int fd, struct stat *st) { (void)st; observed = fd; errno = EACCES; return -1; }
+int main(void) {
+    configure_capture();
+    if (open_record() >= 0 || observed < 0) return 1;
+    return fcntl(observed, F_GETFD) != -1 || errno != EBADF;
+}
+""", "out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_process_name_cannot_expand_to_a_parent_directory(self) -> None:
+        result = self._run_probe(r"""
+#include <sys/prctl.h>
+int main(void) {
+    if (prctl(PR_SET_NAME, "..", 0, 0, 0)) return 1;
+    configure_capture();
+    return !strstr(capture_path, "/unknown/out.jsonl");
+}
+""", "%c/out.jsonl")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_no_capture_descriptor_survives_a_record_or_fork(self) -> None:
         result = self._run_probe(
             "#include <fcntl.h>\n"
             "#include <sys/wait.h>\n"
+            "static int fake_ioctl(int fd, unsigned long req, ...) { (void)fd; (void)req; return 0; }\n"
+            'ssize_t readlink(const char *p, char *b, size_t n) { (void)p; (void)n; memcpy(b, "/dev/nvidiactl", 14); return 14; }\n'
             "int main(void) {\n"
-            "    open_capture_out();\n"
-            "    int fd = capture_fd, status = 0;\n"
-            "    if (!out || fd < 0) return 3;\n"
+            "    unsigned char arg[32] = {0};\n"
+            '    const char *path = getenv("NV_CAPTURE_OUT");\n'
+            "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
+            "    real_ioctl = fake_ioctl;\n"
+            "    int fd = open(path, O_CREAT | O_RDWR, 0600), status = 0;\n"
+            "    if (fd < 0) return 3;\n"
             "    close(fd);\n"
-            '    if (open("/dev/null", O_RDWR) != fd) return 4;\n'
+            "    if (ioctl(0, 0xc020462aUL, arg)) return 4;\n"
+            "    /* The application can reuse the number even for the same inode. */\n"
+            "    int left_open = fcntl(fd, F_GETFD) != -1;\n"
+            "    if (left_open) close(fd);\n"
+            "    if (open(path, O_RDWR) != fd || lseek(fd, 0, SEEK_END) <= 0) return 7;\n"
             "    pid_t pid = fork();\n"
             "    if (pid == 0) _exit(fcntl(fd, F_GETFD) == -1 ? 5 : 0);\n"
-            "    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 6;\n"
-            "    return WEXITSTATUS(status);\n"
+            "    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 6;\n"
+            "    return WEXITSTATUS(status) ? WEXITSTATUS(status) : left_open;\n"
             "}\n", "out.jsonl")
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1358,7 +1393,7 @@ int main(void) {
             "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
             "    real_ioctl = fake_ioctl;\n"
             "    if (ioctl(0, 0xc020462aUL, arg) != -1 || errno != EPERM) return 99;\n"
-            "    if (!out || fstat(fileno(out), &st)) return 98;\n"
+            "    if (stat(capture_path, &st)) return 98;\n"
             "    return st.st_size > 0;\n"
             "}\n")
         shared = self._run_probe(body, "out.jsonl")
@@ -1380,9 +1415,8 @@ int main(void) {
             "    int status;\n"
             "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
             "    real_ioctl = fake_ioctl;\n"
-            "    pthread_once(&out_once, open_capture_out);\n"
-            '    int other = open(getenv("NV_CAPTURE_OUT"), O_RDWR); /* a lock of its own, as another process has */\n'
-            "    if (!out || other < 0 || flock(other, LOCK_EX)) return 98;\n"
+            '    int other = open(getenv("NV_CAPTURE_OUT"), O_CREAT | O_RDWR, 0600);\n'
+            "    if (other < 0 || flock(other, LOCK_EX)) return 98;\n"
             "    if (pthread_create(&thread, NULL, captured, arg)) return 97;\n"
             "    usleep(200000); /* the thread waits for the file now */\n"
             "    alarm(5);\n"
@@ -1406,9 +1440,8 @@ int main(void) {
             "    struct stat st;\n"
             "    pthread_once(&ioctl_once, resolve_real_ioctl);\n"
             "    real_ioctl = fake_ioctl;\n"
-            "    pthread_once(&out_once, open_capture_out);\n"
-            '    int other = open(getenv("NV_CAPTURE_OUT"), O_RDWR); /* a lock of its own, as another process has */\n'
-            "    if (!out || other < 0 || flock(other, LOCK_EX)) return 98;\n"
+            '    int other = open(getenv("NV_CAPTURE_OUT"), O_CREAT | O_RDWR, 0600);\n'
+            "    if (other < 0 || flock(other, LOCK_EX)) return 98;\n"
             "    alarm(20);\n"
             "    if (ioctl(0, 0xc020462aUL, arg)) return 97;\n"
             "    alarm(1); /* only the first call waits */\n"
@@ -1428,14 +1461,14 @@ int main(void) {
             "int main(void) {\n"
             '    int status = 0;\n'
             '    setenv("NV_CAPTURE_UVM_ABI", "620", 1);\n'
-            "    open_capture_out();\n"
-            "    if (!out || !per_process || uvm_abi != 620) return 3;\n"
+            "    pthread_once(&out_once, configure_capture);\n"
+            "    if (!capture_path[0] || !per_process || uvm_abi != 620) return 3;\n"
             "    pid_t pid = fork();\n"
             "    if (pid == 0) {\n"
             '        setenv("NV_CAPTURE_OUT", "/dev/null", 1);\n'
             '        unsetenv("NV_CAPTURE_UVM_ABI");\n'
-            "        open_capture_out();\n"
-            "        _exit(!out || per_process || uvm_abi);\n"
+            "        pthread_once(&out_once, configure_capture);\n"
+            '        _exit(strcmp(capture_path, "/dev/null") || per_process || uvm_abi);\n'
             "    }\n"
             "    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 6;\n"
             "    return WEXITSTATUS(status);\n"
@@ -1450,9 +1483,10 @@ int main(void) {
                 f'#include "{ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"}"\n'
                 "#include <fcntl.h>\n"
                 "int main(void) {\n"
-                "    open_capture_out();\n"
-                "    if (!out) return 3;\n"
-                "    int flags = fcntl(fileno(out), F_GETFD);\n"
+                "    configure_capture();\n"
+                "    int fd = open_record();\n"
+                "    if (fd < 0) return 3;\n"
+                "    int flags = fcntl(fd, F_GETFD);\n"
                 "    return (flags >= 0 && (flags & FD_CLOEXEC)) ? 0 : 4;\n"
                 "}\n"
             )

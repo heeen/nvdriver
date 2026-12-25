@@ -131,9 +131,17 @@ captures.
 
 For a two-capture `NV_CAPTURE_OUT` workflow, create the private directory and
 set `umask 077` **before** either workload starts, then direct both
-recordings into that directory.  The shim creates or appends to the output
-file under the active umask, so the raw payload is protected from creation
-onward.
+recordings into that directory. The shim creates new files with mode `0600`
+subject to the umask. Protect existing files before appending.
+
+For direct use of the shim, `NV_CAPTURE_OUT=/private/dir/%p-%c.jsonl`
+expands `%p` to the process ID and `%c` to the process name. Use a private
+directory and keep `%c` in the filename. A forked child reads its own
+settings on its first captured call. The shim opens and closes the regular
+file for each record, refuses final symlinks and checks device and inode
+on reopen. Avoid replacing or rotating files during capture. A shared
+path needs `flock`; lock failures can drop records. `capture_stock.sh run`
+requires a literal path and refuses `%` in `NV_CAPTURE_ROOT`.
 
 Run this preparation block before any driver swap, whichever capture workflow
 you choose.  It validates the private directory, compiles the shim, validates
