@@ -5,7 +5,7 @@
  *   cc -O2 -Wall -Wextra tools/vram_overcommit.c -o vram_overcommit -lcuda -lvulkan -lEGL -lOpenGL
  *   vram_overcommit cuda|vk|gl [-c CHUNK_MIB] [-l LIMIT_MIB] [-s SEED] [-w]
  *
- * -l: 0, the default, is one and a half times the card's memory: a driver that spills would go on until RAM is full.
+ * -l: at least 2 MiB. If omitted, stop at one and a half times the card's memory to avoid filling RAM.
  * -w: wait for a line on stdin after the fill, and for another one after the check, before the memory goes.
  * Prints one JSON line after the fill and one after the check.
  * Exit status: 0 good (being refused memory is a result, not an error), 1 wrong contents, 2 any other failure.
@@ -296,7 +296,7 @@ static uint64_t arg_mib(const char *s)
 {
     char *end;
     unsigned long long v = strtoull(s, &end, 10);
-    if (!*s || *end || v > 1ull << 30)
+    if (*s < '0' || *s > '9' || *end || v > 1ull << 30 || v * MIB < MIN_CHUNK)
         DIE("bad size: %s", s);
     return v * MIB;
 }
@@ -322,7 +322,7 @@ int main(int argc, char **argv)
         case 'w': wait = true; break;
         default: return 2;
         }
-    if (chunk < MIN_CHUNK || (chunk & (chunk - 1)))
+    if (chunk & (chunk - 1))
         DIE("the chunk must be a power of two of at least 2 MiB");
 
     uint64_t *ref = malloc(chunk + SHIFT * MAX_CHUNKS + 8);

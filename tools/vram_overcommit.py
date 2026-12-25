@@ -47,7 +47,7 @@ class Program:
     """One vram_overcommit process: filled on return, checked by check(), its memory freed by finish()."""
 
     def __init__(self, binary, api, seed, limit=None):
-        cmd = [binary, api, "-w", "-s", str(seed)] + (["-l", str(limit)] if limit else [])
+        cmd = [binary, api, "-w", "-s", str(seed)] + (["-l", str(limit)] if limit is not None else [])
         self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             self.result = self.line()
@@ -92,18 +92,18 @@ class Program:
 def together(binary, apis, limit=None, beside=None):
     """Fills one program after the other, then checks them all while all hold their memory."""
     programs = []
+    result = {}
     try:
         for seed, api in enumerate(apis, 1):
             programs.append(Program(binary, api, seed, limit))
-        result = {}
         if beside:
             result["beside"] = {"command": beside, "exit": subprocess.run(beside, shell=True, stdout=sys.stderr).returncode}
         for p in programs:
             p.check()
         result["programs"] = [p.finish() for p in programs]
         return result
-    except (RuntimeError, subprocess.TimeoutExpired) as e:
-        return {"error": str(e), "programs": [p.result for p in programs]}
+    except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+        return {**result, "error": str(e), "programs": [p.result for p in programs]}
     finally:
         for p in programs:
             if p.process.poll() is None:
@@ -117,6 +117,8 @@ def main():
     parser.add_argument("--beside", help="shell command to run while another program holds 60 %% of video memory")
     parser.add_argument("--hold", type=int, help="MiB that the program next to --beside holds")
     args = parser.parse_args()
+    if args.hold is not None and not 2 <= args.hold <= 1 << 30:
+        parser.error("--hold must be between 2 and 1073741824 MiB")
 
     results = {"environment": environment()}
     print(json.dumps(results["environment"], indent=1))
@@ -125,7 +127,7 @@ def main():
     for pair in ("cuda+cuda", "cuda+vk", "vk+cuda", "vk+gl", "gl+vk"):
         scenarios[pair] = (pair.split("+"), limit)
     if args.beside:
-        scenarios["beside"] = (["cuda"], args.hold or limit, args.beside)
+        scenarios["beside"] = (["cuda"], limit if args.hold is None else args.hold, args.beside)
     if args.only:
         if args.only not in scenarios:
             parser.error(f"no scenario {args.only}, there are {', '.join(scenarios)}")
