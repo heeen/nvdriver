@@ -76,6 +76,24 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`pmu_finish_rpc_status`, `pmu_acquire_fixed_surface`, `pmu_exec_unit_grp_rpc`, `runtime_pmu_volt_load`, comment `stock divergence SD-46`).
 - **Status**: Open.
 
+### SD-47 — Same-session PMU voltage authority, strict reply validation, and bracketed PWM corroboration
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) submits live `VOLT_SET_VOLTAGE` from `_nv060974rm` (`0x9c5fbc..0x9c5fef`) and the group SET from `_nv012207rm` (`0x941d00..0x941d62`, see SD-46) via synchronous queue-1 RPCs through `_nv052461rm`. The local upload path in `_nv060700rm` (`0x9d6cc0..0x9d6d9e`) dispatches device, rail and policy uploads without a combined outstanding-SET check or post-retirement PWM resample.
+- **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
+  - **Strict replies:** a live voltage SET (`0x0e/0x02`) or reading (`0x0e/0x04`) counts only from a published reply that was copied to the caller in full and had a regular message frame (`pmu_exec_volt_rpc_strict`). Stock takes the status byte of any matched reply (`_nv052461rm` `0xa065ab`): a short reply leaves that byte as sent (`_nv052433rm` `0xa07828..0xa07858`), and a wrong frame number or checksum is only logged (`_nv013403rm` `0x573608..0x5736e1`, `0x5737b0..0x573818`). Symptom: the PMU VOLT log line shows `get=0x40` or `set=0x40`.
+  - **Unretired SET:** while a voltage SET has no matched reply, runtime scaling uses no cached voltage and sends no second SET, and a loaded restore stays pending (`pmu_volt_transport_state`, `pmu_volt_cached_uv_eligible`). One nonblocking service pass may retire it when a late clean reply is there. A reply with a wrong frame number or checksum never retires it (SD-36), so this then lasts for the session. Symptom: clocks stay at the PWM fallback, the unload note `504d007b` appears, and the rail stays raised after unload.
+  - **A start that did not raise the rail:** if a voltage went out at this start and no raise was measured, the 1 Hz tick tries again while the GPU is active and the target clock needs more than the boot rail (`retry_startup_volt`). A restore record of an earlier open is no reason to try. After a failed try it waits 1, 2, 4, 8, 16 and then 32 s, also when the PMU refuses, and after 8 tries it stops until the next load. After such a start each tick has one deadline of 4 s for all its PMU waits together (`TICK_PMU_US`: the try, each voltage step that a late raise allows, and the power reading), because the same thread serves GR resets and HSHUB updates, whose requesters give up after 5 s. What does not fit waits for a later tick, and the next try goes on from the voltage that it measures. With less than 2 s left the power is not read, and the ceiling of the power limit stays where it is until the next tick, unless a reading had failed before (SD-186). On a board without input limits the same holds for a reading that this deadline cuts short, until the next try about 1 s later; on one with them that reading has failed (SD-186). A try counts only if the rail, measured in that try, is high enough for the clock. Until then every write of the GPC clock stays at the cap of the boot rail (`clamp_p0_gpc_ndiv_for_volt_cap`). After a late raise the ceiling of the power limit goes to the new clock in one step, but only if nothing has lowered it and the power is more than 10 W below the limit (`PowerCapGovernor::follow_late_raise`). Symptom: the clock stays at 1110 or 930 MHz for up to about 95 s (and up to 4 s more for each try), or until the next load. This time starts with the first try, not with the load: an idle GPU or a target clock that the boot rail carries delays that try for as long as it lasts.
+  - **Measured startup raise:** `runtime_pmu_volt_init_and_scale` reads `VID0_PWM_0/1` before and after each voltage reading (`runtime_pmu_volt_sample_verified_status`). It takes the boot voltage and the raised voltage only when both PWM reads are settled and equal and agree with the PMU within one 6,250 uV step, and it reports a raise only when the lower of the two values reaches the target. Once a SET went out, a startup voltage counts as confirmed only from such a reading after the last SET; an acknowledgment alone is not enough. Symptom: no raise is reported although the log line shows `set=0x0` and a higher PWM value.
+  - **Measured restore:** `runtime_pmu_volt_restore_to` takes a bracketed measurement before it sends a SET, in the same way as startup. If that one fails its check, it sends none. It takes a fresh measurement only when its last SET is less than one step from the target, each SET was acknowledged, and the connection to the PMU is still usable; if no SET is needed, the first one decides. It reports success only when both values of the deciding measurement are less than one step from the target. Otherwise the retained record keeps the highest of its earlier value, the voltages sent and the valid PMU readings, also a reading whose check against the PWM fails. A PWM value counts only from a measurement that passed its check, and from the fresh one only if the connection is still usable after it. At startup, a reading is taken after the SETs only if every one was acknowledged and the connection is still usable; its PMU value then also counts if its check fails. A boot reading that fails its check is not recorded, and startup then sends no SET. Symptom of a restore whose measurement fails: the unload note `504d007b` although no SET is outstanding; the record is kept for a later try.
+  - **One direction per call:** `runtime_pmu_volt_ensure_for_ndiv` only raises and `runtime_pmu_volt_step_live` only lowers. A failed raise still adds the highest voltage it sent or measured, its start included, to the retained rollback record. A transport error is never followed by a reading that would count it as done.
+  - **Measured runtime steps:** `runtime_pmu_volt_ask` takes a bracketed measurement before its first SET and, if it sent one, another after the last, with the same PWM period. A raise steps from the lower of the two measured values, a drop from the higher one. It sends nothing if the target lies between them. It reports the lower value after its steps, and no voltage if the target lies between the two values or if a drop ended with the lower value at the target and the higher one still above it. A reading that fails its check confirms nothing, but in a request to raise a higher PMU value is kept for the restore record. Symptom: runtime scaling has no voltage and the clocks stay at the PWM fallback, although the PMU gives a plausible reading.
+  - **Limits of runtime steps:** a target at or below the cached voltage is taken without a new measurement (`runtime_pmu_volt_ensure_for_ndiv`), as long as no SET is unretired. A SET that is acknowledged but shows no measured effect is sent again at every tick, without the pause of `VoltAskPacing`; no automatic target triggers this. A request to lower the rail to a voltage that is not a whole PWM step is never confirmed, because the PWM ends up to one step above it: one SET to the same voltage and two readings at every tick. The clock table and the override give whole steps only, so this needs a VBIOS minimum above 650,000 uV or a boot voltage above 750,000 uV that is not a whole step.
+- **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
+- **Stock's likely reason**: Stock may rely on outer perf/sequencer dependencies and PMU serialization. The cited local routines leave that ordering unresolved.
+- **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
+- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`pmu_acquire_voltage_authority`, `read_vid0_pwm_pair`, `pmu_read_vid_pwm`, `runtime_pmu_volt_load`, comment `stock divergence SD-47`).
+- **Status**: Open. The guard covers the same transport session and the load path. A replacement transport cannot know about an unretired SET of the one before it; that remains open.
+
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
 - **Stock**: The 580.178.04 `nv-kernel.o_binary` builds the I²C host group in `_nv060134rm` and `_nv015177rm` selects eligible slots for PMU upload. The SET callbacks `_nv015175rm` and `_nv015176rm` use configured OBJI2C routing, speed flags and registry overrides. `_nv000252rm` dispatches PWR_DEVICE table layouts v1, v2 and v3. The v2 parser `_nv013043rm` accepts additional row descriptors and sensor classes, including translated I²C types `0x30` and `0x4c`. `_nv051512rm` checks the effective PMU subclass capability. `_nv059375rm` resolves the INA3221 selector through the configured GPIO domains, including event `0x800` and dynamically installed routes.
@@ -105,54 +123,6 @@ a new entry starts at SD-26.
   passed its check, not even the step down after a double-bit error. CPU access through BAR1 counts as well. The
   highest reading in 2.2 seconds was 6 to 15 with an idle mapping, and 10.7 to 16.2 million while a program wrote and
   read through it. The driver clears the counter every second, so that is the traffic of at most one second.
-
-### SD-74 — GV100 class 0x28 polling membership comes from the ROM
-
-- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv051697rm` builds the mask by calling each installed channel's polling callback. For physical channels, `_nv015452rm` delegates to the installed device.
-- **nvdriver**: Derives the mask from the ROM channel, sensor and DCB I²C tables, including physical INA3221 channels and the admitted aggregate channels. Without a sensor table, it retains the low-eight-slot topology fallback.
-- **Why**: Initial SET encoding runs before live RM device state exists.
-- **Stock's likely reason**: Guess: callbacks let each installed device declare how it is sampled.
-- **Suspect it when**: Class 0x28's sampling mask differs on a board with different sensor routing.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
-- **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
-
-### SD-107 — GV100 VF status copy requires clean command retirement
-
-- **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
-  and can still finish the matched command. `_nv020035rm` describes the
-  `0x50110`-byte VF status window, separate from `0x110` bytes of command scratch.
-- **Ours.** The scoped VF status read requires successful retirement and a
-  clean full caller reply before copying the window. An irregular matching
-  reply leaves the window reserved for a clean late retirement. A failed
-  retirement leaves it reserved until software teardown.
-- **Why.** The host declines the copy while firmware ownership is unresolved.
-- **Stock's likely reason.** Guess: one damaged frame should not stop the queue.
-  `_nv013403rm` logs a wrong number or checksum, takes the next expected number
-  from the received frame and reads on.
-- **Suspect it when.** After an irregular VF status reply, another request is
-  refused with `STATE_IN_USE`.
-- **Status.** Offline transport primitive with no runtime caller. The caller
-  still needs VFE admission and a stable mapping with a fresh firmware queue.
-- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
-  `Stock divergences SD-36 and SD-107`).
-
-### SD-47 — Same-session PMU voltage authority, strict reply validation, and bracketed PWM corroboration
-
-- **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) submits live `VOLT_SET_VOLTAGE` from `_nv060974rm` (`0x9c5fbc..0x9c5fef`) and the group SET from `_nv012207rm` (`0x941d00..0x941d62`, see SD-46) via synchronous queue-1 RPCs through `_nv052461rm`. The local upload path in `_nv060700rm` (`0x9d6cc0..0x9d6d9e`) dispatches device, rail and policy uploads without a combined outstanding-SET check or post-retirement PWM resample.
-- **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
-  - **Strict replies:** a live voltage SET (`0x0e/0x02`) or reading (`0x0e/0x04`) counts only from a published reply that was copied to the caller in full and had a regular message frame (`pmu_exec_volt_rpc_strict`). Stock takes the status byte of any matched reply (`_nv052461rm` `0xa065ab`): a short reply leaves that byte as sent (`_nv052433rm` `0xa07828..0xa07858`), and a wrong frame number or checksum is only logged (`_nv013403rm` `0x573608..0x5736e1`, `0x5737b0..0x573818`). Symptom: the PMU VOLT log line shows `get=0x40` or `set=0x40`.
-  - **Unretired SET:** while a voltage SET has no matched reply, runtime scaling uses no cached voltage and sends no second SET, and a loaded restore stays pending (`pmu_volt_transport_state`, `pmu_volt_cached_uv_eligible`). One nonblocking service pass may retire it when a late clean reply is there. A reply with a wrong frame number or checksum never retires it (SD-36), so this then lasts for the session. Symptom: clocks stay at the PWM fallback, the unload note `504d007b` appears, and the rail stays raised after unload.
-  - **A start that did not raise the rail:** if a voltage went out at this start and no raise was measured, the 1 Hz tick tries again while the GPU is active and the target clock needs more than the boot rail (`retry_startup_volt`). A restore record of an earlier open is no reason to try. After a failed try it waits 1, 2, 4, 8, 16 and then 32 s, also when the PMU refuses, and after 8 tries it stops until the next load. After such a start each tick has one deadline of 4 s for all its PMU waits together (`TICK_PMU_US`: the try, each voltage step that a late raise allows, and the power reading), because the same thread serves GR resets and HSHUB updates, whose requesters give up after 5 s. What does not fit waits for a later tick, and the next try goes on from the voltage that it measures. With less than 2 s left the power is not read, and the ceiling of the power limit stays where it is until the next tick, unless a reading had failed before (SD-186). On a board without input limits the same holds for a reading that this deadline cuts short, until the next try about 1 s later; on one with them that reading has failed (SD-186). A try counts only if the rail, measured in that try, is high enough for the clock. Until then every write of the GPC clock stays at the cap of the boot rail (`clamp_p0_gpc_ndiv_for_volt_cap`). After a late raise the ceiling of the power limit goes to the new clock in one step, but only if nothing has lowered it and the power is more than 10 W below the limit (`PowerCapGovernor::follow_late_raise`). Symptom: the clock stays at 1110 or 930 MHz for up to about 95 s (and up to 4 s more for each try), or until the next load. This time starts with the first try, not with the load: an idle GPU or a target clock that the boot rail carries delays that try for as long as it lasts.
-  - **Measured startup raise:** `runtime_pmu_volt_init_and_scale` reads `VID0_PWM_0/1` before and after each voltage reading (`runtime_pmu_volt_sample_verified_status`). It takes the boot voltage and the raised voltage only when both PWM reads are settled and equal and agree with the PMU within one 6,250 uV step, and it reports a raise only when the lower of the two values reaches the target. Once a SET went out, a startup voltage counts as confirmed only from such a reading after the last SET; an acknowledgment alone is not enough. Symptom: no raise is reported although the log line shows `set=0x0` and a higher PWM value.
-  - **Measured restore:** `runtime_pmu_volt_restore_to` takes a bracketed measurement before it sends a SET, in the same way as startup. If that one fails its check, it sends none. It takes a fresh measurement only when its last SET is less than one step from the target, each SET was acknowledged, and the connection to the PMU is still usable; if no SET is needed, the first one decides. It reports success only when both values of the deciding measurement are less than one step from the target. Otherwise the retained record keeps the highest of its earlier value, the voltages sent and the valid PMU readings, also a reading whose check against the PWM fails. A PWM value counts only from a measurement that passed its check, and from the fresh one only if the connection is still usable after it. At startup, a reading is taken after the SETs only if every one was acknowledged and the connection is still usable; its PMU value then also counts if its check fails. A boot reading that fails its check is not recorded, and startup then sends no SET. Symptom of a restore whose measurement fails: the unload note `504d007b` although no SET is outstanding; the record is kept for a later try.
-  - **One direction per call:** `runtime_pmu_volt_ensure_for_ndiv` only raises and `runtime_pmu_volt_step_live` only lowers. A failed raise still adds the highest voltage it sent or measured, its start included, to the retained rollback record. A transport error is never followed by a reading that would count it as done.
-  - **Measured runtime steps:** `runtime_pmu_volt_ask` takes a bracketed measurement before its first SET and, if it sent one, another after the last, with the same PWM period. A raise steps from the lower of the two measured values, a drop from the higher one. It sends nothing if the target lies between them. It reports the lower value after its steps, and no voltage if the target lies between the two values or if a drop ended with the lower value at the target and the higher one still above it. A reading that fails its check confirms nothing, but in a request to raise a higher PMU value is kept for the restore record. Symptom: runtime scaling has no voltage and the clocks stay at the PWM fallback, although the PMU gives a plausible reading.
-  - **Limits of runtime steps:** a target at or below the cached voltage is taken without a new measurement (`runtime_pmu_volt_ensure_for_ndiv`), as long as no SET is unretired. A SET that is acknowledged but shows no measured effect is sent again at every tick, without the pause of `VoltAskPacing`; no automatic target triggers this. A request to lower the rail to a voltage that is not a whole PWM step is never confirmed, because the PWM ends up to one step above it: one SET to the same voltage and two readings at every tick. The clock table and the override give whole steps only, so this needs a VBIOS minimum above 650,000 uV or a boot voltage above 750,000 uV that is not a whole step.
-- **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
-- **Stock's likely reason**: Stock may rely on outer perf/sequencer dependencies and PMU serialization. The cited local routines leave that ordering unresolved.
-- **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
-- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`pmu_acquire_voltage_authority`, `read_vid0_pwm_pair`, `pmu_read_vid_pwm`, `runtime_pmu_volt_load`, comment `stock divergence SD-47`).
-- **Status**: Open. The guard covers the same transport session and the load path. A replacement transport cannot know about an unretired SET of the one before it; that remains open.
 
 ### SD-188: 0x20808542 gives the event mask only, no event records
 
@@ -200,6 +170,16 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`pause_gv100_runlists`), `src/nvidia/kernel/pmu_bringup.rs`
   (`restore_hbm_pfifo_sched`). **Status:** open.
 
+### SD-74 — GV100 class 0x28 polling membership comes from the ROM
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv051697rm` builds the mask by calling each installed channel's polling callback. For physical channels, `_nv015452rm` delegates to the installed device.
+- **nvdriver**: Derives the mask from the ROM channel, sensor and DCB I²C tables, including physical INA3221 channels and the admitted aggregate channels. Without a sensor table, it retains the low-eight-slot topology fallback.
+- **Why**: Initial SET encoding runs before live RM device state exists.
+- **Stock's likely reason**: Guess: callbacks let each installed device declare how it is sampled.
+- **Suspect it when**: Class 0x28's sampling mask differs on a board with different sensor routing.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
+- **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
+
 ### SD-110 — A Maxwell or Pascal group preempt waits 4 s once, then 50 ms
 
 - **Stock.** Waits up to 4 s (`OBJGPU+0x1e0c`) and services the pending interrupts meanwhile
@@ -222,6 +202,36 @@ a new entry starts at SD-26.
   or `cuCtxCreate` fails after a grid of more than 4 s was killed. Maxwell and Pascal have no engine
   reset for that case yet.
 - **Status.** Open.
+
+### SD-210: a GV100's P-state and VPSTATE groups use what three boards showed for two header bytes and an unusable row
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary`. `_nv050917rm` fills header `+0xd` of the P-state group (PERF class 0x1c) with the row of the level kept at `group+0x1a4` (0x87f589, 0x87f5d8), or `0xff`, and `+0xe` with a size read from the voltage object (0x87f55b..0x87f579). `_nv013055rm` goes to the next row, without an object, for a VPSTATE row whose P-state byte is 0 (P15) or above `0x0f` (0x27ed11, 0x27ed1d).
+- **nvdriver**: Sends the row of the lowest valid P-state in `+0xd` and 1 in `+0xe`. Such a VPSTATE row stays in the group's mask, with level 0.
+- **Why**: The level at `group+0x1a4` and the voltage object are live RM state that the encoder does not have. The values are those of stock's own SETs on two Quadro GV100 and one Tesla V100 PCIe. No GV100 ROM with such a row is known.
+- **Stock's likely reason**: Guess: the PMU is told the level the board is at when the group is sent.
+- **Suspect it when**: The PMU answers the SET of class 0x1c or 0x1b with an error, or picks a wrong P-state, on a board whose ROM has other P-states than those three, or that is not in its lowest one when stock loads.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pstate`, `vpstate`).
+- **Status**: Open. Both groups are byte-identical to stock's on the three boards.
+
+### SD-107 — GV100 VF status copy requires clean command retirement
+
+- **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
+  and can still finish the matched command. `_nv020035rm` describes the
+  `0x50110`-byte VF status window, separate from `0x110` bytes of command scratch.
+- **Ours.** The scoped VF status read requires successful retirement and a
+  clean full caller reply before copying the window. An irregular matching
+  reply leaves the window reserved for a clean late retirement. A failed
+  retirement leaves it reserved until software teardown.
+- **Why.** The host declines the copy while firmware ownership is unresolved.
+- **Stock's likely reason.** Guess: one damaged frame should not stop the queue.
+  `_nv013403rm` logs a wrong number or checksum, takes the next expected number
+  from the received frame and reads on.
+- **Suspect it when.** After an irregular VF status reply, another request is
+  refused with `STATE_IN_USE`.
+- **Status.** Offline transport primitive with no runtime caller. The caller
+  still needs VFE admission and a stable mapping with a fresh firmware queue.
+- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
+  `Stock divergences SD-36 and SD-107`).
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 
@@ -246,17 +256,17 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
   `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
 
-### SD-210: a GV100's P-state and VPSTATE groups use what three boards showed for two header bytes and an unusable row
-
-- **Stock**: 580.178.04 `nv-kernel.o_binary`. `_nv050917rm` fills header `+0xd` of the P-state group (PERF class 0x1c) with the row of the level kept at `group+0x1a4` (0x87f589, 0x87f5d8), or `0xff`, and `+0xe` with a size read from the voltage object (0x87f55b..0x87f579). `_nv013055rm` goes to the next row, without an object, for a VPSTATE row whose P-state byte is 0 (P15) or above `0x0f` (0x27ed11, 0x27ed1d).
-- **nvdriver**: Sends the row of the lowest valid P-state in `+0xd` and 1 in `+0xe`. Such a VPSTATE row stays in the group's mask, with level 0.
-- **Why**: The level at `group+0x1a4` and the voltage object are live RM state that the encoder does not have. The values are those of stock's own SETs on two Quadro GV100 and one Tesla V100 PCIe. No GV100 ROM with such a row is known.
-- **Stock's likely reason**: Guess: the PMU is told the level the board is at when the group is sent.
-- **Suspect it when**: The PMU answers the SET of class 0x1c or 0x1b with an error, or picks a wrong P-state, on a board whose ROM has other P-states than those three, or that is not in its lowest one when stock loads.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pstate`, `vpstate`).
-- **Status**: Open. Both groups are byte-identical to stock's on the three boards.
-
 ## GSP-RM events and RC
+
+### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
+
+- **Stock**: The kernel side's KernelWatchdog sets up the RC watchdog (`kwdtWatchdogInit_IMPL`, 620.85.02 `src/nvidia/src/kernel/gpu/gr/kernel_watchdog.c:648-1424`): a channel and a notifier on the GPU, which the watchdog callback (`kernel_watchdog_callback.c`) checks each interval to find a GPU that has stopped making progress. Then it sets `WATCHDOG_FLAGS_INITIALIZED`. `NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO` (`0x20802209`, `subdeviceCtrlCmdRcGetWatchdogInfo_IMPL`, `kernel_watchdog_ctrl.c:30-75`) reports INITIALIZED (4), DISABLED (1), PAUSED (8), and RUNNING (2) while it is initialized, not disabled or paused and the GPU is at full power. The RM control sweep on a GA102 with the watchdog disabled got 5 (INITIALIZED | DISABLED).
+- **nvdriver**: Keeps the enable, disable and soft-disable request counts and the DISABLED flag (`kernel_rc::change_state`, controls `0x2080220a`–`0x2080220c`, `0x20802210`), but sets up no watchdog channel and never sets the initialized flag. `0x20802209` reports DISABLED or nothing: 1 where stock reports 5, and 0 where stock reports 6 (INITIALIZED | RUNNING).
+- **Why**: Reporting INITIALIZED or RUNNING would claim a hang detector that does not exist. The watchdog channel is a GR/CE channel with its own pushbuffer, notifier and timer callback, and nvdriver has none of them.
+- **Stock's likely reason**: Stock's watchdog detects a GPU that stopped making progress when no channel reports an error (the watchdog's RC). Guess: it predates GSP-RM's own hang detection and is kept for display and older chips.
+- **Suspect it when**: A tool reads `0x20802209` and treats a missing INITIALIZED bit as a fault, or a GPU hang that stock would have reported through the watchdog's RC goes unreported.
+- **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_WATCHDOG_INFO`, comment `stock divergence SD-196`); `src/nvidia/src/rmapi/providers/kernel_rc.rs`.
+- **Status**: Open.
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records
 
@@ -276,16 +286,6 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: Guess: the list is for NVIDIA's bug report tools.
 - **Suspect it when**: The kernel log has an Xid of a channel error, and a tool that reads these two controls reports no error. Or a MIG monitoring tool that is not an administrator gets `INSUFFICIENT_PERMISSIONS`.
 - **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_ERROR_COUNT`, comment `stock divergence SD-118`); `src/nvidia/kernel/gsp_route.rs` (`mig_is_on`); `src/nvidia/src/rmapi/node.rs` (`refuses_rc_error_info`).
-- **Status**: Open.
-
-### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
-
-- **Stock**: The kernel side's KernelWatchdog sets up the RC watchdog (`kwdtWatchdogInit_IMPL`, 620.85.02 `src/nvidia/src/kernel/gpu/gr/kernel_watchdog.c:648-1424`): a channel and a notifier on the GPU, which the watchdog callback (`kernel_watchdog_callback.c`) checks each interval to find a GPU that has stopped making progress. Then it sets `WATCHDOG_FLAGS_INITIALIZED`. `NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO` (`0x20802209`, `subdeviceCtrlCmdRcGetWatchdogInfo_IMPL`, `kernel_watchdog_ctrl.c:30-75`) reports INITIALIZED (4), DISABLED (1), PAUSED (8), and RUNNING (2) while it is initialized, not disabled or paused and the GPU is at full power. The RM control sweep on a GA102 with the watchdog disabled got 5 (INITIALIZED | DISABLED).
-- **nvdriver**: Keeps the enable, disable and soft-disable request counts and the DISABLED flag (`kernel_rc::change_state`, controls `0x2080220a`–`0x2080220c`, `0x20802210`), but sets up no watchdog channel and never sets the initialized flag. `0x20802209` reports DISABLED or nothing: 1 where stock reports 5, and 0 where stock reports 6 (INITIALIZED | RUNNING).
-- **Why**: Reporting INITIALIZED or RUNNING would claim a hang detector that does not exist. The watchdog channel is a GR/CE channel with its own pushbuffer, notifier and timer callback, and nvdriver has none of them.
-- **Stock's likely reason**: Stock's watchdog detects a GPU that stopped making progress when no channel reports an error (the watchdog's RC). Guess: it predates GSP-RM's own hang detection and is kept for display and older chips.
-- **Suspect it when**: A tool reads `0x20802209` and treats a missing INITIALIZED bit as a fault, or a GPU hang that stock would have reported through the watchdog's RC goes unreported.
-- **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_WATCHDOG_INFO`, comment `stock divergence SD-196`); `src/nvidia/src/rmapi/providers/kernel_rc.rs`.
 - **Status**: Open.
 
 ### SD-195 — The GPU recovery action is taken from GSP-RM's recovery events only
@@ -509,6 +509,57 @@ a new entry starts at SD-26.
   `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
 - **Status**: open.
 
+### SD-24: the membar WAR is set on client TLB invalidates after most maps, not only on downgrades
+- **Stock:** `kgmmuInvalidateTlb_GM107` (`kern_gmmu_gm107.c:230-235`, 620.85.02) calls
+  `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop), which
+  sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in `MMU_INVALIDATE` (`kern_gmmu_tu102.c:181-182`). 620.73.04 does so on
+  every GPU nvdriver runs under GSP-RM (`g_kern_gmmu_nvoc.c:513-521`; only T234D, T238D and T264D have an empty
+  callback). 580.178.04 does it on Turing only (`g_kern_gmmu_nvoc.c:577-585`), but in both the UVM driver sets the same
+  two bits in its own invalidates after an unmap, on Ampere and Ada too (`uvm_ampere_host.c:243-251` in 580.178.04).
+- **nvdriver:** `Ga10xMem::tlb_invalidate` sets both bits on every GSP-RM GPU (`0x8000_00c1`, or `0x8000_00c3` for
+  all PDBs), also for callers that only mapped something. Only the invalidate that ends a complete UVM external map
+  leaves them out, as stock's does (`SysmemPageTree::flush_tlb_after_map`), and only while the tree owes no older
+  invalidate. BAR1 invalidates on Ampere and later keep the 580.178.04 form without the bits, although 620.73.04 sets
+  them for a BAR1 unmap too: BAR1 maps no system memory, so a late write there cannot land in pages that went back to
+  the kernel.
+- **Why:** without the barrier, an engine write already translated through a dropped entry can land after the pages
+  go back to the kernel. That is the leading suspect for the 2026-12-17 memory corruption, which showed
+  up once the PAT pool no longer held freed WC/UC pages back. Setting the bits on upgrades too costs a little
+  latency and is never wrong.
+- **Stock's likely reason:** guess: it skips the system membar on upgrades because nothing in flight can be using a mapping
+  that does not exist yet.
+- **Suspect it when:** map-heavy workloads other than UVM external maps (RM maps, managed memory) have noticeably
+  higher latency than stock. The fix is `Ga10xMem::tlb_invalidate_with` from callers that only added entries.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`VfTlbInvalidate::MEMBAR_WAR`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`tlb_invalidate`), `src/nvidia/kernel/uvm_node.rs` (`flush_tlb_after_map`).
+- **Status:** open.
+
+### SD-25: some families do not evict the L2 when GPU-cached sysmem is freed or unmapped
+- **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
+  before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
+  `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
+  Hopper and later use `kmemsysCacheOp_GH100`. From Ampere on, an unmap of system memory mapped through the L2 does the
+  same (`kmemsysNeedInvalidateGpuCacheOnUnmap_T194`): RM after the TLB invalidate (`dmaFreeMapping_GM107`), UVM with a
+  host method before it clears the PTEs (`uvm_ext_gpu_map_destroy`, 580.178.04 `uvm_map_external.c:1279-1295`).
+  Turing evicts when it maps instead (`kmemsysNeedInvalidateGpuCacheOnMap_GV100`).
+- **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
+  its own sequence (`gb20x_evict_sysmem`, #1835). Maxwell, Pascal and Volta evict through the live engine (SD-70).
+  Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
+  Unmaps evict on Ampere and Ada only, on both paths with the registers and after the TLB invalidate completed. The
+  map on Turing does not evict yet. Stock's RM has a flag per mapping. Here an RM unmap looks at the first page in each
+  2 MiB, and a memory mapper's unmap, the free of a range (`unsparsify_range`) or of a VA space at none: once a GPU has
+  had such a mapping, a mapper's unmap, a freed range with a 4 KiB page table and a freed VA space evict even without
+  one.
+- **Why:** the GH100 sequence was not derived for this change. After the TLB invalidate no engine can bring a line back.
+- **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs, or old data read
+  through a new mapping of system memory on Turing, Hopper and later.
+- **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
+  (`evict_sysmem_from_l2`, `invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`unmap4k_range_seen`, `unsparsify_range`), `src/nvidia/kernel/gsp_route.rs` (`exec_mm_op`),
+  `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
+- **Status:** open (Turing maps, Hopper and later).
+
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
 - **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
   into BAR1 (580.178.04 `nv-dmabuf.c:1089-1096`), and the last unmap releases it. `nv_dma_buf_mmap` (`:1230`) maps
@@ -591,6 +642,30 @@ a new entry starts at SD-26.
   (`sync_dma_vas`, `pre_unmap_memory_dma`, `ga10x_unmap_root`, the sparse reservation and its free).
 - **Status:** open.
 
+### SD-149: GA10x MMU v2 walks read the PD0 entries they need back from video memory
+- **Stock:** the CPU-RM's walker reads no page-table entry from the GPU (580.178.04 and 620.85.02,
+  `libraries/mmu/mmu_walk*.c`): what each entry holds and which sub-level tables exist is in CPU memory (SD-108). A
+  sparse free (`_gvaspaceInternalFree` -> `mmuWalkUnmap`, `mmuWalkReleaseEntries`) writes the range's entries, flushes
+  once (`kbusFlushSingle_GV100`: one `MEM_RD32` through a CPU mapping of video memory) and invalidates the TLB once
+  (`kgmmuInvalidateTlb_GM107`: a read of `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` for one pending, three writes, the
+  poll). Three uncached reads in all.
+- **nvdriver:** keeps the address of the PD0 table of recently walked 512 MiB regions (`pd0_cache`) but nothing below.
+  A walk reads each 2 MiB slot it visits (the PD0 entry's two words; with the slot's 64 KiB entry where a range's end
+  cuts a 64 KiB page) through the BAR1 window, once per call: a free of a 64 KiB sparse range into which video memory
+  was mapped (the Vulkan CTS `memory.allocation` shape) reads 2 words, then flushes and invalidates as stock does. Five
+  uncached reads in all; each read of a word through the window is one 8-byte read on a 64-bit kernel
+  (`nv_rs_pci_bar1_wc_read64`). Maps, unmaps and sparse reservations read the slots they visit the same way.
+- **Why:** a CPU copy of the entries would have to be kept right by every place that writes a client v2 table, and one
+  that is missed writes through a stale table address (SD-108's reason).
+- **Stock's likely reason:** its walker needs the per-entry state anyway, to count entries and free tables.
+- **Suspect it when:** page-table operations cost more than stock's by a few uncached reads each on a link where those
+  are slow (Thunderbolt: about 3 µs a read), or an entry written by something other than `Ga10xMem` is acted on.
+- **Code:** `Pd0Slots::get`, `unsparsify_range`, `unmap4k_range_seen`, `sparsify_range`, `prepare_small_pt_seen` in
+  `src/nvidia/kernel/ga10x_mem.rs`; the free's bus accesses are pinned by
+  `a_sparse_free_of_the_vulkan_cts_shape_makes_these_bus_accesses_v2` and
+  `sparse_virtual_free_flushes_and_invalidates_once` (`gsp_route.rs`).
+- **Status:** open.
+
 ### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
 - **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
   (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`: `GENERIC_MEMORY_COMPRESSIBLE`
@@ -666,81 +741,6 @@ a new entry starts at SD-26.
   errors in the top 48 MiB, or a UVM bridge client gets a retired page.
 - **Code:** `src/nvidia/src/mmu/vram.rs` (`RetiredPages`, `uvm_pma_layout`), `src/nvidia/src/mmu/placement.rs`
   (`InternalHeap`), `apply_gv100_retired_pages` in `src/nvidia/kernel/rmapi_node.rs`, `nvenc_ucode_vram` in `pmu_bringup.rs`.
-- **Status:** open.
-
-### SD-24: the membar WAR is set on client TLB invalidates after most maps, not only on downgrades
-- **Stock:** `kgmmuInvalidateTlb_GM107` (`kern_gmmu_gm107.c:230-235`, 620.85.02) calls
-  `kgmmuSetTlbInvalidateMembarWarParameters_HAL` for every non-BAR2 PTE downgrade (unmap, permission drop), which
-  sets `SYS_MEMBAR_TRUE` and `ACK_GLOBALLY` in `MMU_INVALIDATE` (`kern_gmmu_tu102.c:181-182`). 620.73.04 does so on
-  every GPU nvdriver runs under GSP-RM (`g_kern_gmmu_nvoc.c:513-521`; only T234D, T238D and T264D have an empty
-  callback). 580.178.04 does it on Turing only (`g_kern_gmmu_nvoc.c:577-585`), but in both the UVM driver sets the same
-  two bits in its own invalidates after an unmap, on Ampere and Ada too (`uvm_ampere_host.c:243-251` in 580.178.04).
-- **nvdriver:** `Ga10xMem::tlb_invalidate` sets both bits on every GSP-RM GPU (`0x8000_00c1`, or `0x8000_00c3` for
-  all PDBs), also for callers that only mapped something. Only the invalidate that ends a complete UVM external map
-  leaves them out, as stock's does (`SysmemPageTree::flush_tlb_after_map`), and only while the tree owes no older
-  invalidate. BAR1 invalidates on Ampere and later keep the 580.178.04 form without the bits, although 620.73.04 sets
-  them for a BAR1 unmap too: BAR1 maps no system memory, so a late write there cannot land in pages that went back to
-  the kernel.
-- **Why:** without the barrier, an engine write already translated through a dropped entry can land after the pages
-  go back to the kernel. That is the leading suspect for the 2026-12-17 memory corruption, which showed
-  up once the PAT pool no longer held freed WC/UC pages back. Setting the bits on upgrades too costs a little
-  latency and is never wrong.
-- **Stock's likely reason:** guess: it skips the system membar on upgrades because nothing in flight can be using a mapping
-  that does not exist yet.
-- **Suspect it when:** map-heavy workloads other than UVM external maps (RM maps, managed memory) have noticeably
-  higher latency than stock. The fix is `Ga10xMem::tlb_invalidate_with` from callers that only added entries.
-- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`VfTlbInvalidate::MEMBAR_WAR`), `src/nvidia/kernel/ga10x_mem.rs`
-  (`tlb_invalidate`), `src/nvidia/kernel/uvm_node.rs` (`flush_tlb_after_map`).
-- **Status:** open.
-
-### SD-25: some families do not evict the L2 when GPU-cached sysmem is freed or unmapped
-- **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
-  before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
-  `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
-  Hopper and later use `kmemsysCacheOp_GH100`. From Ampere on, an unmap of system memory mapped through the L2 does the
-  same (`kmemsysNeedInvalidateGpuCacheOnUnmap_T194`): RM after the TLB invalidate (`dmaFreeMapping_GM107`), UVM with a
-  host method before it clears the PTEs (`uvm_ext_gpu_map_destroy`, 580.178.04 `uvm_map_external.c:1279-1295`).
-  Turing evicts when it maps instead (`kmemsysNeedInvalidateGpuCacheOnMap_GV100`).
-- **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
-  its own sequence (`gb20x_evict_sysmem`, #1835). Maxwell, Pascal and Volta evict through the live engine (SD-70).
-  Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
-  Unmaps evict on Ampere and Ada only, on both paths with the registers and after the TLB invalidate completed. The
-  map on Turing does not evict yet. Stock's RM has a flag per mapping. Here an RM unmap looks at the first page in each
-  2 MiB, and a memory mapper's unmap, the free of a range (`unsparsify_range`) or of a VA space at none: once a GPU has
-  had such a mapping, a mapper's unmap, a freed range with a 4 KiB page table and a freed VA space evict even without
-  one.
-- **Why:** the GH100 sequence was not derived for this change. After the TLB invalidate no engine can bring a line back.
-- **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
-- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs, or old data read
-  through a new mapping of system memory on Turing, Hopper and later.
-- **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
-  (`evict_sysmem_from_l2`, `invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/kernel/ga10x_mem.rs`
-  (`unmap4k_range_seen`, `unsparsify_range`), `src/nvidia/kernel/gsp_route.rs` (`exec_mm_op`),
-  `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
-- **Status:** open (Turing maps, Hopper and later).
-
-### SD-149: GA10x MMU v2 walks read the PD0 entries they need back from video memory
-- **Stock:** the CPU-RM's walker reads no page-table entry from the GPU (580.178.04 and 620.85.02,
-  `libraries/mmu/mmu_walk*.c`): what each entry holds and which sub-level tables exist is in CPU memory (SD-108). A
-  sparse free (`_gvaspaceInternalFree` -> `mmuWalkUnmap`, `mmuWalkReleaseEntries`) writes the range's entries, flushes
-  once (`kbusFlushSingle_GV100`: one `MEM_RD32` through a CPU mapping of video memory) and invalidates the TLB once
-  (`kgmmuInvalidateTlb_GM107`: a read of `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` for one pending, three writes, the
-  poll). Three uncached reads in all.
-- **nvdriver:** keeps the address of the PD0 table of recently walked 512 MiB regions (`pd0_cache`) but nothing below.
-  A walk reads each 2 MiB slot it visits (the PD0 entry's two words; with the slot's 64 KiB entry where a range's end
-  cuts a 64 KiB page) through the BAR1 window, once per call: a free of a 64 KiB sparse range into which video memory
-  was mapped (the Vulkan CTS `memory.allocation` shape) reads 2 words, then flushes and invalidates as stock does. Five
-  uncached reads in all; each read of a word through the window is one 8-byte read on a 64-bit kernel
-  (`nv_rs_pci_bar1_wc_read64`). Maps, unmaps and sparse reservations read the slots they visit the same way.
-- **Why:** a CPU copy of the entries would have to be kept right by every place that writes a client v2 table, and one
-  that is missed writes through a stale table address (SD-108's reason).
-- **Stock's likely reason:** its walker needs the per-entry state anyway, to count entries and free tables.
-- **Suspect it when:** page-table operations cost more than stock's by a few uncached reads each on a link where those
-  are slow (Thunderbolt: about 3 µs a read), or an entry written by something other than `Ga10xMem` is acted on.
-- **Code:** `Pd0Slots::get`, `unsparsify_range`, `unmap4k_range_seen`, `sparsify_range`, `prepare_small_pt_seen` in
-  `src/nvidia/kernel/ga10x_mem.rs`; the free's bus accesses are pinned by
-  `a_sparse_free_of_the_vulkan_cts_shape_makes_these_bus_accesses_v2` and
-  `sparse_virtual_free_flushes_and_invalidates_once` (`gsp_route.rs`).
 - **Status:** open.
 
 ### SD-177: a GA10x GPU's kernel-side area is larger than stock's reserved heap, so its free video memory reads lower
@@ -967,6 +967,26 @@ a new entry starts at SD-26.
   comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
+### SD-176: an empty UVM page table stays attached until a 2 MiB mapping needs its place
+
+- **Stock**: 580.178.04 `uvm_page_tree_put_ptes_async` (`uvm_mmu.c:1231-1360`; 620.73.04 `:1246-1375`) [A]. When the
+  last entry of a page table is released, it clears the PDE, invalidates the TLB and frees the table.
+- **nvdriver**: an unmap clears the entries and leaves the empty 4 KiB or 64 KiB table attached. An external mapping
+  that can use a 2 MiB PTE for a window first detaches the tables left there (`detach_tables_under_2m`), with one TLB
+  invalidate for the whole mapping, and the tree uses them again for its next page tables. Their memory goes when the
+  GPU VA space does. Not detached: tables under managed memory, under system memory that is not one DMA segment, and
+  under peer memory mapped through BAR1. Those windows keep 4 KiB or 64 KiB PTEs. The first external mapping over a
+  table that pageable memory (HMM) used does not detach it either: the HMM callback clears entries without the tree's
+  lock, so the tree still counts them as set (`PtPage::small_nonzero`) until that external mapping has been unmapped.
+- **Why**: a replacement counts on the table of a window it unmaps (`prepare_replace_small_tables`), so that it cannot
+  run out of memory after the old mapping is gone. An address that is mapped again with the same page size needs no
+  new table and no PDE write.
+- **Stock's likely reason**: guess: it frees the table's memory at once, and the next mapping may use any page size.
+- **Suspect it when**: a mapping at an address that was used before is slow to make or to access, or the page tables
+  of a long-running process take more memory than on stock.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`detach_tables_under_2m`, comment `stock divergence SD-176`).
+- **Status**: Open.
+
 ### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
 - **Stock:** at a VA space's end and at GPU removal, `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`,
   open-gpu-kernel-modules 615.71.09) migrates every device page of the GPU back to system memory and retries until
@@ -997,26 +1017,6 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_devmem_migrate_to_ram`); `src/nvidia/kernel/rmapi_node.rs`
   (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
 - **Status:** open.
-
-### SD-176: an empty UVM page table stays attached until a 2 MiB mapping needs its place
-
-- **Stock**: 580.178.04 `uvm_page_tree_put_ptes_async` (`uvm_mmu.c:1231-1360`; 620.73.04 `:1246-1375`) [A]. When the
-  last entry of a page table is released, it clears the PDE, invalidates the TLB and frees the table.
-- **nvdriver**: an unmap clears the entries and leaves the empty 4 KiB or 64 KiB table attached. An external mapping
-  that can use a 2 MiB PTE for a window first detaches the tables left there (`detach_tables_under_2m`), with one TLB
-  invalidate for the whole mapping, and the tree uses them again for its next page tables. Their memory goes when the
-  GPU VA space does. Not detached: tables under managed memory, under system memory that is not one DMA segment, and
-  under peer memory mapped through BAR1. Those windows keep 4 KiB or 64 KiB PTEs. The first external mapping over a
-  table that pageable memory (HMM) used does not detach it either: the HMM callback clears entries without the tree's
-  lock, so the tree still counts them as set (`PtPage::small_nonzero`) until that external mapping has been unmapped.
-- **Why**: a replacement counts on the table of a window it unmaps (`prepare_replace_small_tables`), so that it cannot
-  run out of memory after the old mapping is gone. An address that is mapped again with the same page size needs no
-  new table and no PDE write.
-- **Stock's likely reason**: guess: it frees the table's memory at once, and the next mapping may use any page size.
-- **Suspect it when**: a mapping at an address that was used before is slow to make or to access, or the page tables
-  of a long-running process take more memory than on stock.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`detach_tables_under_2m`, comment `stock divergence SD-176`).
-- **Status**: Open.
 
 ### SD-172: `UVM_MIGRATE` over pageable memory runs after the ioctl's locks, and not to a GPU yet
 - **Stock:** `uvm_api_migrate` (`uvm_migrate.c:839-1066`, open-gpu-kernel-modules 615.71.09) holds the VA space's
@@ -1147,6 +1147,24 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dma_adapter.c` (`dma_alloc_outside_pri_error`).
 - **Status:** open.
 
+### SD-171: `RMCTRL_FLAGS_COPYOUT_ON_ERROR` leaves `params` untouched on `NV_ERR_NOT_SUPPORTED`
+
+- **Stock:** `rpcRmApiControl_GSP` (580.178.04 `rpc.c:11064`, `control.c:315`; 620.85.02 `nvidia.ko`
+  `.text+0x421ac3..0x421c3c`) copies `rpc.params` back to the caller's parameter buffer for any non-zero RM status
+  when the control is exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (`0x800`), including `NV_ERR_NOT_SUPPORTED` (`0x56`).
+- **nvdriver:** `control_copies_params_on_error` copies complete error replies back for the `COPYOUT_ON_ERROR`
+  `NV04_DISPLAY_COMMON` controls (`0x0073_0108`, `0x0073_1341`, `0x0073_1343`, `0x0073_1383`) on every non-zero status
+  except `NV_ERR_NOT_SUPPORTED` (`0x56`).
+- **Why:** when GSP-RM answers `NV_ERR_NOT_SUPPORTED`, `route_control_reply` returns `None` so the host RM layer can
+  fall back to a native control handler, which reads `params` as the original caller request.
+- **Stock's likely reason:** stock `rpcRmApiControl_GSP` has no second native fallback handler after GSP-RM refuses a
+  GSP-routed control with `NV_ERR_NOT_SUPPORTED`.
+- **Suspect it when:** a caller of `0x0073_0108`, `0x0073_1341`, `0x0073_1343` or `0x0073_1383` expects GSP-RM output
+  fields to have been mutated inside `params` on an `NV_ERR_NOT_SUPPORTED` reply where no native handler took over.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`control_copies_params_on_error`, `route_control_reply`),
+  `src/nvidia/kernel/ga10x.rs` (`rm_control_reply`).
+- **Status:** open.
+
 ### SD-40: giving GSP-RM up after three unanswered requests does less than stock
 
 - **Stock**: `_kgspRpcRecvPoll` (580.178.04 `kernel_gsp.c`; `kgspRecvPoll_IMPL` in 615.71.09 and 620.85.02). The third
@@ -1163,6 +1181,44 @@ a new entry starts at SD-26.
 - **Suspect it when**: a monitoring tool does not learn that GSP-RM died, or either registry key has no effect.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
+
+### SD-180: a GPU whose DMA was revoked counts as gone for GSP-RM's RPCs
+
+- **Stock:** `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c:281`) refuses an RPC, and ends the wait for a reply after
+  the status queue was drained (`:2458`), when the GPU is not attached or marked lost. It does not look at the GPU's
+  DMA: `gpuCheckSysmemAccess` always returns true (`gpu.c:6034`). The wait for the suspend at the unload
+  (`kgspWaitForProcessorSuspend_TU102`) ends early only when the GPU is in reset or not attached (`timeoutCheck`,
+  `gpu_timeout.c:451`, and `_threadNodeCheckTimeout`, `thread_state.c:408`).
+- **nvdriver:** both also end while the driver has the GPU's DMA revoked (`nv_rs_pci_revoke_bus_master_for_suspend`),
+  although its registers may still read. Nothing is sent to it either. Bus Master is off then because a suspend found
+  the GPU lost, or because a PCIe error came while its diagnostic node was being opened or the GPU was being suspended.
+  It stays off until a resume or a slot reset succeeds.
+- **Why:** GSP-RM reads its requests and writes its replies by DMA, so no reply can come. Each wait would only hold the
+  RM API lock for up to 10 s.
+- **Stock's likely reason:** guess: it has no such state. It marks the GPU itself lost (`gpu.c:5120`).
+- **Suspect it when:** an RM call that was waiting for GSP-RM when the GPU was lost ends at once with an error, while
+  the GPU's registers still read. Later calls do not get that far: the GPU's slot is quarantined by then.
+- **Code:** `Ga10xGsp::gpu_gone` in `src/nvidia/kernel/ga10x_gsp.rs`.
+- **Status:** open.
+
+### SD-202: the wait for a GSP-RM reply sleeps after 1 ms, or after 50 us while another thread waits for the lock
+
+- **Stock:** `_kgspRpcRecvPoll` (580.178.04 `kernel_gsp.c:2338`; `kgspRecvPoll_IMPL` in 620.73.04, `:3929`) loops over
+  `osSpinLoop`, which is empty, until the reply or the timeout. It never sleeps. It yields the CPU when 2 s have passed
+  since the thread entered RM or last yielded (`threadStateYieldCpuIfNecessary`, `thread_state.c:255`).
+- **nvdriver:** spins for up to 1 ms, then polls with `usleep_range` of 20 to 25 us. While another thread waits for
+  `nv_rs_rmapi_lock` it sleeps after 50 us. A thread that waits for another lock which the owner holds as well is not
+  counted: the RM API lock of `gpu_owner.c` and the locks of the display module, which are taken before
+  `nv_rs_rmapi_lock`, and `nv_rs_uvm_lock`, which is taken after it. The waits at boot, suspend and unload and for the
+  memory scrubber go the same way (`poll_sleep`).
+- **Why:** a thread that waits for a mutex spins along as long as the owner is on a CPU (`mutex_spin_on_owner`,
+  `osq_lock`), so each waiter would use a core until the reply.
+- **Stock's likely reason:** guess: most replies come within microseconds, and a sleep adds its wake-up to each.
+- **Suspect it when:** controls that take longer than 1 ms come in steps of about 30 us; a control gets slower only
+  while other threads use the GPU; or a second thread uses a core for up to 1 ms per control during display or UVM
+  calls.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`keep_rpc_spinning`, `poll_sleep`; comment `stock divergence SD-202`).
+- **Status:** open.
 
 ### SD-59: GSP-RM's `NOT_SUPPORTED` for the ECC status is remembered
 
@@ -1240,62 +1296,6 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
 - **Status:** open.
 
-### SD-171: `RMCTRL_FLAGS_COPYOUT_ON_ERROR` leaves `params` untouched on `NV_ERR_NOT_SUPPORTED`
-
-- **Stock:** `rpcRmApiControl_GSP` (580.178.04 `rpc.c:11064`, `control.c:315`; 620.85.02 `nvidia.ko`
-  `.text+0x421ac3..0x421c3c`) copies `rpc.params` back to the caller's parameter buffer for any non-zero RM status
-  when the control is exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (`0x800`), including `NV_ERR_NOT_SUPPORTED` (`0x56`).
-- **nvdriver:** `control_copies_params_on_error` copies complete error replies back for the `COPYOUT_ON_ERROR`
-  `NV04_DISPLAY_COMMON` controls (`0x0073_0108`, `0x0073_1341`, `0x0073_1343`, `0x0073_1383`) on every non-zero status
-  except `NV_ERR_NOT_SUPPORTED` (`0x56`).
-- **Why:** when GSP-RM answers `NV_ERR_NOT_SUPPORTED`, `route_control_reply` returns `None` so the host RM layer can
-  fall back to a native control handler, which reads `params` as the original caller request.
-- **Stock's likely reason:** stock `rpcRmApiControl_GSP` has no second native fallback handler after GSP-RM refuses a
-  GSP-routed control with `NV_ERR_NOT_SUPPORTED`.
-- **Suspect it when:** a caller of `0x0073_0108`, `0x0073_1341`, `0x0073_1343` or `0x0073_1383` expects GSP-RM output
-  fields to have been mutated inside `params` on an `NV_ERR_NOT_SUPPORTED` reply where no native handler took over.
-- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`control_copies_params_on_error`, `route_control_reply`),
-  `src/nvidia/kernel/ga10x.rs` (`rm_control_reply`).
-- **Status:** open.
-
-### SD-180: a GPU whose DMA was revoked counts as gone for GSP-RM's RPCs
-
-- **Stock:** `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c:281`) refuses an RPC, and ends the wait for a reply after
-  the status queue was drained (`:2458`), when the GPU is not attached or marked lost. It does not look at the GPU's
-  DMA: `gpuCheckSysmemAccess` always returns true (`gpu.c:6034`). The wait for the suspend at the unload
-  (`kgspWaitForProcessorSuspend_TU102`) ends early only when the GPU is in reset or not attached (`timeoutCheck`,
-  `gpu_timeout.c:451`, and `_threadNodeCheckTimeout`, `thread_state.c:408`).
-- **nvdriver:** both also end while the driver has the GPU's DMA revoked (`nv_rs_pci_revoke_bus_master_for_suspend`),
-  although its registers may still read. Nothing is sent to it either. Bus Master is off then because a suspend found
-  the GPU lost, or because a PCIe error came while its diagnostic node was being opened or the GPU was being suspended.
-  It stays off until a resume or a slot reset succeeds.
-- **Why:** GSP-RM reads its requests and writes its replies by DMA, so no reply can come. Each wait would only hold the
-  RM API lock for up to 10 s.
-- **Stock's likely reason:** guess: it has no such state. It marks the GPU itself lost (`gpu.c:5120`).
-- **Suspect it when:** an RM call that was waiting for GSP-RM when the GPU was lost ends at once with an error, while
-  the GPU's registers still read. Later calls do not get that far: the GPU's slot is quarantined by then.
-- **Code:** `Ga10xGsp::gpu_gone` in `src/nvidia/kernel/ga10x_gsp.rs`.
-- **Status:** open.
-
-### SD-202: the wait for a GSP-RM reply sleeps after 1 ms, or after 50 us while another thread waits for the lock
-
-- **Stock:** `_kgspRpcRecvPoll` (580.178.04 `kernel_gsp.c:2338`; `kgspRecvPoll_IMPL` in 620.73.04, `:3929`) loops over
-  `osSpinLoop`, which is empty, until the reply or the timeout. It never sleeps. It yields the CPU when 2 s have passed
-  since the thread entered RM or last yielded (`threadStateYieldCpuIfNecessary`, `thread_state.c:255`).
-- **nvdriver:** spins for up to 1 ms, then polls with `usleep_range` of 20 to 25 us. While another thread waits for
-  `nv_rs_rmapi_lock` it sleeps after 50 us. A thread that waits for another lock which the owner holds as well is not
-  counted: the RM API lock of `gpu_owner.c` and the locks of the display module, which are taken before
-  `nv_rs_rmapi_lock`, and `nv_rs_uvm_lock`, which is taken after it. The waits at boot, suspend and unload and for the
-  memory scrubber go the same way (`poll_sleep`).
-- **Why:** a thread that waits for a mutex spins along as long as the owner is on a CPU (`mutex_spin_on_owner`,
-  `osq_lock`), so each waiter would use a core until the reply.
-- **Stock's likely reason:** guess: most replies come within microseconds, and a sleep adds its wake-up to each.
-- **Suspect it when:** controls that take longer than 1 ms come in steps of about 30 us; a control gets slower only
-  while other threads use the GPU; or a second thread uses a core for up to 1 ms per control during display or UVM
-  calls.
-- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`keep_rpc_spinning`, `poll_sleep`; comment `stock divergence SD-202`).
-- **Status:** open.
-
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK
@@ -1350,6 +1350,56 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`start_pex_util_counters`, `pex_util_counters`) and its two callers
   in `src/nvidia/kernel/rmapi_engine.rs`.
 - **Status:** open. The write was not run on a card.
+
+## NVLink
+
+### SD-154: reading or clearing the error counters of a GV100 link that is not active, or that cannot be read, is an error
+
+- **Stock:** `_nv047333rm` (580.178.04, `0x20803050`) reads the counters of each link that the discovery table of the
+  GPU lists, also when the link is not active. The register reads give no status, so a register that does not answer
+  becomes a count. `_nv038425rm` (`0x20803051`) clears them in the same way: it sets bits in the control registers of
+  the link and writes back what it read, also a fault word. In other registers it clears throughput counters (bits 1
+  and 3) and sets a bit for bit 21. Bits 0 and 2 give `INVALID_ARGUMENT`.
+- **nvdriver:** `counters_gv100` answers `NOT_SUPPORTED` for a link that nvdriver has not brought up. A PRI fault word
+  (`0xbadXXXXX` or all ones) also gives `NOT_SUPPORTED` if the link state register of that link gives one too; if not,
+  the word is taken as a count. A fault word for the lane order (`0x3000`), which is not a count, always gives
+  `NOT_SUPPORTED`. It writes no counts with an error. `clear_counters_gv100` gives `NOT_SUPPORTED`, and clears nothing,
+  for the same links and for bits 0 to 3 and 21. It also gives `NOT_SUPPORTED` when a control register reads as a fault
+  word. It does not write that register, but the registers and links before it are already cleared.
+- **Why:** a count that was not read must not look like a count, and a counter that was not cleared must not look
+  cleared. NVML asks only for links that `0x20803002` gives as active, and only for bits 8 to 17 and 20.
+- **Stock's likely reason:** guess: it starts all links itself, and its register access reports a fault in the log only.
+- **Suspect it when:** `nvidia-smi nvlink -e` shows an error for a link where stock shows a number.
+- **Code:** `src/nvidia/src/rmapi/providers/nvlink.rs` (`counters_gv100`,
+  `link_counters`, `clear_counters_gv100`).
+- **Status:** open.
+
+### SD-199: a GV100 that is alone gets no NVLink PLL or PHY start
+
+- **Stock:** seen on one Quadro GV100 without a bridge (580.178.04, 2026-12-25; two runs with the default settings,
+  one with `NVreg_NvLinkDisable=1`). Its first power input takes about 10 W more from a certain moment on, which does
+  not come with NVLink disabled. That moment is not the open of the board: in one default run the input stayed at
+  13.5 W for 10 s (1132 MHz, no load) and rose when a CUDA program started. In the other it rose to 23 W before any
+  load, right after NVML had first been asked for the state of the links, among other things. The four links stayed in
+  state 0. The probable cause is that stock powers link hardware of a board without a partner, on some request. That
+  is a conclusion from these readings. Which request, and where in the driver, was not read.
+- **nvdriver:** with `nvlink=1` (the default) a GV100 boots MINION, the link microcontroller, if its firmware is
+  there, and sets up the clock words and resets of its links. The commands that start the link PLLs and the PHYs
+  (`INITRXTERM`, `INITPLL`, `INITPHY`), the calibration and the training are sent only once two GV100s are running
+  with MINION booted, and then to the links of both, bridged or not. Bridged links are then trained and used. A GV100
+  that is alone does not get these commands.
+- **Why:** a link needs a partner, and nvdriver looks for one only among the GPUs it runs itself. On a board that is
+  alone the power would buy nothing. Under a load that stock held at 238 W with and without NVLink, stock without it
+  ran the cores about 1% faster (1322 against 1304 MHz).
+- **Stock's likely reason:** guess: its NVLink library brings the links up as far as they get before it knows
+  whether anything is connected.
+- **Suspect it when:** (expected from the above, not measured on nvdriver) after a CUDA program has started (perhaps
+  also after an NVML query), a single GV100 draws 8 to 10 W less than on stock at the same clocks (before that, stock
+  draws no more either); the split between its power inputs differs from stock's; its power rises when a second GV100
+  is opened.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`set_nvlink_ready_and_train`, comment `stock divergence SD-199`).
+- **Status:** open. Not measured: nvdriver's power beside stock's at the same clocks, nvdriver's power with two GV100s
+  open, and a V100 PCIe or SXM2 on stock.
 
 ## Channel preemption
 
@@ -1450,70 +1500,6 @@ a new entry starts at SD-26.
 
 ## System sleep and teardown
 
-### SD-48: system sleep ends the programs' GPU work instead of saving it
-
-- **Stock**: `gpuPowerManagementEnter` (580.178.04 `gpu_suspend.c`) unloads the state with `GPU_STATE_FLAGS_PRESERVING`
-  and sends `UNLOADING_GUEST_DRIVER` with `bInPMTransition` 1. GSP-RM's state and the driver's own video memory are
-  saved, and the channels exist again after the resume. The contents of ordinary client video memory are not kept by
-  default in 580.178.04; 620.85.02 keeps them.
-- **nvdriver**: a full teardown. Every program's channel gets `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (45) in its error
-  notifier and its listeners are woken, then GSP-RM's clients are freed, then GSP-RM is unloaded with `bInPMTransition`
-  0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset, CUDA returns an error, programs must start over.
-  A busy notifier (an overlapping DMA unmap) is waited for at most 100 ms over all channels (`RC_ALL_BUSY_MS`); then
-  the channel's listeners are woken without an error code. In normal operation the wait has no limit (SD-32).
-  When such a program exits, UVM gives its memory back without an unmap or an `UNSET_PAGE_DIRECTORY`, which the new
-  GSP-RM could not confirm (`SysmemPageTree::lost_and_stopped`); after a stop that was not confirmed it stays held.
-- **Why**: nothing saves GSP-RM's state or the video memory yet.
-- **Stock's likely reason**: users expect their programs to survive a sleep.
-- **Suspect it when**: a program loses its GPU context or stops with Xid 45 in its notifiers after a system sleep.
-- **Code**: `gsp_route::fail_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
-- **Status**: Open.
-
-### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
-
-- **Stock**: `osHandleGpuLost` (580.178.04 `osinit.c`) runs wherever a register read finds the GPU gone. It logs
-  Xid 79, posts `GPU_UNAVAILABLE` to the subdevices, writes `ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS` to every
-  channel and wakes its listeners, whether the write worked or not. Callbacks of kernel clients run at once.
-- **nvdriver**: the same notifications (`ChannelsEnd::Lost`), with these differences:
-  - only where a lost GPU is quarantined: it was lost during a suspend, was found removed or revoked when the runtime
-    ends, or had a PCIe error while its diagnostic node was open. An ordinary frozen PCIe error goes through the normal
-    teardown: code 45, with access to the GPU;
-  - no Xid 79 line;
-  - a notifier in video memory is not written; the channel's listeners are woken all the same;
-  - the driver's own copy channels (`uvm_kchan`, `ga10x_scrub`) get no code: nothing reads their notifiers, and a
-    quarantined GPU takes no more work;
-  - callbacks of kernel clients are queued, and normally dropped with the GPU's event state before they run;
-  - a busy notifier is waited for as in SD-48: at most 100 ms over all channels, then the listeners are woken without
-    an error code.
-- **Why**: the quarantine is the one place that knows of the loss and may not touch the GPU; callbacks cannot run under
-  the RM API node lock, which it holds.
-- **Stock's likely reason**: every program should hear of the loss as soon as anything notices it.
-- **Suspect it when**: a program hangs, or reports Xid 45, after its GPU fell off the bus.
-- **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
-- **Status**: Open.
-
-### SD-83: runtime D3 is opt-in and works only while no client has the GPU open
-
-- **Stock**: `NVreg_DynamicPowerManagement` defaults to 3: the GPU powers down after a period of inactivity on Ampere or
-  later notebooks (mode 2, fine-grained), and never elsewhere. Mode 1 (coarse-grained) powers it down while it is not
-  initialized (580.178.04 `nv-reg.h:617-638`, `:969`). In mode 2 clients stay open: their video memory is kept in
-  self-refresh or saved to system memory (`nv-reg.h:640-654`).
-- **nvdriver**: `rtd3_enable=1` (default 0) allows runtime PM at probe, with an autosuspend delay of `rtd3_delay_ms`
-  (default 500). Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only
-  without a client, as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
-  (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
-  D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
-  the suspend needs. `NVreg_DynamicPowerManagement` has no effect.
-- **Why**: a runtime suspend forgets that the client heap is zeroed, so each resume zeroes all of it again (~95 GiB on
-  GB202). That is too much to do by default, and mode 2 needs a video memory save or self-refresh that is not wired.
-- **Stock's likely reason**: guess: an idle notebook GPU costs battery life, and applications such as a compositor keep
-  the GPU open for the whole session.
-- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open, or it is a GV100), or
-  the first open after an idle time is slow with `rtd3_enable=1`.
-- **Code**: `rtd3_enable` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`),
-  `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
-- **Status**: Open.
-
 ### SD-39: system sleep waits at most 12 s for calls inside the driver, then refuses
 - **Stock:** suspend takes `nv_system_pm_lock` for writing (`nv.c`, `nv_set_system_power_state`, 620.73.04) and waits
   for the tasks inside without a limit. Every file operation takes it for reading.
@@ -1533,6 +1519,25 @@ a new entry starts at SD-26.
   from that on machines with several GPUs.
 - **Code:** `kernel-open/nvidia/entry_gate.c`, `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_system_suspend`).
 - **Status:** open.
+
+### SD-48: system sleep ends the programs' GPU work instead of saving it
+
+- **Stock**: `gpuPowerManagementEnter` (580.178.04 `gpu_suspend.c`) unloads the state with `GPU_STATE_FLAGS_PRESERVING`
+  and sends `UNLOADING_GUEST_DRIVER` with `bInPMTransition` 1. GSP-RM's state and the driver's own video memory are
+  saved, and the channels exist again after the resume. The contents of ordinary client video memory are not kept by
+  default in 580.178.04; 620.85.02 keeps them.
+- **nvdriver**: a full teardown. Every program's channel gets `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (45) in its error
+  notifier and its listeners are woken, then GSP-RM's clients are freed, then GSP-RM is unloaded with `bInPMTransition`
+  0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset, CUDA returns an error, programs must start over.
+  A busy notifier (an overlapping DMA unmap) is waited for at most 100 ms over all channels (`RC_ALL_BUSY_MS`); then
+  the channel's listeners are woken without an error code. In normal operation the wait has no limit (SD-32).
+  When such a program exits, UVM gives its memory back without an unmap or an `UNSET_PAGE_DIRECTORY`, which the new
+  GSP-RM could not confirm (`SysmemPageTree::lost_and_stopped`); after a stop that was not confirmed it stays held.
+- **Why**: nothing saves GSP-RM's state or the video memory yet.
+- **Stock's likely reason**: users expect their programs to survive a sleep.
+- **Suspect it when**: a program loses its GPU context or stops with Xid 45 in its notifiers after a system sleep.
+- **Code**: `gsp_route::fail_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
+- **Status**: Open.
 
 ### SD-170: `s2idle_keep_gpu` leaves a GPU in use powered during suspend-to-idle
 
@@ -1597,6 +1602,51 @@ a new entry starts at SD-26.
 - **Suspect it when**: a suspend fails or takes long with little free system memory, or a program computes wrong results
   after a sleep. A kernel of about 5 ms that the pause does interrupt never ends, with stock 580.196.07 neither.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
+- **Status**: Open.
+
+### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
+
+- **Stock**: `osHandleGpuLost` (580.178.04 `osinit.c`) runs wherever a register read finds the GPU gone. It logs
+  Xid 79, posts `GPU_UNAVAILABLE` to the subdevices, writes `ROBUST_CHANNEL_GPU_HAS_FALLEN_OFF_THE_BUS` to every
+  channel and wakes its listeners, whether the write worked or not. Callbacks of kernel clients run at once.
+- **nvdriver**: the same notifications (`ChannelsEnd::Lost`), with these differences:
+  - only where a lost GPU is quarantined: it was lost during a suspend, was found removed or revoked when the runtime
+    ends, or had a PCIe error while its diagnostic node was open. An ordinary frozen PCIe error goes through the normal
+    teardown: code 45, with access to the GPU;
+  - no Xid 79 line;
+  - a notifier in video memory is not written; the channel's listeners are woken all the same;
+  - the driver's own copy channels (`uvm_kchan`, `ga10x_scrub`) get no code: nothing reads their notifiers, and a
+    quarantined GPU takes no more work;
+  - callbacks of kernel clients are queued, and normally dropped with the GPU's event state before they run;
+  - a busy notifier is waited for as in SD-48: at most 100 ms over all channels, then the listeners are woken without
+    an error code.
+- **Why**: the quarantine is the one place that knows of the loss and may not touch the GPU; callbacks cannot run under
+  the RM API node lock, which it holds.
+- **Stock's likely reason**: every program should hear of the loss as soon as anything notices it.
+- **Suspect it when**: a program hangs, or reports Xid 45, after its GPU fell off the bus.
+- **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
+- **Status**: Open.
+
+### SD-83: runtime D3 is opt-in and works only while no client has the GPU open
+
+- **Stock**: `NVreg_DynamicPowerManagement` defaults to 3: the GPU powers down after a period of inactivity on Ampere or
+  later notebooks (mode 2, fine-grained), and never elsewhere. Mode 1 (coarse-grained) powers it down while it is not
+  initialized (580.178.04 `nv-reg.h:617-638`, `:969`). In mode 2 clients stay open: their video memory is kept in
+  self-refresh or saved to system memory (`nv-reg.h:640-654`).
+- **nvdriver**: `rtd3_enable=1` (default 0) allows runtime PM at probe, with an autosuspend delay of `rtd3_delay_ms`
+  (default 500). Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only
+  without a client, as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
+  (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
+  D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
+  the suspend needs. `NVreg_DynamicPowerManagement` has no effect.
+- **Why**: a runtime suspend forgets that the client heap is zeroed, so each resume zeroes all of it again (~95 GiB on
+  GB202). That is too much to do by default, and mode 2 needs a video memory save or self-refresh that is not wired.
+- **Stock's likely reason**: guess: an idle notebook GPU costs battery life, and applications such as a compositor keep
+  the GPU open for the whole session.
+- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open, or it is a GV100), or
+  the first open after an idle time is slow with `rtd3_enable=1`.
+- **Code**: `rtd3_enable` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`),
+  `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
 - **Status**: Open.
 
 ## DisplayPort link training
@@ -1709,6 +1759,42 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_kick_window_update`).
 - **Status:** open.
 
+### SD-242: sole-GPU `ALLOC_DEVICE` and clientless permission keys fall back to enumeration index when RM `0x00000205` cannot answer
+- **Stock:** in 580.178.04 `nv-modeset-kernel.o_binary` `_nv003166kms` (`nvkms-rm.c` `nvRmAllocDeviceEvo`,
+  `.text+0x62e47..0x62fd3`, `0x63280..0x636bb`) and 620.85.02 `nvRmAllocDeviceEvo` (`.text+0x89567..0x89874`,
+  `0x89f38..0x89f99`), an explicit `rmDeviceId != 0xffff` queries `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (`0x00000201`)
+  and `NV0000_CTRL_CMD_GPU_GET_ID_INFO` (`0x00000202`) on RM's client, opening only attached GPUs whose
+  `deviceInstance == rmDeviceId` and failing `0x0080` (`NV01_DEVICE_0`) allocation if none matches. Even the
+  `rmDeviceId == 0xffff` sole-GPU path opens the single enumerated GPU and then requires `0x00000202` to succeed
+  (`.text+0x6366f..0x63699`).
+- **nvdriver:** when `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` (`0x00000205`) answers for at least one enumerated GPU, or
+  when more than one GPU is enumerated (or a sole GPU is requested under a nonzero `rm_device_id`),
+  `kms_open_for_rm_device` matches strictly by RM's `deviceInstance` and fails closed (`-ENOENT` when no answering GPU
+  matches `rm_device_id`; `-EPROTO` when RM returns an out-of-range `deviceInstance >= NV_RS_KMS_MAX_GPUS`; `-ENODATA`
+  when no GPU answers on a multi-GPU host or for a nonzero `rm_device_id` on a single-GPU host; `-ENODEV` if the opened
+  device lacks a pinned `rm_open` attachment, has no live RM client, or its pinned instance does not match). Likewise,
+  `kms_resolve_rm_device_instance` requires `0x00000205` to succeed during display-session setup, and on any RM-attached
+  device (`rm_open` or `h_client != 0`) `kms_device_perm_rm_inst` requires a valid `0x00000205` query to establish its
+  latched permission key (reusing that latched key for later permission operations without re-querying RM). Only pure
+  clientless software/offline paths (`!rm_open && h_client == 0` with `-ENODATA` from RM) fall back to the enumeration
+  index: `kms_open_for_rm_device` for `rm_device_id == 0` when a single GPU is enumerated and `0x00000205` answers for
+  none (still requiring pinned `rm_open` + `deviceInstance == 0` if `kms_open_device` attaches to RM), and
+  `kms_device_perm_rm_inst` via `kms_find_device_instance_strict` on a clientless software KMS device that never
+  attached to RM (on either single- or multi-GPU hosts).
+- **Why:** headless, virtual-display, and offline unit-test fixtures exercise `NVKMS_IOCTL_ALLOC_DEVICE` and DRM
+  permission grants without an attached RM session answering `0x00000205`, while `ALLOC_DEVICE` opens on multi-GPU hosts
+  (and nonzero sole-GPU requests), out-of-range RM replies, and all RM-attached KMS devices fail closed rather than
+  risking cross-GPU binding or cross-GPU grant revocation.
+- **Stock's likely reason:** Guess: stock NVKMS has no offline unit-test or clientless placeholder mode
+  (`nv_drm_dev_load` refuses `-ENODEV` when `nvKms->allocateDevice` fails, 580.178.04 `nvidia-drm-drv.c:711`, SD-62).
+- **Suspect it when:** on a single-GPU host where the GPU never attaches to RM (`!rm_open && h_client == 0`),
+  `ALLOC_DEVICE(0)` opens that clientless device by enumeration index `0` instead of refusing it, or on a single- or
+  multi-GPU host a clientless placeholder KMS device (`!rm_open && h_client == 0`) keys DRM permission grants/revokes by
+  its PCI enumeration index via `kms_find_device_instance_strict` rather than an RM `deviceInstance`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_rm_query_device_instance`, `kms_device_perm_rm_inst`,
+  `kms_open_verified_rm_device`, `kms_open_for_rm_device`).
+- **Status:** open.
+
 ### SD-53: a window-off is confirmed from the armed window state, and a stuck window is not forced idle
 - **Stock:** before it frees a surface, `nvEvoClearSurfaceUsage` (620.85.02 `nvkms-flip.c:1187-1215`) syncs the core
   channel and every window channel with `nvRMSyncEvoChannel`, up to 2 s each. To idle layers, `nvIdleLayerChannels`
@@ -1738,6 +1824,36 @@ a new entry starts at SD-26.
 - **Suspect it when:** a GPU with monitors shows no connector. dmesg: `no display channels, so displays 0x.. are not offered`.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`),
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
+- **Status:** open.
+
+### SD-241: BAR1 kernel `vmap` is restricted to `drm_fbdev_ttm`, refuses PRIME export, and retries forced system memory on `-ENOMEM`, dynamic BAR1, or other kernel clients
+- **Stock:** in 580.178.04 `nvidia-drm-drv.c:2074-2078` and `nvidia-drm-gem-nvkms-memory.c:194-209, 325-387` (and
+  620.85.02), `nv_drm_dumb_create` allocates every dumb buffer with `useVideoMemory = nv_dev->hasVideoMemory`, maps a
+  persistent write-combined BAR1 pointer (`pWriteCombinedIORemapAddress`) up front (failing `nv_drm_dumb_create`
+  outright if video-memory allocation or BAR1 mapping fails), and returns that BAR1 pointer from
+  `__nv_drm_gem_nvkms_prime_vmap` for any caller without active-vmap drain tracking or a system-memory retry.
+- **nvdriver:** `nv_rs_gem_vmap_locked` refuses direct BAR1 kernel `vmap` (`-EOPNOTSUPP`) on userspace and untagged GEM
+  objects (#1525). Only the DRM device's registered `drm_fbdev_ttm` `drm_fb_helper` client (`nv_rs_is_fbdev_ttm_client`,
+  whose damage worker copies from a `vzalloc` shadow buffer via transient `vmap_local`/`vunmap_local` pairs) is tagged
+  `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation waits for
+  in-flight blits to drain before `iounmap`, and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when the initial allocation
+  returns `-ENOMEM`, lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or returns unscannable system memory.
+  Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
+  with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
+  system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
+  single-segment DMA mapping (`fbdev_sgt`) cannot be built.
+- **Why:** prevents untrusted or persistent kernel BAR1 mappings from outliving BAR1 revocation or GPU hot-unplug (#1525)
+  and keeps the fbdev console working across suspend/resume on small-BAR1 GPUs and above `MAX_PAGE_ORDER` on static-BAR1
+  GPUs.
+- **Stock's likely reason:** Guess: stock assumes a GPU is not hot-unplugged or BAR1-revoked while a PRIME or kernel
+  `vmap` consumer holds `pWriteCombinedIORemapAddress`.
+- **Suspect it when:** a non-`fbdev_ttm` kernel DRM client (e.g. `drm_log`) or a `C97E+` forced-sysmem fallback fails
+  `-ENOMEM` above single-segment DMA / `MAX_PAGE_ORDER` contiguous system-memory limits, an importer of a userspace dumb
+  buffer receives `-EOPNOTSUPP` on kernel `vmap`, or `drm_fbdev_ttm` falls back to system memory on a small-BAR1 GPU
+  (`bar1_cookie != 0`).
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
+  `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
+  `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
 - **Status:** open.
 
 ### SD-88: from window class C97E on, the primary plane scans out an imported buffer with one DMA segment
@@ -1876,72 +1992,6 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (comment `stock divergence SD-99`).
 - **Status:** open.
 
-### SD-242: sole-GPU `ALLOC_DEVICE` and clientless permission keys fall back to enumeration index when RM `0x00000205` cannot answer
-- **Stock:** in 580.178.04 `nv-modeset-kernel.o_binary` `_nv003166kms` (`nvkms-rm.c` `nvRmAllocDeviceEvo`,
-  `.text+0x62e47..0x62fd3`, `0x63280..0x636bb`) and 620.85.02 `nvRmAllocDeviceEvo` (`.text+0x89567..0x89874`,
-  `0x89f38..0x89f99`), an explicit `rmDeviceId != 0xffff` queries `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (`0x00000201`)
-  and `NV0000_CTRL_CMD_GPU_GET_ID_INFO` (`0x00000202`) on RM's client, opening only attached GPUs whose
-  `deviceInstance == rmDeviceId` and failing `0x0080` (`NV01_DEVICE_0`) allocation if none matches. Even the
-  `rmDeviceId == 0xffff` sole-GPU path opens the single enumerated GPU and then requires `0x00000202` to succeed
-  (`.text+0x6366f..0x63699`).
-- **nvdriver:** when `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` (`0x00000205`) answers for at least one enumerated GPU, or
-  when more than one GPU is enumerated (or a sole GPU is requested under a nonzero `rm_device_id`),
-  `kms_open_for_rm_device` matches strictly by RM's `deviceInstance` and fails closed (`-ENOENT` when no answering GPU
-  matches `rm_device_id`; `-EPROTO` when RM returns an out-of-range `deviceInstance >= NV_RS_KMS_MAX_GPUS`; `-ENODATA`
-  when no GPU answers on a multi-GPU host or for a nonzero `rm_device_id` on a single-GPU host; `-ENODEV` if the opened
-  device lacks a pinned `rm_open` attachment, has no live RM client, or its pinned instance does not match). Likewise,
-  `kms_resolve_rm_device_instance` requires `0x00000205` to succeed during display-session setup, and on any RM-attached
-  device (`rm_open` or `h_client != 0`) `kms_device_perm_rm_inst` requires a valid `0x00000205` query to establish its
-  latched permission key (reusing that latched key for later permission operations without re-querying RM). Only pure
-  clientless software/offline paths (`!rm_open && h_client == 0` with `-ENODATA` from RM) fall back to the enumeration
-  index: `kms_open_for_rm_device` for `rm_device_id == 0` when a single GPU is enumerated and `0x00000205` answers for
-  none (still requiring pinned `rm_open` + `deviceInstance == 0` if `kms_open_device` attaches to RM), and
-  `kms_device_perm_rm_inst` via `kms_find_device_instance_strict` on a clientless software KMS device that never
-  attached to RM (on either single- or multi-GPU hosts).
-- **Why:** headless, virtual-display, and offline unit-test fixtures exercise `NVKMS_IOCTL_ALLOC_DEVICE` and DRM
-  permission grants without an attached RM session answering `0x00000205`, while `ALLOC_DEVICE` opens on multi-GPU hosts
-  (and nonzero sole-GPU requests), out-of-range RM replies, and all RM-attached KMS devices fail closed rather than
-  risking cross-GPU binding or cross-GPU grant revocation.
-- **Stock's likely reason:** Guess: stock NVKMS has no offline unit-test or clientless placeholder mode
-  (`nv_drm_dev_load` refuses `-ENODEV` when `nvKms->allocateDevice` fails, 580.178.04 `nvidia-drm-drv.c:711`, SD-62).
-- **Suspect it when:** on a single-GPU host where the GPU never attaches to RM (`!rm_open && h_client == 0`),
-  `ALLOC_DEVICE(0)` opens that clientless device by enumeration index `0` instead of refusing it, or on a single- or
-  multi-GPU host a clientless placeholder KMS device (`!rm_open && h_client == 0`) keys DRM permission grants/revokes by
-  its PCI enumeration index via `kms_find_device_instance_strict` rather than an RM `deviceInstance`.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_rm_query_device_instance`, `kms_device_perm_rm_inst`,
-  `kms_open_verified_rm_device`, `kms_open_for_rm_device`).
-- **Status:** open.
-
-### SD-241: BAR1 kernel `vmap` is restricted to `drm_fbdev_ttm`, refuses PRIME export, and retries forced system memory on `-ENOMEM`, dynamic BAR1, or other kernel clients
-- **Stock:** in 580.178.04 `nvidia-drm-drv.c:2074-2078` and `nvidia-drm-gem-nvkms-memory.c:194-209, 325-387` (and
-  620.85.02), `nv_drm_dumb_create` allocates every dumb buffer with `useVideoMemory = nv_dev->hasVideoMemory`, maps a
-  persistent write-combined BAR1 pointer (`pWriteCombinedIORemapAddress`) up front (failing `nv_drm_dumb_create`
-  outright if video-memory allocation or BAR1 mapping fails), and returns that BAR1 pointer from
-  `__nv_drm_gem_nvkms_prime_vmap` for any caller without active-vmap drain tracking or a system-memory retry.
-- **nvdriver:** `nv_rs_gem_vmap_locked` refuses direct BAR1 kernel `vmap` (`-EOPNOTSUPP`) on userspace and untagged GEM
-  objects (#1525). Only the DRM device's registered `drm_fbdev_ttm` `drm_fb_helper` client (`nv_rs_is_fbdev_ttm_client`,
-  whose damage worker copies from a `vzalloc` shadow buffer via transient `vmap_local`/`vunmap_local` pairs) is tagged
-  `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation waits for
-  in-flight blits to drain before `iounmap`, and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when the initial allocation
-  returns `-ENOMEM`, lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or returns unscannable system memory.
-  Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
-  with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
-  system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
-  single-segment DMA mapping (`fbdev_sgt`) cannot be built.
-- **Why:** prevents untrusted or persistent kernel BAR1 mappings from outliving BAR1 revocation or GPU hot-unplug (#1525)
-  and keeps the fbdev console working across suspend/resume on small-BAR1 GPUs and above `MAX_PAGE_ORDER` on static-BAR1
-  GPUs.
-- **Stock's likely reason:** Guess: stock assumes a GPU is not hot-unplugged or BAR1-revoked while a PRIME or kernel
-  `vmap` consumer holds `pWriteCombinedIORemapAddress`.
-- **Suspect it when:** a non-`fbdev_ttm` kernel DRM client (e.g. `drm_log`) or a `C97E+` forced-sysmem fallback fails
-  `-ENOMEM` above single-segment DMA / `MAX_PAGE_ORDER` contiguous system-memory limits, an importer of a userspace dumb
-  buffer receives `-EOPNOTSUPP` on kernel `vmap`, or `drm_fbdev_ttm` falls back to system memory on a small-BAR1 GPU
-  (`bar1_cookie != 0`).
-- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
-  `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
-  `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
-- **Status:** open.
-
 ### SD-73: memory stays allocated while GSP-RM has not confirmed the free
 - **Stock:** `FreeSurfaceEvoRm` ignores the status of `nvRmApiFree` for a surface's memory (580.178.04
   `src/nvidia-modeset/src/nvkms-surface.c:146`), and RM only asserts GSP-RM's answer before it deletes its own object
@@ -1980,6 +2030,28 @@ a new entry starts at SD-26.
   `nv_rs_ioctl_syncobj_get_syncfd`).
 - **Status:** open.
 
+### SD-181: a fence that waits for a semaphore ends with an error when the GPU's GSP-RM session ends
+- **Stock:** a suspend keeps the semaphore surface and its waiters. When the surface goes, RM deletes the pending
+  waiters and tells nobody (`semsurfDestruct_IMPL`, 580.178.04 `sem_surf.c:904-971`). The fence of nvidia-drm ends when
+  its value is reached, else at its own timeout with `-ETIMEDOUT` (`nvidia-drm-fence.c:896`, `:762`).
+- **nvdriver:** when the session ends while the display module has the GPU open, which is what a suspend does, each
+  waiter with a kernel callback gets it: with status 0 if its value was reached, else with `NV_ERR_OPERATING_SYSTEM`,
+  and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
+  1,000 waits were pending) stays: the normal poll completes it if its value is reached, else its fence ends by its own
+  timeout and is not released. A value that is reached while the session ends, or only through a waiter in the other of
+  the two tables, can count as not reached. So can one in the fast table that cannot be read at that moment, because the
+  DMA mapping of its page on another GPU is being removed. In the other table the waiters of such a slot stay for the
+  normal poll, and a fence whose value is not reached then either ends by its own timeout. When a GPU is removed,
+  `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
+- **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
+  compositor for its whole timeout.
+- **Stock's likely reason:** guess: its channels come back after a suspend and go on with their work.
+- **Suspect it when:** a fence or a `sync_file` reports `-ENODEV` after a suspend.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`unpublish_fast_semsurf_gpu`, `end_rm_semsurf_callbacks`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_semsurf_rm_callback_ex`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_semsurf_waiter_fired`).
+- **Status:** open.
+
 ### SD-95: another device's DMA-BUF attach fails for memory without system pages
 - **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
   succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.
@@ -2013,29 +2085,62 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
-### SD-181: a fence that waits for a semaphore ends with an error when the GPU's GSP-RM session ends
-- **Stock:** a suspend keeps the semaphore surface and its waiters. When the surface goes, RM deletes the pending
-  waiters and tells nobody (`semsurfDestruct_IMPL`, 580.178.04 `sem_surf.c:904-971`). The fence of nvidia-drm ends when
-  its value is reached, else at its own timeout with `-ETIMEDOUT` (`nvidia-drm-fence.c:896`, `:762`).
-- **nvdriver:** when the session ends while the display module has the GPU open, which is what a suspend does, each
-  waiter with a kernel callback gets it: with status 0 if its value was reached, else with `NV_ERR_OPERATING_SYSTEM`,
-  and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
-  1,000 waits were pending) stays: the normal poll completes it if its value is reached, else its fence ends by its own
-  timeout and is not released. A value that is reached while the session ends, or only through a waiter in the other of
-  the two tables, can count as not reached. So can one in the fast table that cannot be read at that moment, because the
-  DMA mapping of its page on another GPU is being removed. In the other table the waiters of such a slot stay for the
-  normal poll, and a fence whose value is not reached then either ends by its own timeout. When a GPU is removed,
-  `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
-- **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
-  compositor for its whole timeout.
-- **Stock's likely reason:** guess: its channels come back after a suspend and go on with their work.
-- **Suspect it when:** a fence or a `sync_file` reports `-ENODEV` after a suspend.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`unpublish_fast_semsurf_gpu`, `end_rm_semsurf_callbacks`),
-  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_semsurf_rm_callback_ex`),
-  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_semsurf_waiter_fired`).
+## RM API objects
+
+### SD-244: VGPU_GET_VGPU_VERSION knows two releases, and its user range is always the host's
+- **Stock:** `cliresCtrlCmdVgpuGetVgpuVersion_IMPL` (620.85.02 `client_resource.c:5509-5528`, 580.178.04
+  `client_resource.c:4918-4937`, `0x137`) writes the host range of the build (`NV_VGPU_MIN/MAX_SUPPORTED_GRIDSW_VERSION_
+  EXTERNAL_*`, `vgpu_version.h`: 0x12.1 to 0x1a.1 in 580.178.04, 0x1a.1 to 0x1f.1 in 620.85.02) and the user range of
+  `KernelVgpuMgr`. That starts as the host range (`kvgpumgrConstruct_IMPL`, `kernel_vgpu_mgr.c:80-85`) and changes with
+  `NV0000_CTRL_CMD_VGPU_SET_VGPU_VERSION` (`0x138`, NON_PRIVILEGED) or, on a vGPU host or guest, the
+  `RMSetVGPUVersionMin/Max` registry keys (`vgpuInitRegistryOverWrite`, `objvgpu.c:226-253`).
+- **nvdriver:** answers with the range of the release the caller is served (the version `0x101` reports: the
+  negotiated one, else the driver's) when that is 580.178.04 or 620.85.02, both ranges the host's. For any other
+  release (the 615.71.09, 620.73.04 and 621.73.03 profiles, or another `driver_version`) it answers `NOT_SUPPORTED`
+  and leaves the buffer. `0x138` has no body (`NOT_SUPPORTED`), so the user range never changes.
+- **Why:** the range is a constant of each release's source, read only for these two; another release's range would be
+  a guess. A `0x138` that sets the range needs system-wide state nvdriver does not keep, and nvdriver runs no vGPU host
+  or guest.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** `0x137` gives `0x56` under a profile other than 620.85.02, or a vGPU tool sets a version range
+  with `0x138` and gets `0x56`.
+- **Code:** `src/nvidia/src/rmapi/client.rs` (`vgpu_version`, `VGPU_VERSION_RANGES`,
+  comment `stock divergence SD-244`).
 - **Status:** open.
 
-## RM API objects
+### SD-197: the SM issue throttle list is asked of GSP-RM at each query, and not answered with MIG on
+- **Stock:** `kgraphicsLoadStaticInfo_KERNEL` (620.85.02 `kernel_graphics.c:1446-1468`) asks GSP-RM once per GR engine
+  for `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x20800b05`) and keeps the list (none after
+  NOT_SUPPORTED). `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080123d`,
+  `subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`, `kernel_graphics.c:3468-3537`) reads the kept list: of the first
+  GR engine, or with MIG on of the GR engine of the caller's GPU instance.
+- **nvdriver:** the GA10x route sends `0x20800b05` (16,352 bytes) to GSP-RM at each `0x2080123d` and reads the first
+  GR engine's list from the reply. With MIG on it sends `0x2080123d` itself to GSP-RM, which has no KernelGraphics.
+- **Why:** the list does not change while GSP-RM runs, so the answers are the same; asking at the query keeps the
+  boot sequence as it is. The GPU instance of a MIG caller is not known on this route.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a trace shows a 16 KiB internal control for each SM issue throttle query, or a MIG client gets
+  INVALID_STATE (`0x40`) from `0x2080123d`.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`sm_issue_throttle_ctrl`, comment `stock divergence SD-197`),
+  `src/nvidia/src/rmapi/providers/kernel_graphics.rs`.
+- **Status:** open.
+
+### SD-204: GPU_GET_VIDEO_LINKS is refused with two or more attached GPUs
+- **Stock:** `cliresCtrlCmdGpuGetVideoLinks_IMPL` (620.85.02 `client_resource_sli.c:44-53`, `0x219`) is
+  `gpumgrGetSliLinks` (`gpu_mgr_sli.c:497-586`; 580.178.04 `gpu_mgr_sli.c:496`, the same code). It sets all 1152
+  bytes to `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a
+  row per attached GPU (its `gpuId`, then the ids of its peers) from `gpuSliLinkRoute`, which `RmInitScalability`
+  (`sli.c:268`) fills at attach for NVLink P2P peers (`gpuDetectNvlinkLinkFromGpus_GP100`,
+  `kern_gpu_gp100.c:213-306`; open RM has no video-bridge detection).
+- **nvdriver:** answers the first case as stock. With two or more attached GPUs it answers `NOT_SUPPORTED` and leaves
+  the buffer, as it did for every case before.
+- **Why:** nvdriver keeps no SLI link routes, and its NVLink link records are filled on the pre-GSP path only, so it
+  cannot tell which rows have peers. Rows without peers would claim that no NVLink bridge exists.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a tool on a host with two or more GPUs gets `0x56` from `0x219`, or SLI or NVLink bridge
+  information is missing in a display or monitoring tool there.
+- **Code:** `src/nvidia/src/rmapi/client.rs` (`video_links`, comment `stock divergence SD-204`).
+- **Status:** open.
 
 ### SD-113: the ECC state of a GV100 can come from bit 0 of `0x9a050c`, and UVM is told that ECC is on
 - **Stock:** takes the ECC state from FECS register `0x409660`: bit 16 for the FBPA and 15 for L2 (`_nv031834rm`). A
@@ -2089,6 +2194,31 @@ a new entry starts at SD-26.
   `refresh_ecc_modes`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
 - **Status:** open.
 
+### SD-159: stock crashes on `0x2080b402` for units 32 to 35 without an Nvlink object, nvdriver answers
+
+- **Stock:** 580.178.04, `_nv057610rm`. For units 32 to 35 it loads the Nvlink object from `GPU+0x2328` and calls the
+  handler at `+0x778` of it, without a test for NULL (`0x5fb07c`). With the object, GV100's handler only returns
+  NOT_SUPPORTED (`_nv047234rm`). Units 36 and up get INVALID_ARGUMENT (`0x5fb0c0`), and the object is not used.
+  - Observed once, on 2026-12-24, on one Tesla V100 in a disposable VFIO guest: unit 32, location 0, sublocation 0 made
+    the guest kernel fault with a NULL read at `0x778`, in `_nv057610rm+0xec`. Units 33 to 39 were not reached.
+  - Observed on two Quadro GV100: no fault, NOT_SUPPORTED for units 32 to 35 and INVALID_ARGUMENT for 36 to 39.
+  - Static reading only, each point by at least two readers: the missing test, the range of units, and that a board gets
+    or loses the object at run time. When its constructor (`_nv047197rm`) returns NOT_SUPPORTED, `_nv030244rm` deletes
+    the object, leaves NULL and goes on (`0x5d34ff`). Why that Tesla has no object was not established.
+- **nvdriver:** a physical GV100 gives the two answers of the Quadro boards, with or without NVLink (seen on all three
+  cards). For these units the handler looks at nothing but the unit. On other chips and on a virtual GPU the local
+  handler does not check the unit and answers OK with counts of 0.
+- **Why:** the answer does not depend on NVLink, and a fault is not an answer to copy.
+- **Stock's likely reason:** guess: an oversight. Other handlers that use this object test it and return NOT_SUPPORTED
+  (`_nv058626rm`).
+- **Suspect it when:** a comparison of the ECC counts with stock ends in a kernel fault in `_nv057610rm`, or the stock
+  side has no answers from unit 32 on.
+- **Rule for comparisons:** send units 32 to 35 to stock only in a disposable guest, unless stock has already answered
+  them on that same board with the same settings. Where stock is loaded on the host, the query panics the machine if
+  `kernel.panic_on_oops=1`. Without that setting the driver's locks can stay held, and later opens can hang.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`gv100_ecc_place`).
+- **Status:** open, to stay.
+
 ### SD-126: the video decoder capabilities have no VBIOS part, and an unreadable register is an error
 
 - **Stock:** 580.178.04 builds the table of `NVDEC_GET_CAPS_V2` (`0x801c02`) once, at its first start of the decoder
@@ -2101,6 +2231,20 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: its next start of the decoder builds the table from good reads.
 - **Suspect it when:** `cuvidGetDecoderCaps` fails, or names another set of codecs than stock on the same board.
 - **Code:** `src/nvidia/src/rmapi/providers/nvdec_caps.rs` (comment `stock divergence SD-126`).
+- **Status:** open.
+
+### SD-156: GV100 encoder and decoder utilisation is one plain 1 s sample
+- **Stock:** `0x20802087` answers 0 % before its first sample. When the host reads the counters, it mixes each
+  new value of a video counter with the last one: `(new + 2 * last) / 3` (`_nv050960rm`). With PMU samples the
+  period is shorter (167 ms on a P40, run offline).
+- **nvdriver:** the busy share of the last second, not mixed, with the period 1 s. Before the first sample, and with
+  no engine running, `NOT_SUPPORTED`, so `nvidia-smi` prints N/A.
+- **Why:** 0 % would say that the engines were measured and were idle.
+- **Stock's likely reason:** guess: the mix keeps its clock policy steady; the same counters feed that policy.
+- **Suspect it when:** the encoder or decoder utilisation of a V100 moves faster than with stock, or is N/A in the
+  first moment after the driver starts.
+- **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`peek_video_idle_counters`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
+  (`perf_video_engine_sample`).
 - **Status:** open.
 
 ### SD-150: the ECC mode cannot be changed on a chip without GSP-RM
@@ -2216,100 +2360,6 @@ a new entry starts at SD-26.
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
 - **Status:** open, until the allocator has the stock classes.
 
-### SD-244: VGPU_GET_VGPU_VERSION knows two releases, and its user range is always the host's
-- **Stock:** `cliresCtrlCmdVgpuGetVgpuVersion_IMPL` (620.85.02 `client_resource.c:5509-5528`, 580.178.04
-  `client_resource.c:4918-4937`, `0x137`) writes the host range of the build (`NV_VGPU_MIN/MAX_SUPPORTED_GRIDSW_VERSION_
-  EXTERNAL_*`, `vgpu_version.h`: 0x12.1 to 0x1a.1 in 580.178.04, 0x1a.1 to 0x1f.1 in 620.85.02) and the user range of
-  `KernelVgpuMgr`. That starts as the host range (`kvgpumgrConstruct_IMPL`, `kernel_vgpu_mgr.c:80-85`) and changes with
-  `NV0000_CTRL_CMD_VGPU_SET_VGPU_VERSION` (`0x138`, NON_PRIVILEGED) or, on a vGPU host or guest, the
-  `RMSetVGPUVersionMin/Max` registry keys (`vgpuInitRegistryOverWrite`, `objvgpu.c:226-253`).
-- **nvdriver:** answers with the range of the release the caller is served (the version `0x101` reports: the
-  negotiated one, else the driver's) when that is 580.178.04 or 620.85.02, both ranges the host's. For any other
-  release (the 615.71.09, 620.73.04 and 621.73.03 profiles, or another `driver_version`) it answers `NOT_SUPPORTED`
-  and leaves the buffer. `0x138` has no body (`NOT_SUPPORTED`), so the user range never changes.
-- **Why:** the range is a constant of each release's source, read only for these two; another release's range would be
-  a guess. A `0x138` that sets the range needs system-wide state nvdriver does not keep, and nvdriver runs no vGPU host
-  or guest.
-- **Stock's likely reason:** not applicable.
-- **Suspect it when:** `0x137` gives `0x56` under a profile other than 620.85.02, or a vGPU tool sets a version range
-  with `0x138` and gets `0x56`.
-- **Code:** `src/nvidia/src/rmapi/client.rs` (`vgpu_version`, `VGPU_VERSION_RANGES`,
-  comment `stock divergence SD-244`).
-- **Status:** open.
-
-### SD-197: the SM issue throttle list is asked of GSP-RM at each query, and not answered with MIG on
-- **Stock:** `kgraphicsLoadStaticInfo_KERNEL` (620.85.02 `kernel_graphics.c:1446-1468`) asks GSP-RM once per GR engine
-  for `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x20800b05`) and keeps the list (none after
-  NOT_SUPPORTED). `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080123d`,
-  `subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`, `kernel_graphics.c:3468-3537`) reads the kept list: of the first
-  GR engine, or with MIG on of the GR engine of the caller's GPU instance.
-- **nvdriver:** the GA10x route sends `0x20800b05` (16,352 bytes) to GSP-RM at each `0x2080123d` and reads the first
-  GR engine's list from the reply. With MIG on it sends `0x2080123d` itself to GSP-RM, which has no KernelGraphics.
-- **Why:** the list does not change while GSP-RM runs, so the answers are the same; asking at the query keeps the
-  boot sequence as it is. The GPU instance of a MIG caller is not known on this route.
-- **Stock's likely reason:** not applicable.
-- **Suspect it when:** a trace shows a 16 KiB internal control for each SM issue throttle query, or a MIG client gets
-  INVALID_STATE (`0x40`) from `0x2080123d`.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`sm_issue_throttle_ctrl`, comment `stock divergence SD-197`),
-  `src/nvidia/src/rmapi/providers/kernel_graphics.rs`.
-- **Status:** open.
-
-### SD-204: GPU_GET_VIDEO_LINKS is refused with two or more attached GPUs
-- **Stock:** `cliresCtrlCmdGpuGetVideoLinks_IMPL` (620.85.02 `client_resource_sli.c:44-53`, `0x219`) is
-  `gpumgrGetSliLinks` (`gpu_mgr_sli.c:497-586`; 580.178.04 `gpu_mgr_sli.c:496`, the same code). It sets all 1152
-  bytes to `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a
-  row per attached GPU (its `gpuId`, then the ids of its peers) from `gpuSliLinkRoute`, which `RmInitScalability`
-  (`sli.c:268`) fills at attach for NVLink P2P peers (`gpuDetectNvlinkLinkFromGpus_GP100`,
-  `kern_gpu_gp100.c:213-306`; open RM has no video-bridge detection).
-- **nvdriver:** answers the first case as stock. With two or more attached GPUs it answers `NOT_SUPPORTED` and leaves
-  the buffer, as it did for every case before.
-- **Why:** nvdriver keeps no SLI link routes, and its NVLink link records are filled on the pre-GSP path only, so it
-  cannot tell which rows have peers. Rows without peers would claim that no NVLink bridge exists.
-- **Stock's likely reason:** not applicable.
-- **Suspect it when:** a tool on a host with two or more GPUs gets `0x56` from `0x219`, or SLI or NVLink bridge
-  information is missing in a display or monitoring tool there.
-- **Code:** `src/nvidia/src/rmapi/client.rs` (`video_links`, comment `stock divergence SD-204`).
-- **Status:** open.
-
-### SD-159: stock crashes on `0x2080b402` for units 32 to 35 without an Nvlink object, nvdriver answers
-
-- **Stock:** 580.178.04, `_nv057610rm`. For units 32 to 35 it loads the Nvlink object from `GPU+0x2328` and calls the
-  handler at `+0x778` of it, without a test for NULL (`0x5fb07c`). With the object, GV100's handler only returns
-  NOT_SUPPORTED (`_nv047234rm`). Units 36 and up get INVALID_ARGUMENT (`0x5fb0c0`), and the object is not used.
-  - Observed once, on 2026-12-24, on one Tesla V100 in a disposable VFIO guest: unit 32, location 0, sublocation 0 made
-    the guest kernel fault with a NULL read at `0x778`, in `_nv057610rm+0xec`. Units 33 to 39 were not reached.
-  - Observed on two Quadro GV100: no fault, NOT_SUPPORTED for units 32 to 35 and INVALID_ARGUMENT for 36 to 39.
-  - Static reading only, each point by at least two readers: the missing test, the range of units, and that a board gets
-    or loses the object at run time. When its constructor (`_nv047197rm`) returns NOT_SUPPORTED, `_nv030244rm` deletes
-    the object, leaves NULL and goes on (`0x5d34ff`). Why that Tesla has no object was not established.
-- **nvdriver:** a physical GV100 gives the two answers of the Quadro boards, with or without NVLink (seen on all three
-  cards). For these units the handler looks at nothing but the unit. On other chips and on a virtual GPU the local
-  handler does not check the unit and answers OK with counts of 0.
-- **Why:** the answer does not depend on NVLink, and a fault is not an answer to copy.
-- **Stock's likely reason:** guess: an oversight. Other handlers that use this object test it and return NOT_SUPPORTED
-  (`_nv058626rm`).
-- **Suspect it when:** a comparison of the ECC counts with stock ends in a kernel fault in `_nv057610rm`, or the stock
-  side has no answers from unit 32 on.
-- **Rule for comparisons:** send units 32 to 35 to stock only in a disposable guest, unless stock has already answered
-  them on that same board with the same settings. Where stock is loaded on the host, the query panics the machine if
-  `kernel.panic_on_oops=1`. Without that setting the driver's locks can stay held, and later opens can hang.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`gv100_ecc_place`).
-- **Status:** open, to stay.
-
-### SD-156: GV100 encoder and decoder utilisation is one plain 1 s sample
-- **Stock:** `0x20802087` answers 0 % before its first sample. When the host reads the counters, it mixes each
-  new value of a video counter with the last one: `(new + 2 * last) / 3` (`_nv050960rm`). With PMU samples the
-  period is shorter (167 ms on a P40, run offline).
-- **nvdriver:** the busy share of the last second, not mixed, with the period 1 s. Before the first sample, and with
-  no engine running, `NOT_SUPPORTED`, so `nvidia-smi` prints N/A.
-- **Why:** 0 % would say that the engines were measured and were idle.
-- **Stock's likely reason:** guess: the mix keeps its clock policy steady; the same counters feed that policy.
-- **Suspect it when:** the encoder or decoder utilisation of a V100 moves faster than with stock, or is N/A in the
-  first moment after the driver starts.
-- **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`peek_video_idle_counters`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
-  (`perf_video_engine_sample`).
-- **Status:** open.
-
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset
@@ -2374,52 +2424,6 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
-### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
-- **Stock:** each GR context buffer is its own allocation from the whole FB heap. 580.178.04
-  `kgrctxAllocMainCtxBuffer_IMPL` creates it with `ADDR_UNKNOWN` (`kernel_graphics_context.c:1159`) and allocates it
-  through `memdescTagAllocList` (`:1177`); the patch and PM buffers do the same (`:1246`, `:1335`).
-- **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
-  kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
-  above the BAR1 window when there is a free chunk there, else anywhere in the heap)
-  until two context sets would be placed. After such an object or a free (`spill_after_free`) it gives an empty chunk back
-  once the area alone would place four; every chunk goes back when the session ends with GSP-RM confirmed stopped
-  (`on_ga10x_dma_quiesced`: suspend, a runtime park) or with the GPU.
-  `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps
-  an eighth free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
-- **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
-  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator, and their context buffers are zeroed like the area's (`alloc_ctx_zeroed`).
-- **Stock's likely reason:** stock has one heap (PMA) for RM and clients, so there is no area to outgrow.
-- **Suspect it when:** free video memory reads up to 256 MiB lower than stock while context-heavy workloads run, a client
-  allocation of nearly all free memory fails while context buffers are live, or dmesg shows `could not lend a client-heap
-  chunk` or `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
-  `kernel-side video memory full (in use, wanted)` (a page table, instance block or USERD) while chunks are lent: the
-  headroom was too small.
-- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`SPILL_CHUNK`, `alloc_ctx`, `ctx_headroom`, `fits`, `spill_wanted`),
-  `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`), comments `stock divergence SD-102`.
-- **Status:** open.
-
-### SD-116: ACR unload image and PMU mappings kept after an unconfirmed PMU stop on GV100
-- **Stock:** logs a failed ACR unload and frees the memory anyway. `_nv016972rm` frees the unload image on every path
-  (the failure branch `0xa3fad2` joins the normal one at `0xa3f831`), and the shutdown `_nv000842rm` frees the PMU
-  buffers (`_nv051856rm`) whatever the unload pass returned (580.178.04 `nv-kernel.o_binary`).
-- **nvdriver:** differs on purpose. It frees the unload image only if its address was never given to the PMU, or if the
-  unload succeeded and the PMU was seen reset and halted. The PMU mappings and their buffers follow the same stop rule.
-  What is kept stays with its DMA context, even with bus mastering confirmed off.
-- **Why:** a PMU that did not stop may still use this memory, and the next open turns bus mastering on before it resets
-  the PMU. No PMU hang was seen on hardware; a PMU read of the freed image is not ruled out, a write neither found nor
-  excluded. A halted PMU whose unload status is an error (GV100: SEC2 `MAILBOX0`) is kept too, with no known hazard.
-- **Why there is no recovery owner:** it would release only BAR0. GV100 has no verified reset rule (SD-49), so the memory
-  and its DMA token would stay, and the GPU would still need a successful unload. It would also let a rebind turn bus
-  mastering on while the old PMU may still run.
-- **What it costs:** the bring-up or session teardown fails. The next open on the same binding is allowed; if a protected
-  region is still set, it only tries the unload again. Unbinding frees nothing: BAR0 stays claimed, so a rebind gets
-  `-EBUSY`, and `rmmod` fails because the context holds the PCI lease that pins the module. Only a reboot clears this.
-  Each case uses one of 160 module-wide DMA tokens; with none left, no new PCI DMA context can be created.
-- **Stock's likely reason:** guess: it expects the unload to succeed and has no path that keeps the memory.
-- **Suspect it when:** dmesg has `a DMA context was dropped open` and bring-up note `41430074` (bit 0: the image), then a
-  rebind fails with `-EBUSY` or the module cannot be unloaded.
-- **Code:** `src/nvidia/kernel/acr_bringup.rs` (`unload_step`, `cleanup`). **Status:** open.
-
 ### SD-91: context buffers whose unmap or TLB invalidation failed are kept until the VA space retires
 - **Stock:** the unmap has no result that the free could use. `shrkgrctxDetach_IMPL` unmaps the buffers when the channel
   goes (580.178.04 `kernel_graphics_context.c`, `kgrctxUnmapAssociatedCtxBuffers_IMPL`), through
@@ -2469,6 +2473,52 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`),
   `src/nvidia/kernel/gsp_route.rs` (`ended_gpu_may_dma`).
 - **Status:** open. Tested on the host only.
+
+### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
+- **Stock:** each GR context buffer is its own allocation from the whole FB heap. 580.178.04
+  `kgrctxAllocMainCtxBuffer_IMPL` creates it with `ADDR_UNKNOWN` (`kernel_graphics_context.c:1159`) and allocates it
+  through `memdescTagAllocList` (`:1177`); the patch and PM buffers do the same (`:1246`, `:1335`).
+- **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
+  kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
+  above the BAR1 window when there is a free chunk there, else anywhere in the heap)
+  until two context sets would be placed. After such an object or a free (`spill_after_free`) it gives an empty chunk back
+  once the area alone would place four; every chunk goes back when the session ends with GSP-RM confirmed stopped
+  (`on_ga10x_dma_quiesced`: suspend, a runtime park) or with the GPU.
+  `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps
+  an eighth free (`ctx_headroom`) for page tables, instance blocks and USERD; with no chunk lent, anywhere in the area.
+- **Why:** the area is sized for a fixed number of contexts (`plan_internal_vram_split`); on a 256 MiB BAR1 it filled and
+  GR objects failed with `NV_ERR_NO_MEMORY` (#2489). Chunks keep the area's own bitmap allocator, and their context buffers are zeroed like the area's (`alloc_ctx_zeroed`).
+- **Stock's likely reason:** stock has one heap (PMA) for RM and clients, so there is no area to outgrow.
+- **Suspect it when:** free video memory reads up to 256 MiB lower than stock while context-heavy workloads run, a client
+  allocation of nearly all free memory fails while context buffers are live, or dmesg shows `could not lend a client-heap
+  chunk` or `kernel-side video memory full (in use, wanted, lent in use, chunks lent)` with 8 chunks lent, or
+  `kernel-side video memory full (in use, wanted)` (a page table, instance block or USERD) while chunks are lent: the
+  headroom was too small.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`SPILL_CHUNK`, `alloc_ctx`, `ctx_headroom`, `fits`, `spill_wanted`),
+  `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`), comments `stock divergence SD-102`.
+- **Status:** open.
+
+### SD-116: ACR unload image and PMU mappings kept after an unconfirmed PMU stop on GV100
+- **Stock:** logs a failed ACR unload and frees the memory anyway. `_nv016972rm` frees the unload image on every path
+  (the failure branch `0xa3fad2` joins the normal one at `0xa3f831`), and the shutdown `_nv000842rm` frees the PMU
+  buffers (`_nv051856rm`) whatever the unload pass returned (580.178.04 `nv-kernel.o_binary`).
+- **nvdriver:** differs on purpose. It frees the unload image only if its address was never given to the PMU, or if the
+  unload succeeded and the PMU was seen reset and halted. The PMU mappings and their buffers follow the same stop rule.
+  What is kept stays with its DMA context, even with bus mastering confirmed off.
+- **Why:** a PMU that did not stop may still use this memory, and the next open turns bus mastering on before it resets
+  the PMU. No PMU hang was seen on hardware; a PMU read of the freed image is not ruled out, a write neither found nor
+  excluded. A halted PMU whose unload status is an error (GV100: SEC2 `MAILBOX0`) is kept too, with no known hazard.
+- **Why there is no recovery owner:** it would release only BAR0. GV100 has no verified reset rule (SD-49), so the memory
+  and its DMA token would stay, and the GPU would still need a successful unload. It would also let a rebind turn bus
+  mastering on while the old PMU may still run.
+- **What it costs:** the bring-up or session teardown fails. The next open on the same binding is allowed; if a protected
+  region is still set, it only tries the unload again. Unbinding frees nothing: BAR0 stays claimed, so a rebind gets
+  `-EBUSY`, and `rmmod` fails because the context holds the PCI lease that pins the module. Only a reboot clears this.
+  Each case uses one of 160 module-wide DMA tokens; with none left, no new PCI DMA context can be created.
+- **Stock's likely reason:** guess: it expects the unload to succeed and has no path that keeps the memory.
+- **Suspect it when:** dmesg has `a DMA context was dropped open` and bring-up note `41430074` (bit 0: the image), then a
+  rebind fails with `-EBUSY` or the module cannot be unloaded.
+- **Code:** `src/nvidia/kernel/acr_bringup.rs` (`unload_step`, `cleanup`). **Status:** open.
 
 ### SD-141: the GV100 fan goes back to the card when our runtime ends, and an image that does not come up keeps memory
 - **Stock:** PMU PostUnload `_nv052515rm` (580.178.04 `nv-kernel.o_binary`, `0xa1ab70`) starts the ROM's PreOS image
@@ -2591,47 +2641,6 @@ a new entry starts at SD-26.
 
 ## VBIOS thermal channel admission
 
-### SD-106 — Thermal ROM selection requires disjoint, complete table rows
-
-- **Stock**: 580.178.04 `_nv013051rm` normalizes short device strides to three bytes during the iteration. The extended channel and adjustment readers (`_nv000263rm`, `_nv000261rm`) advance by the declared stride and read their fixed formats individually.
-- **nvdriver**: Checks the complete declared extent against the owned ROM and rejects strides smaller than the fixed row formats.
-- **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
-- **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
-- **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`, comment `Stock divergences SD-106 and SD-94`).
-- **Status**: Open.
-
-### SD-105 — GV100 class 0x23 SET image uses host admission and ROM device kinds
-
-- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv000263rm` tests whether `_nv013051rm` left an object for the row's device at THERM `+0x7188` (`0x2a4978..0x2a49cb`). Without one, a class-1 row becomes a hole if THERM `+0x351` is set (`0x2a498f`, `0x2a4996`), otherwise the group fails. `_nv013051rm` sets that flag when it drops a device of kind 0x41 or 0x43..0x46 (`0x2a2bf4`). It returns 0x40 on a device row of kind 0x20, 0x21, 0x40, 0x42 or 0x60 (`0x2a2af4`). What stock does after that status was not traced beyond `_nv000264rm` passing it up.
-- **nvdriver**: Three differences. (1) Admission: the caller's `admit` callback, a host-side gate with no stock counterpart, must accept every row on a device other than device 0. Device-0 rows are emitted without it. (2) Refusals where stock can send an image: a class-1 row on a drop kind is refused with the flag set or clear, while stock leaves a hole if it dropped that device and goes on to parse the row if it kept it (`0x2a49cd`). Class-1 rows on device 0 of kind 2, 3, 0x70 or 0x71, on kind 1 at a non-zero ordinal, and on kinds 4, 5, 0x72 and 0x73 are refused too. (3) An image where stock's device parser fails: only devices that a class-1 row references are checked, so an unreferenced device of one of the five kinds that return 0x40 does not stop the image.
-- **Why**: The ROM gives device kinds, not the platform state that decides which devices stock keeps, and the encoder supports only five device classes.
-- **Stock's likely reason**: Guess: stock constructs the device objects first, so a null test is enough and needs no separate gate.
-- **Suspect it when**: The encoder refuses a ROM for which stock sends a class 0x23 SET, or returns an image for a ROM whose device table stock rejects with 0x40.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`rom_device_missing`, `write_therm_channel_group_image`, `require_thermal_gpu_device0`).
-- **Status**: Open. Host-only encoder. Its image matches the stock captures of boots 04, 06 and 0c.
-
-### SD-140: GP102 to GP108 and GM107 answer the video clock as NVDCLK, from the SYS clock
-- **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
-  `0x20809004` gives the actual SYS2CLK.
-- **nvdriver:** on GP102 to GP108 except a Tesla P40 or P4 whose clock tables were read, `0x20809064` still names
-  NVDCLK at 100 %, and `0x20809004` answers NVDCLK with the SYS clock. The shown value is the same half of SYS2CLK. It
-  comes from the frequency request in `0x136e58`, which can be one step (12.7 MHz) above the actual clock in P0. Until
-  the first read of that register a query for SYSCLK or NVDCLK alone (on a Tesla P4 also SYS2CLK) gets
-  `NOT_SUPPORTED`, and a list gets 0 for them.
-  A GM107 with bit 27 of `0x137198` set (stock reads it when its ClockManager loads) names NVDCLK too and answers it from
-  the live SYS2CLK. Before the first read it gives the default SYS clock (1200 MHz), not `NOT_SUPPORTED`.
-- **Why:** NVML joins several clock tables by domain: a video domain that `0x20809019` does not list loses Max Clocks
-  Video. nvdriver has them in stock's doubled domains only for GP100 and
-  the Tesla P40 and P4. The status before the first read is our choice: it shows N/A in place of the clock of another
-  chip.
-- **Stock's likely reason:** guess: SYS2CLK drives the video engines on these chips.
-- **Suspect it when:** a program asks `0x20809004` for NVDCLK itself, or the video clock in P0 is 12 or 13 MHz higher
-  than under stock.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`video_clock_is_sys`, `CMD_CLK_GET_INFO_V2`),
-  `src/nvidia/src/gpu/maxwell_clock.rs` (`gm107_video_is_sys2clk`).
-- **Status:** open.
-
 ### SD-168: the clock samples of Maxwell and Pascal are clocks that were read, not programmed
 
 - **Stock:** 580.178.04 adds a record to a ring of 100 for each clock change that it programs (`_nv021137rm`, called
@@ -2674,6 +2683,47 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/util_log.rs` (`UtilLog`, comment `stock divergence SD-248`),
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
+
+### SD-140: GP102 to GP108 and GM107 answer the video clock as NVDCLK, from the SYS clock
+- **Stock:** `0x20809064` gives SYS2CLK at 50 % for the public video clock (recorded on GP102, GP104 and GP106), and
+  `0x20809004` gives the actual SYS2CLK.
+- **nvdriver:** on GP102 to GP108 except a Tesla P40 or P4 whose clock tables were read, `0x20809064` still names
+  NVDCLK at 100 %, and `0x20809004` answers NVDCLK with the SYS clock. The shown value is the same half of SYS2CLK. It
+  comes from the frequency request in `0x136e58`, which can be one step (12.7 MHz) above the actual clock in P0. Until
+  the first read of that register a query for SYSCLK or NVDCLK alone (on a Tesla P4 also SYS2CLK) gets
+  `NOT_SUPPORTED`, and a list gets 0 for them.
+  A GM107 with bit 27 of `0x137198` set (stock reads it when its ClockManager loads) names NVDCLK too and answers it from
+  the live SYS2CLK. Before the first read it gives the default SYS clock (1200 MHz), not `NOT_SUPPORTED`.
+- **Why:** NVML joins several clock tables by domain: a video domain that `0x20809019` does not list loses Max Clocks
+  Video. nvdriver has them in stock's doubled domains only for GP100 and
+  the Tesla P40 and P4. The status before the first read is our choice: it shows N/A in place of the clock of another
+  chip.
+- **Stock's likely reason:** guess: SYS2CLK drives the video engines on these chips.
+- **Suspect it when:** a program asks `0x20809004` for NVDCLK itself, or the video clock in P0 is 12 or 13 MHz higher
+  than under stock.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`video_clock_is_sys`, `CMD_CLK_GET_INFO_V2`),
+  `src/nvidia/src/gpu/maxwell_clock.rs` (`gm107_video_is_sys2clk`).
+- **Status:** open.
+
+### SD-106 — Thermal ROM selection requires disjoint, complete table rows
+
+- **Stock**: 580.178.04 `_nv013051rm` normalizes short device strides to three bytes during the iteration. The extended channel and adjustment readers (`_nv000263rm`, `_nv000261rm`) advance by the declared stride and read their fixed formats individually.
+- **nvdriver**: Checks the complete declared extent against the owned ROM and rejects strides smaller than the fixed row formats.
+- **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
+- **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
+- **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`, comment `Stock divergences SD-106 and SD-94`).
+- **Status**: Open.
+
+### SD-105 — GV100 class 0x23 SET image uses host admission and ROM device kinds
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv000263rm` tests whether `_nv013051rm` left an object for the row's device at THERM `+0x7188` (`0x2a4978..0x2a49cb`). Without one, a class-1 row becomes a hole if THERM `+0x351` is set (`0x2a498f`, `0x2a4996`), otherwise the group fails. `_nv013051rm` sets that flag when it drops a device of kind 0x41 or 0x43..0x46 (`0x2a2bf4`). It returns 0x40 on a device row of kind 0x20, 0x21, 0x40, 0x42 or 0x60 (`0x2a2af4`). What stock does after that status was not traced beyond `_nv000264rm` passing it up.
+- **nvdriver**: Three differences. (1) Admission: the caller's `admit` callback, a host-side gate with no stock counterpart, must accept every row on a device other than device 0. Device-0 rows are emitted without it. (2) Refusals where stock can send an image: a class-1 row on a drop kind is refused with the flag set or clear, while stock leaves a hole if it dropped that device and goes on to parse the row if it kept it (`0x2a49cd`). Class-1 rows on device 0 of kind 2, 3, 0x70 or 0x71, on kind 1 at a non-zero ordinal, and on kinds 4, 5, 0x72 and 0x73 are refused too. (3) An image where stock's device parser fails: only devices that a class-1 row references are checked, so an unreferenced device of one of the five kinds that return 0x40 does not stop the image.
+- **Why**: The ROM gives device kinds, not the platform state that decides which devices stock keeps, and the encoder supports only five device classes.
+- **Stock's likely reason**: Guess: stock constructs the device objects first, so a null test is enough and needs no separate gate.
+- **Suspect it when**: The encoder refuses a ROM for which stock sends a class 0x23 SET, or returns an image for a ROM whose device table stock rejects with 0x40.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`rom_device_missing`, `write_therm_channel_group_image`, `require_thermal_gpu_device0`).
+- **Status**: Open. Host-only encoder. Its image matches the stock captures of boots 04, 06 and 0c.
 
 ## PMGR power policy
 
@@ -2908,37 +2958,6 @@ a new entry starts at SD-26.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
 
-### SD-137: the boost query `0x2080a084` reports auto boost when no VBIOS data was read
-- **Stock:** `_nv058403rm` returns what the start of the GPU took from the VBIOS (`_nv000268rm`, `_nv000208rm`, and a
-  board list on GM107 and GP102). A client's own setting can change byte 2, and the registry key
-  `RMForceLockedClocksMode` bytes 1 and 2.
-- **nvdriver:** Maxwell, Pascal and GV100 return the same VBIOS data, read at activation. Before that, or when the read
-  gave no such data, the answer is `0x01000001`: auto boost supported and on. The client's setting (`0x2080a085`) is
-  refused, and the registry key is not read.
-- **Why:** `0x01000001` was the answer for every board before.
-- **Stock's likely reason:** not applicable: stock does not start a GPU without its VBIOS.
-- **Suspect it when:** `nvidia-smi -q` shows Auto Boost or Applications Clocks on a board where stock shows N/A.
-- **Code:** `read_prom_boost_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs`, `read_vbios_facts` in
-  `src/nvidia/kernel/rmapi_node.rs`, `CMD_PERF_GET_CAPS` in `src/nvidia/src/rmapi/gpu.rs`.
-- **Status:** open.
-
-### SD-151: the PMU table walk checks only the rows of the application it looks for
-
-- **Stock:** 580.178.04 `_nv037435rm` checks the descriptor header of every row of an application it knows, whatever the
-  target (`0x262178`, `0x2621c8`): the first word must be readable; a header with bit 0 clear needs a descriptor size of
-  0x30 in the table header; one with bit 0 set needs a version from 1 to 6 and a size that fits it. For target 1 it then
-  reads the descriptor, of devinit only in version 1 (`0x26394d`, `0x263ae1`). Any failure ends the walk with an error.
-  It does not check the sizes in the descriptor.
-- **nvdriver:** reads the image behind every row of the application it looks for with target 1 and returns the first
-  error. It does not read other rows or the table's descriptor size. It refuses three things stock lets pass: a stored
-  size of 0, an odd first word (stock's versioned header), and code or data that ends past the ROM.
-- **Why:** each lookup needs one application, and a bad size would read past the ROM. The eight GV100 ROMs we have list
-  each application once, and both images parse in all of them.
-- **Stock's likely reason:** guess: it fills one record for all applications while it walks.
-- **Suspect it when:** a cold start works here with a ROM that stock refuses, or fails here with one that stock takes.
-- **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
-- **Status:** open.
-
 ### SD-157: the clock tables of Maxwell and Pascal are answered in the form of newer boards
 - **Stock:** on a GTX 750 Ti `0x2080a0a7` gives version `0x20`. NVML then takes the maximum clocks from `0x2080a06b`
   and the applications clocks from `0x2080a026`, with GPC2CLK and SYS2CLK as the domains of `0x20809064`. It shows Max
@@ -2962,6 +2981,20 @@ a new entry starts at SD-26.
 - **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_max_clocks_gp10x`, `prom_no_customer_boost` and `perf_pstates_info` in
   `src/nvidia/src/rmapi/nvml_ctrl.rs`,
   `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
+
+### SD-137: the boost query `0x2080a084` reports auto boost when no VBIOS data was read
+- **Stock:** `_nv058403rm` returns what the start of the GPU took from the VBIOS (`_nv000268rm`, `_nv000208rm`, and a
+  board list on GM107 and GP102). A client's own setting can change byte 2, and the registry key
+  `RMForceLockedClocksMode` bytes 1 and 2.
+- **nvdriver:** Maxwell, Pascal and GV100 return the same VBIOS data, read at activation. Before that, or when the read
+  gave no such data, the answer is `0x01000001`: auto boost supported and on. The client's setting (`0x2080a085`) is
+  refused, and the registry key is not read.
+- **Why:** `0x01000001` was the answer for every board before.
+- **Stock's likely reason:** not applicable: stock does not start a GPU without its VBIOS.
+- **Suspect it when:** `nvidia-smi -q` shows Auto Boost or Applications Clocks on a board where stock shows N/A.
+- **Code:** `read_prom_boost_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs`, `read_vbios_facts` in
+  `src/nvidia/kernel/rmapi_node.rs`, `CMD_PERF_GET_CAPS` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
 ### SD-158: the clock steps of GV100 are fixed values, and an application clock is refused
@@ -2999,6 +3032,51 @@ a new entry starts at SD-26.
   `gr_sm_to_gpc_tpc`), comments `stock divergence SD-178`.
 - **Status:** open. The effect on speed was not measured.
 
+### SD-151: the PMU table walk checks only the rows of the application it looks for
+
+- **Stock:** 580.178.04 `_nv037435rm` checks the descriptor header of every row of an application it knows, whatever the
+  target (`0x262178`, `0x2621c8`): the first word must be readable; a header with bit 0 clear needs a descriptor size of
+  0x30 in the table header; one with bit 0 set needs a version from 1 to 6 and a size that fits it. For target 1 it then
+  reads the descriptor, of devinit only in version 1 (`0x26394d`, `0x263ae1`). Any failure ends the walk with an error.
+  It does not check the sizes in the descriptor.
+- **nvdriver:** reads the image behind every row of the application it looks for with target 1 and returns the first
+  error. It does not read other rows or the table's descriptor size. It refuses three things stock lets pass: a stored
+  size of 0, an odd first word (stock's versioned header), and code or data that ends past the ROM.
+- **Why:** each lookup needs one application, and a bad size would read past the ROM. The eight GV100 ROMs we have list
+  each application once, and both images parse in all of them.
+- **Stock's likely reason:** guess: it fills one record for all applications while it walks.
+- **Suspect it when:** a cold start works here with a ROM that stock refuses, or fails here with one that stock takes.
+- **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
+- **Status:** open.
+
+## System memory allocation
+
+### SD-162: the RM API holds system memory up to 7/8 of RAM
+- **Stock:** 580.178.04 has no budget for `NV01_MEMORY_SYSTEM` (0x3e) pages. `nv_alloc_pages` (`kernel-open/nvidia/nv.c`)
+  calls `nv_alloc_system_pages` (`nv-vm.c:482-537`), which asks the page allocator for one page or chunk after another
+  with `NV_GFP_KERNEL | __GFP_RETRY_MAYFAIL` (`nv_compute_gfp_mask`, `nv-vm.c:231-276`) and returns `NV_ERR_NO_MEMORY`
+  only when the page allocator fails. Pinned user memory (0x71) has no budget either.
+- **nvdriver:** one ceiling for everything `rmapi_node.c` holds, allocations, their page arrays and DMA maps, the
+  retained pools and pinned user pages together: 7/8 of `totalram_pages()` (`nv_rs_rmapi_total_max_pages`). With
+  `runtime_engines=1` (the default) the driver's own pages may take all of it (`nv_rs_rmapi_memory_max_pages`); with
+  `runtime_engines=0`, 256 MiB per live GPU. Past it the allocation is `NV_ERR_NO_MEMORY` (0x51) before a page is
+  allocated. The page allocation itself uses stock's flags.
+  - Before this entry the driver's pages had a ceiling of their own, half of RAM. A 32 GiB host then refused the 18 GiB
+    host-visible buffer of `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` (and `_varptr`):
+    `NV_ESC_RM_VID_HEAP_CONTROL` `ALLOC_SIZE`, flags `0x400d`, attr `0x4a000000` (LOCATION PCI, NONCONTIGUOUS,
+    WRITE_COMBINE), 0x51 five times, and the CTS reported NotSupported. Stock 620.85.02 grants it on the same host.
+- **Why:** an allocation of all free memory with `__GFP_RETRY_MAYFAIL` reclaims the host's page cache and swaps its
+  programs out before it fails; the ceiling keeps an eighth of RAM for the host. It was there before this entry; only
+  the half-of-RAM split for the driver's own pages is gone.
+- **Stock's likely reason:** the page allocator is the budget, and `__GFP_RETRY_MAYFAIL` keeps the OOM killer out.
+- **Suspect it when:** a system-memory (or host-visible Vulkan) allocation of more than 7/8 of RAM, or one that with the
+  driver's other pages and pinned user memory passes 7/8 of RAM, fails with 0x51 where stock allocates it; Vulkan reports
+  `VK_ERROR_OUT_OF_DEVICE_MEMORY`, the CTS NotSupported "Out of memory" for a buffer of 4 GiB or more.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_total_max_pages`, `nv_rs_rmapi_memory_max_pages`, comments
+  `stock divergence SD-162`), `src/nvidia/src/rmapi/alloc_registry.rs` (`AllocLedger::can_admit`, which applies them),
+  `tests/offline/test_rmapi_sysmem_budget.py`.
+- **Status:** open, to stay.
+
 ## System memory release
 
 ### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta
@@ -3019,21 +3097,6 @@ a new entry starts at SD-26.
   `src/nvidia/src/rmapi/memory.rs` (`release`, through the engine the caller holds). The same eviction runs before UVM
   maps cached system memory (`rmapi_node.rs`) and for the control of SD-247.
 
-### SD-203: the pool of single pages has no shrinker, and `HEAP_RECLAIMABLE` leaves it out
-
-- **Stock:** 620.73.04 keeps freed system memory in one pool per page size, by default 4 KiB, 64 KiB and 2 MiB
-  (`NV_ENABLE_SYSTEM_MEMORY_POOLS_DEFAULT`, `nv-reg.h:1013`). Each has a shrinker (`nv-vm.c:709-723`), and `FB_GET_INFO`
-  index `0x44` is the memory in all of them (`nv_get_reclaimable_memory_usage`, `nv-vm.c:1150`). 580.178.04 has neither
-  the pools nor the index.
-- **nvdriver:** the pools of larger chunks (`nv_rs_pat_pool`, `nv_rs_wb_ho_pool`) have a shrinker, the order-0 pool
-  (`system_memory_pool_retain_mb`) has none. `0x44` counts the first two. By default the order-0 pool is not used.
-- **Why:** the index says how much memory the kernel can take back, and it cannot take back the order-0 pool.
-- **Stock's likely reason:** all its pools can shrink, so it needs no distinction.
-- **Suspect it when:** `system_memory_pool_retain_mb` is not 0, and `0x44` is lower than the memory the driver holds; or
-  the host runs short of memory while that pool is full.
-- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_reclaimable_pool_pages`, comment `stock divergence SD-203`).
-- **Status:** open.
-
 ### SD-247: `FB_FLUSH_GPU_CACHE` on Maxwell, Pascal and Volta evicts all system-memory lines, and nothing else
 
 - **Stock:** `0x2080130e` takes an aperture, write back and/or invalidate, the full cache or up to 500 addresses, and an
@@ -3050,6 +3113,21 @@ a new entry starts at SD-26.
   a flush.
 - **Code:** `src/nvidia/src/rmapi/ctrl_ext7.rs` (`flush_gpu_cache_evicts_sysmem`, comment `stock divergence SD-247`),
   `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_130E`).
+- **Status:** open.
+
+### SD-203: the pool of single pages has no shrinker, and `HEAP_RECLAIMABLE` leaves it out
+
+- **Stock:** 620.73.04 keeps freed system memory in one pool per page size, by default 4 KiB, 64 KiB and 2 MiB
+  (`NV_ENABLE_SYSTEM_MEMORY_POOLS_DEFAULT`, `nv-reg.h:1013`). Each has a shrinker (`nv-vm.c:709-723`), and `FB_GET_INFO`
+  index `0x44` is the memory in all of them (`nv_get_reclaimable_memory_usage`, `nv-vm.c:1150`). 580.178.04 has neither
+  the pools nor the index.
+- **nvdriver:** the pools of larger chunks (`nv_rs_pat_pool`, `nv_rs_wb_ho_pool`) have a shrinker, the order-0 pool
+  (`system_memory_pool_retain_mb`) has none. `0x44` counts the first two. By default the order-0 pool is not used.
+- **Why:** the index says how much memory the kernel can take back, and it cannot take back the order-0 pool.
+- **Stock's likely reason:** all its pools can shrink, so it needs no distinction.
+- **Suspect it when:** `system_memory_pool_retain_mb` is not 0, and `0x44` is lower than the memory the driver holds; or
+  the host runs short of memory while that pool is full.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_reclaimable_pool_pages`, comment `stock divergence SD-203`).
 - **Status:** open.
 
 ## InfoROM
@@ -3255,6 +3333,29 @@ a new entry starts at SD-26.
 
 - **Status:** open.
 
+### SD-165: without GSP-RM, `0x800294` follows the Tesla fuse alone, and an unreadable fuse word gives no brand
+
+- **Stock:** 580.178.04 `_nv030821rm` leaves a board with the Tesla fuse (`0x21510` bit 0) without the Quadro and NVS
+  bits only if bit 1 of OBJVBIOS+0x534 is also set (`_nv037435rm`: BIT `'i'` data byte 0x25). Without that bit it goes on
+  as for a Quadro. The boards of `_nv038618rm` (most Tesla V100, the Tesla M10) skip this step. A word that could not be
+  read is used as it is. `_nv022200rm` also clears both bits for a virtual workstation licence (`_nv030593rm` = 3) and
+  when `_nv030607rm` is true (meaning not established).
+  `gpuFlags` bit 4 of `0x202` and `0x205` (`_nv031410rm`) is set for the same Quadro bit, unless the board is an NVS;
+  the licence state and `_nv030607rm` do not clear it.
+- **nvdriver:** the fuse alone decides, with the same list of boards. A word that could not be read gives no brand: an
+  unreadable `0x214f8` gives neither NVS nor Quadro, `0x22400` no Quadro, `0x21ed4` no Titan, and `0x21510` neither NVS
+  nor Quadro on a board that is not in the list. There is no licence state.
+- **Why:** the attach reads registers, not the VBIOS. The bit is set in the VBIOS files of the Tesla P4, P40, P100 and
+  V100 that we have (8 files), and clear in the 693 other files of Maxwell, Pascal and GV100 that have the byte. An
+  unreadable word says nothing about the board.
+- **Stock's likely reason:** guess: a board with the fuse can also be sold with a VBIOS for workstations.
+- **Suspect it when:** a program that asks for the brand itself gets 0 where stock gives 1, on a Tesla that is not in the
+  list and whose VBIOS does not have the bit. A Tesla M4, M6, M40 or M60 is perhaps such a board: we have no VBIOS of
+  them. `nvidia-smi` shows `Tesla` on both.
+- **Code:** `src/nvidia/src/rmapi/brand_caps.rs` (`from_attach`), comment `stock divergence SD-165`; `gpuFlags` bit 4 in
+  `rmapi/system.rs` (`GpuTable::attached`).
+- **Status:** open.
+
 ### SD-136: the clock event reasons come from nvdriver's own clock governor, without times
 - **Stock:** `0x2080a081` (`_nv058499rm`) asks a policy object of `Perf` (`+0x881b0`). The reply has the active reasons
   at `+0x4c`, and times from `+0x1c` on. Which limit sets a reason, and when, was not established. A recording of a
@@ -3272,6 +3373,71 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`PowerCapGovernor::clock_reasons`), `src/nvidia/kernel/pmu_bringup.rs`
   (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
 - **Status:** open.
+
+### SD-179: a GPC or TPC fuse word that cannot be read gives no answer
+- **Stock:** `_nv018499rm` and `_nv018518rm` make the GPC and TPC masks from the fuse words `0x21c1c` and
+  `0x21c38 + 4 * GPC` without a check of the value. With `0xbadf1100` in `0x21c38` the GPC gets all its TPCs, and with
+  all ones it gets none (GV100, run offline).
+- **nvdriver:** `GrFloorsweeping::from_read` refuses a used word that is all ones or `0xbadxxxxx`. The graphics
+  information controls then answer `NOT_SUPPORTED` or an older good value, and the next open of the device node reads
+  the words again.
+- **Why:** such a word says nothing about the GPU, and a program cannot tell a wrong TPC count from a right one.
+- **Stock's likely reason:** guess: its register read reports the error, and a lost GPU stops other calls soon.
+- **Suspect it when:** `nvidia-smi -q` or CUDA has no GPC, TPC or core count on a Maxwell, Pascal or Volta GPU that
+  works in other respects.
+- **Code:** `GrFloorsweeping::from_read` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
+
+### SD-147: Maxwell answers a temperature limit only without the sensor offset
+
+- **Stock:** 580.178.04 `_nv016237rm` (control `0x20808546`) adds or takes off a sensor offset (thermal object
+  `+0x7044` or `+0x7320`) when byte `0x8` (add the offset) and byte `0x14` (the temperature has the offset) of the
+  request ask for it. On Maxwell the first value comes from the VBIOS thermal table or from `_nv059296rm`. A GTX 750 Ti
+  has 9 C: executed offline, event 6 gives 96 C without the offset and 105 C with it.
+  Stock keeps a copy of the enable word `0x20798` from the start of the GPU (`_nv059382rm`), but reads the register of
+  the event for each request (`_nv059340rm`, `_nv059330rm`). It answers event 9 with the low byte of `0x20724` minus
+  64 C when that event is enabled and a PMU flag (`+0x99f`) is 0 (`_nv059384rm`). For an enabled event 0, 1 or 2 it
+  answers `OK` with the temperature `0x7fffffff`. Both were executed offline with the bits set by hand; with the
+  registers of a GTX 750 Ti stock refuses these four events.
+- **nvdriver:** answers only a request with both bytes 0, and `NOT_SUPPORTED` for the others. An event register with 0 C
+  is also `NOT_SUPPORTED`; stock answers 0. Events 0, 1, 2 and 9 are always `NOT_SUPPORTED`. The enable word and the
+  registers of events 3 to 8 are read once, each time the GPU is activated, and not for each request.
+- **Why:** nvdriver does not read this offset. Without it, the answer would be a wrong limit. 0 C is an event register
+  that nothing has set. NVML asks only for events 3 to 8. A request does not have to read the GPU.
+- **Stock's likely reason:** guess: the limits of some sensors are for the hottest place of the chip, and a client can
+  ask for the limit at the sensor or at that place.
+- **Suspect it when:** a client other than `nvidia-smi` finds no slowdown or shutdown limit on Maxwell, or a trace shows
+  `0x20808546` with byte `0x8` or byte `0x14` set, or with event 0, 1, 2 or 9. Also when a limit does not change after
+  something wrote `0x2070c` to `0x20720` on a running GPU.
+- **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`, `MaxwellThermalLimits`), comment
+  `stock divergence SD-147`; read in `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs`.
+- **Status:** open, until the offset is read from the VBIOS. No client is known that needs the other differences.
+
+### SD-167: the VBIOS load record `0x2080880a` is all zeros on Maxwell, Pascal and Volta
+
+- **Stock:** 580.178.04 `_nv057392rm` (flags `0x48`, 624 bytes) copies `OBJVBIOS+0xfdc..+0x124c` and returns `OK`, or
+  `NOT_SUPPORTED` when the GPU has no OBJVBIOS (`GPU+0x20c8` is NULL). The VBIOS constructor `_nv059933rm` fills that
+  block while it loads the image: byte 0 is the source it used (3 supplied, 4 cache, 6 ACPI, 7 PROM; 2, 8 and 9 for the
+  registry, legacy `0xc0000` and callback paths), then eight 0x58-byte records, one for each source, whose first byte is
+  0x34 until that source is tried and then 0 or an error code; the record of an image check also lists the images it
+  walked. The last record starts at `+0x1248`, the descriptor-parse diagnostic. On a GPU run by GSP-RM the control is
+  `ROUTE_TO_PHYSICAL`, so GSP-RM answers it from its own OBJVBIOS (580 `gsp_ga10x.bin` task VA `0x1445054`, copy from
+  `+0xf5c`; 620 `0x134ca34`, from `+0xfc4`), or refuses it with `NOT_SUPPORTED`.
+- **nvdriver:** a GPU keeps the block in `GpuFacts::vbios_load_record`, taken from a finished `rom_acquire` run with
+  `LoadRecord::capture`, and the control copies it. The activation of a Maxwell, Pascal or Volta GPU does not run
+  `rom_acquire`: it reads the VBIOS facts from the PROM, then from ACPI `_ROM`, and keeps no record. The control then
+  answers `OK` with 624 zero bytes, as before. A GSP GPU sends the control to GSP-RM, and GSP-RM's `NOT_SUPPORTED` is
+  the answer (`gsp_not_supported_is_final`).
+- **Why:** nvdriver's own read does not follow stock's source sequence: it has no image cache, does not check the image
+  with `_nv059839rm`, and reads single words instead of the whole image. A record built from it would describe checks
+  that were never made.
+- **Stock's likely reason:** a diagnosis of why a board's VBIOS came from a given source (for example ACPI after a bad
+  PROM checksum).
+- **Suspect it when:** a tool on a pre-GSP GPU reads `0x2080880a` and reports source 0 or every source as succeeded.
+  Only `libnvidia-api.so.1` of the 580.178.04 userspace has the command number.
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_BIOS_GET_TABLE_880A`, comment `stock divergence SD-167`),
+  `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::vbios_load_record`), `src/nvidia/src/gpu/rom_acquire.rs` (`LoadRecord`).
+- **Status:** open, until the pre-GSP activation loads the VBIOS through `rom_acquire` and keeps its `LoadRecord`.
 
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
@@ -3303,6 +3469,47 @@ a new entry starts at SD-26.
   under 620 userspace on the 580 firmware, or `0x9096_0102` succeeds where stock refuses it.
 - **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`zbc_table_size_reply_r620`),
   `src/nvidia/kernel/gsp_route.rs` (`r620_reply_on_580`).
+- **Status:** open.
+
+### SD-248: a UGPU GID request of R620 userspace on a Blackwell or Rubin GPU on 580 GSP-RM gets the GPU's GID
+- **Stock:** 620.85.02 CPU-RM answers `NV2080_CTRL_CMD_GPU_GET_GID_INFO` (`0x2080014a`) by `flags` MODE
+  (`subdevice_ctrl_gpu_kernel.c:3727-3738`): UGPU (1) calls `gpuGetUgidInfo` (`gpu.c:5458-5513`), whose
+  `gpuGenUgidData_HAL` is `gpuGenUgidData_GB100` on GB100..GR102 (`g_gpu_nvoc.c:1558-1568`) and the NOT_SUPPORTED stub
+  on every older chip. 580.178.04 does not read MODE and always returns the GPU's GID.
+- **nvdriver:** on the 580 firmware (`ga10x_gsp=1`), a caller served R620 or later gets 620's MODE check before 580
+  GSP-RM is asked (`r620_translate::gid_info_r620_status`): INVALID_PARAMETER for MODE 2..7, INVALID_FLAGS for a
+  UGPU request whose TYPE is not SHA1, NOT_SUPPORTED for a UGPU request below Blackwell. A SHA1 UGPU request on a
+  Blackwell or Rubin GPU still goes to 580 GSP-RM, which answers with the GPU's GID. A caller of a release between
+  580 and 620 (595, 610, 615) keeps the 580 answer for every MODE.
+- **Why:** the UGID is made by `gpuGenUgidData_GB100`, which was not read, from data 580 GSP-RM does not give the
+  kernel side. The 620 MODE check for the other releases was not established.
+- **Stock's likely reason:** not applicable (one release, one handler).
+- **Suspect it when:** R620 userspace on a Blackwell GPU booted on 580 GSP-RM shows a UGPU UUID (`UGC-` prefix
+  under stock) equal to the GPU's `GPU-` UUID.
+- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`gid_info_r620_status`), `src/nvidia/kernel/gsp_route.rs`
+  (`gid_info_r620_on_580`).
+- **Status:** open.
+
+### SD-146: `vaRangeLo` of `0x801806` after a device's default space was set is GSP-RM's
+- **Stock:** CPU-RM answers `NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS` itself (no ROUTE_TO_PHYSICAL;
+  `deviceCtrlCmdDmaAdvSchedGetVaCaps_IMPL`, `dma.c:603`). With `hVASpace` 0 it describes the GPU group's global
+  space, or the device's own once it has one; the global space and a device-made one start at the 1 MiB reserved
+  base (`vaStart` 0), but a default set by `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x801812`, privileged) is a
+  0x90f1 object's space and starts at that object's `vaBase`.
+- **nvdriver:** on the GSP-RM route `vaRangeLo` for `hVASpace` 0 is 1 MiB, except on a device that has had a
+  `0x801812` that may have applied (GSP-RM accepted it, or its outcome was lost after the request was posted) and
+  on a duplicate of such a device made afterwards: there GSP-RM's answer stays. GSP-RM starts a space made without
+  a base at 64 MiB, so when the default was set from a 0x90f1 made without `vaBase` and without
+  `NV_VASPACE_ALLOCATION_FLAGS_ALLOW_ZERO_ADDRESS`, ours says 64 MiB where stock says 1 MiB (with that flag stock
+  starts the space at 0, `gpu_vaspace.c:1029`; GSP-RM's answer for that case is not established). A device that shares (`hClientShare`) another client's device whose default was set, and a duplicate
+  made before a set through its source (or the source after a set through the duplicate), is answered 1 MiB.
+- **Why:** the kernel side does not follow which 0x90f1 a `0x801812` names, share chains, or which mirrors are
+  duplicates of one device, on this route.
+- **Stock's likely reason:** not applicable (CPU-RM owns these objects).
+- **Suspect it when:** a kernel client (UVM) that sets a device default space sees a different `vaRangeLo` than
+  under stock, or allocates VA below 64 MiB on stock and not on ours.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`answer_cpu_rm_device_dma`, `mark_default_vaspace_set`,
+  `Mirror::default_vaspace_set`, `post_dup_object`).
 - **Status:** open.
 
 ### SD-132: only the fan policy's thermal channel comes from the ROM
@@ -3391,116 +3598,6 @@ a new entry starts at SD-26.
   `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. Nothing starts a fan session yet.
 
-### SD-165: without GSP-RM, `0x800294` follows the Tesla fuse alone, and an unreadable fuse word gives no brand
-
-- **Stock:** 580.178.04 `_nv030821rm` leaves a board with the Tesla fuse (`0x21510` bit 0) without the Quadro and NVS
-  bits only if bit 1 of OBJVBIOS+0x534 is also set (`_nv037435rm`: BIT `'i'` data byte 0x25). Without that bit it goes on
-  as for a Quadro. The boards of `_nv038618rm` (most Tesla V100, the Tesla M10) skip this step. A word that could not be
-  read is used as it is. `_nv022200rm` also clears both bits for a virtual workstation licence (`_nv030593rm` = 3) and
-  when `_nv030607rm` is true (meaning not established).
-  `gpuFlags` bit 4 of `0x202` and `0x205` (`_nv031410rm`) is set for the same Quadro bit, unless the board is an NVS;
-  the licence state and `_nv030607rm` do not clear it.
-- **nvdriver:** the fuse alone decides, with the same list of boards. A word that could not be read gives no brand: an
-  unreadable `0x214f8` gives neither NVS nor Quadro, `0x22400` no Quadro, `0x21ed4` no Titan, and `0x21510` neither NVS
-  nor Quadro on a board that is not in the list. There is no licence state.
-- **Why:** the attach reads registers, not the VBIOS. The bit is set in the VBIOS files of the Tesla P4, P40, P100 and
-  V100 that we have (8 files), and clear in the 693 other files of Maxwell, Pascal and GV100 that have the byte. An
-  unreadable word says nothing about the board.
-- **Stock's likely reason:** guess: a board with the fuse can also be sold with a VBIOS for workstations.
-- **Suspect it when:** a program that asks for the brand itself gets 0 where stock gives 1, on a Tesla that is not in the
-  list and whose VBIOS does not have the bit. A Tesla M4, M6, M40 or M60 is perhaps such a board: we have no VBIOS of
-  them. `nvidia-smi` shows `Tesla` on both.
-- **Code:** `src/nvidia/src/rmapi/brand_caps.rs` (`from_attach`), comment `stock divergence SD-165`; `gpuFlags` bit 4 in
-  `rmapi/system.rs` (`GpuTable::attached`).
-- **Status:** open.
-
-### SD-179: a GPC or TPC fuse word that cannot be read gives no answer
-- **Stock:** `_nv018499rm` and `_nv018518rm` make the GPC and TPC masks from the fuse words `0x21c1c` and
-  `0x21c38 + 4 * GPC` without a check of the value. With `0xbadf1100` in `0x21c38` the GPC gets all its TPCs, and with
-  all ones it gets none (GV100, run offline).
-- **nvdriver:** `GrFloorsweeping::from_read` refuses a used word that is all ones or `0xbadxxxxx`. The graphics
-  information controls then answer `NOT_SUPPORTED` or an older good value, and the next open of the device node reads
-  the words again.
-- **Why:** such a word says nothing about the GPU, and a program cannot tell a wrong TPC count from a right one.
-- **Stock's likely reason:** guess: its register read reports the error, and a lost GPU stops other calls soon.
-- **Suspect it when:** `nvidia-smi -q` or CUDA has no GPC, TPC or core count on a Maxwell, Pascal or Volta GPU that
-  works in other respects.
-- **Code:** `GrFloorsweeping::from_read` in `src/nvidia/src/rmapi/gpu.rs`.
-- **Status:** open.
-
-### SD-147: Maxwell answers a temperature limit only without the sensor offset
-
-- **Stock:** 580.178.04 `_nv016237rm` (control `0x20808546`) adds or takes off a sensor offset (thermal object
-  `+0x7044` or `+0x7320`) when byte `0x8` (add the offset) and byte `0x14` (the temperature has the offset) of the
-  request ask for it. On Maxwell the first value comes from the VBIOS thermal table or from `_nv059296rm`. A GTX 750 Ti
-  has 9 C: executed offline, event 6 gives 96 C without the offset and 105 C with it.
-  Stock keeps a copy of the enable word `0x20798` from the start of the GPU (`_nv059382rm`), but reads the register of
-  the event for each request (`_nv059340rm`, `_nv059330rm`). It answers event 9 with the low byte of `0x20724` minus
-  64 C when that event is enabled and a PMU flag (`+0x99f`) is 0 (`_nv059384rm`). For an enabled event 0, 1 or 2 it
-  answers `OK` with the temperature `0x7fffffff`. Both were executed offline with the bits set by hand; with the
-  registers of a GTX 750 Ti stock refuses these four events.
-- **nvdriver:** answers only a request with both bytes 0, and `NOT_SUPPORTED` for the others. An event register with 0 C
-  is also `NOT_SUPPORTED`; stock answers 0. Events 0, 1, 2 and 9 are always `NOT_SUPPORTED`. The enable word and the
-  registers of events 3 to 8 are read once, each time the GPU is activated, and not for each request.
-- **Why:** nvdriver does not read this offset. Without it, the answer would be a wrong limit. 0 C is an event register
-  that nothing has set. NVML asks only for events 3 to 8. A request does not have to read the GPU.
-- **Stock's likely reason:** guess: the limits of some sensors are for the hottest place of the chip, and a client can
-  ask for the limit at the sensor or at that place.
-- **Suspect it when:** a client other than `nvidia-smi` finds no slowdown or shutdown limit on Maxwell, or a trace shows
-  `0x20808546` with byte `0x8` or byte `0x14` set, or with event 0, 1, 2 or 9. Also when a limit does not change after
-  something wrote `0x2070c` to `0x20720` on a running GPU.
-- **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`, `MaxwellThermalLimits`), comment
-  `stock divergence SD-147`; read in `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs`.
-- **Status:** open, until the offset is read from the VBIOS. No client is known that needs the other differences.
-
-### SD-167: the VBIOS load record `0x2080880a` is all zeros on Maxwell, Pascal and Volta
-
-- **Stock:** 580.178.04 `_nv057392rm` (flags `0x48`, 624 bytes) copies `OBJVBIOS+0xfdc..+0x124c` and returns `OK`, or
-  `NOT_SUPPORTED` when the GPU has no OBJVBIOS (`GPU+0x20c8` is NULL). The VBIOS constructor `_nv059933rm` fills that
-  block while it loads the image: byte 0 is the source it used (3 supplied, 4 cache, 6 ACPI, 7 PROM; 2, 8 and 9 for the
-  registry, legacy `0xc0000` and callback paths), then eight 0x58-byte records, one for each source, whose first byte is
-  0x34 until that source is tried and then 0 or an error code; the record of an image check also lists the images it
-  walked. The last record starts at `+0x1248`, the descriptor-parse diagnostic. On a GPU run by GSP-RM the control is
-  `ROUTE_TO_PHYSICAL`, so GSP-RM answers it from its own OBJVBIOS (580 `gsp_ga10x.bin` task VA `0x1445054`, copy from
-  `+0xf5c`; 620 `0x134ca34`, from `+0xfc4`), or refuses it with `NOT_SUPPORTED`.
-- **nvdriver:** a GPU keeps the block in `GpuFacts::vbios_load_record`, taken from a finished `rom_acquire` run with
-  `LoadRecord::capture`, and the control copies it. The activation of a Maxwell, Pascal or Volta GPU does not run
-  `rom_acquire`: it reads the VBIOS facts from the PROM, then from ACPI `_ROM`, and keeps no record. The control then
-  answers `OK` with 624 zero bytes, as before. A GSP GPU sends the control to GSP-RM, and GSP-RM's `NOT_SUPPORTED` is
-  the answer (`gsp_not_supported_is_final`).
-- **Why:** nvdriver's own read does not follow stock's source sequence: it has no image cache, does not check the image
-  with `_nv059839rm`, and reads single words instead of the whole image. A record built from it would describe checks
-  that were never made.
-- **Stock's likely reason:** a diagnosis of why a board's VBIOS came from a given source (for example ACPI after a bad
-  PROM checksum).
-- **Suspect it when:** a tool on a pre-GSP GPU reads `0x2080880a` and reports source 0 or every source as succeeded.
-  Only `libnvidia-api.so.1` of the 580.178.04 userspace has the command number.
-- **Code:** `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_BIOS_GET_TABLE_880A`, comment `stock divergence SD-167`),
-  `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::vbios_load_record`), `src/nvidia/src/gpu/rom_acquire.rs` (`LoadRecord`).
-- **Status:** open, until the pre-GSP activation loads the VBIOS through `rom_acquire` and keeps its `LoadRecord`.
-
-### SD-146: `vaRangeLo` of `0x801806` after a device's default space was set is GSP-RM's
-- **Stock:** CPU-RM answers `NV0080_CTRL_CMD_DMA_ADV_SCHED_GET_VA_CAPS` itself (no ROUTE_TO_PHYSICAL;
-  `deviceCtrlCmdDmaAdvSchedGetVaCaps_IMPL`, `dma.c:603`). With `hVASpace` 0 it describes the GPU group's global
-  space, or the device's own once it has one; the global space and a device-made one start at the 1 MiB reserved
-  base (`vaStart` 0), but a default set by `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x801812`, privileged) is a
-  0x90f1 object's space and starts at that object's `vaBase`.
-- **nvdriver:** on the GSP-RM route `vaRangeLo` for `hVASpace` 0 is 1 MiB, except on a device that has had a
-  `0x801812` that may have applied (GSP-RM accepted it, or its outcome was lost after the request was posted) and
-  on a duplicate of such a device made afterwards: there GSP-RM's answer stays. GSP-RM starts a space made without
-  a base at 64 MiB, so when the default was set from a 0x90f1 made without `vaBase` and without
-  `NV_VASPACE_ALLOCATION_FLAGS_ALLOW_ZERO_ADDRESS`, ours says 64 MiB where stock says 1 MiB (with that flag stock
-  starts the space at 0, `gpu_vaspace.c:1029`; GSP-RM's answer for that case is not established). A device that shares (`hClientShare`) another client's device whose default was set, and a duplicate
-  made before a set through its source (or the source after a set through the duplicate), is answered 1 MiB.
-- **Why:** the kernel side does not follow which 0x90f1 a `0x801812` names, share chains, or which mirrors are
-  duplicates of one device, on this route.
-- **Stock's likely reason:** not applicable (CPU-RM owns these objects).
-- **Suspect it when:** a kernel client (UVM) that sets a device default space sees a different `vaRangeLo` than
-  under stock, or allocates VA below 64 MiB on stock and not on ours.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`answer_cpu_rm_device_dma`, `mark_default_vaspace_set`,
-  `Mirror::default_vaspace_set`, `post_dup_object`).
-- **Status:** open.
-
 ### SD-161: a GA10x GPU's BAR1 availability leaves out the static BAR1 prefix, and RUSD's memory sections follow the escape
 
 - **Stock:** the CPU-RM writes RUSD's `bar1MemoryInfo` in `kbusUpdateRusdStatistics_IMPL` (`kern_bus.c`, 580.178.04
@@ -3585,6 +3682,25 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`powergating_parameter_list`, comment `stock divergence SD-166`).
 - **Status:** open.
 
+### SD-249: `BIF_GET_DATA` of R620 userspace on 580 GSP-RM is answered by 580 GSP-RM once its size check passes
+- **Stock:** 620.85.02 CPU-RM answers `NV2080_CTRL_CMD_BIF_GET_DATA` (`0x20803b01`, flags 0x8, no ROUTE_TO_PHYSICAL)
+  itself (`subdeviceCtrlCmdBifGetData_IMPL`, `kernel_bif.c:1758-1801`): a `paramSize` above 32 is INVALID_ARGUMENT,
+  then `featureId` CONFIG_REG, ASPM and LTR are read on CPU-RM (`kbifGetConfigRegData_IMPL`, `kbifGetAspmData_IMPL`,
+  `kbifGetLtrData_IMPL`, `kernel_bif.c:1813-2021`) and any other feature goes to GSP-RM as
+  `NV2080_CTRL_CMD_INTERNAL_BIF_GET_DATA`; `flags` gets the status. 580.178.04 routes the whole control to GSP-RM
+  (flags 0x48).
+- **nvdriver:** on the 580 firmware (`ga10x_gsp=1`), a caller served R620 or later gets 620's `paramSize` refusal
+  without a GSP-RM control (`r620_translate::bif_get_data_r620_status`); a request that passes it is sent to 580
+  GSP-RM as `0x20803b01`, as for an R580 caller, and gets 580 GSP-RM's answer.
+- **Why:** the three CPU-RM feature readers were not compared with 580 GSP-RM's handler, and 580 GSP-RM has no
+  `INTERNAL_BIF_GET_DATA`.
+- **Stock's likely reason:** 620 moved the config-space reads to the kernel side, which can read the PCIe config space
+  itself.
+- **Suspect it when:** R620 userspace on 580 GSP-RM reads a PCIe ASPM, LTR or config register value through
+  `0x20803b01` that differs from stock's on the same GPU, or gets a different status for an unknown `featureId`.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`bif_get_data_r620_on_580`).
+- **Status:** open.
+
 ### SD-194: `MSENC_GET_CAPS_V2` of a GV100 is refused while one of its inputs is not read
 
 - **Stock:** `_nv046437rm` builds the 5 capability bytes of each NVENC engine from fuse id `0xff000026` and from the
@@ -3617,63 +3733,6 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`sampled_thermal_channel_mask`, `resolve_channel_offset_sw_fxp`).
 - **Status:** open.
 
-### SD-206: `PCIE_GEN_INFO` on GM107..GV100 does not apply every input that lowers the configured generation
-
-- **Stock:** `_nv017456rm` (`0x2d`) takes GEN (15:12) from two OBJBIF flags and limits CURR_LEVEL (19:16) to it.
-  `_nv017281rm` sets the flags at state load from BAR0 `0x88610`, a FUSE check (`0x21250`) and `0x8c1c0` bits 23:20.
-  It can also lower or force them from: a registry override (`OBJBIF+0xa34`, `+0xa38`); host bridge entries (an X79
-  without an IvyBridge-E host bridge and one Gigabyte board lose Gen3); and other object flags (`OBJBIF+0x959`,
-  `+0x95a`, `OBJGPU+0x91a`, `+0x940`, `+0x94c`, a mobile-type check and a VBIOS device id) whose meanings are not
-  established.
-- **nvdriver:** reads only the three registers. GEN is also never above the Link Capabilities speed. GPU_GEN is
-  taken from the registers only for a Gen3 strap with a clear FUSE bit; otherwise the reply is made from Link
-  Capabilities alone. Bit 24 of the reply stays clear.
-- **Why:** nvdriver has no copy of stock's host bridge list, registry override or those object flags.
-- **Stock's likely reason:** hosts and boards where a link speed is known to fail.
-- **Suspect it when:** `nvidia-smi -q` shows a "PCIe Generation / Max" above stock's on the same host, for example on
-  an X79 board or a notebook.
-- **Code:** `src/nvidia/src/gpu/cpu_rm_info.rs` (`PcieGenRegs`), `src/nvidia/src/rmapi/gpu.rs`
-  (`pcie_gen_info_from_caps`).
-- **Status:** open.
-
-### SD-248: a UGPU GID request of R620 userspace on a Blackwell or Rubin GPU on 580 GSP-RM gets the GPU's GID
-- **Stock:** 620.85.02 CPU-RM answers `NV2080_CTRL_CMD_GPU_GET_GID_INFO` (`0x2080014a`) by `flags` MODE
-  (`subdevice_ctrl_gpu_kernel.c:3727-3738`): UGPU (1) calls `gpuGetUgidInfo` (`gpu.c:5458-5513`), whose
-  `gpuGenUgidData_HAL` is `gpuGenUgidData_GB100` on GB100..GR102 (`g_gpu_nvoc.c:1558-1568`) and the NOT_SUPPORTED stub
-  on every older chip. 580.178.04 does not read MODE and always returns the GPU's GID.
-- **nvdriver:** on the 580 firmware (`ga10x_gsp=1`), a caller served R620 or later gets 620's MODE check before 580
-  GSP-RM is asked (`r620_translate::gid_info_r620_status`): INVALID_PARAMETER for MODE 2..7, INVALID_FLAGS for a
-  UGPU request whose TYPE is not SHA1, NOT_SUPPORTED for a UGPU request below Blackwell. A SHA1 UGPU request on a
-  Blackwell or Rubin GPU still goes to 580 GSP-RM, which answers with the GPU's GID. A caller of a release between
-  580 and 620 (595, 610, 615) keeps the 580 answer for every MODE.
-- **Why:** the UGID is made by `gpuGenUgidData_GB100`, which was not read, from data 580 GSP-RM does not give the
-  kernel side. The 620 MODE check for the other releases was not established.
-- **Stock's likely reason:** not applicable (one release, one handler).
-- **Suspect it when:** R620 userspace on a Blackwell GPU booted on 580 GSP-RM shows a UGPU UUID (`UGC-` prefix
-  under stock) equal to the GPU's `GPU-` UUID.
-- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`gid_info_r620_status`), `src/nvidia/kernel/gsp_route.rs`
-  (`gid_info_r620_on_580`).
-- **Status:** open.
-
-### SD-249: `BIF_GET_DATA` of R620 userspace on 580 GSP-RM is answered by 580 GSP-RM once its size check passes
-- **Stock:** 620.85.02 CPU-RM answers `NV2080_CTRL_CMD_BIF_GET_DATA` (`0x20803b01`, flags 0x8, no ROUTE_TO_PHYSICAL)
-  itself (`subdeviceCtrlCmdBifGetData_IMPL`, `kernel_bif.c:1758-1801`): a `paramSize` above 32 is INVALID_ARGUMENT,
-  then `featureId` CONFIG_REG, ASPM and LTR are read on CPU-RM (`kbifGetConfigRegData_IMPL`, `kbifGetAspmData_IMPL`,
-  `kbifGetLtrData_IMPL`, `kernel_bif.c:1813-2021`) and any other feature goes to GSP-RM as
-  `NV2080_CTRL_CMD_INTERNAL_BIF_GET_DATA`; `flags` gets the status. 580.178.04 routes the whole control to GSP-RM
-  (flags 0x48).
-- **nvdriver:** on the 580 firmware (`ga10x_gsp=1`), a caller served R620 or later gets 620's `paramSize` refusal
-  without a GSP-RM control (`r620_translate::bif_get_data_r620_status`); a request that passes it is sent to 580
-  GSP-RM as `0x20803b01`, as for an R580 caller, and gets 580 GSP-RM's answer.
-- **Why:** the three CPU-RM feature readers were not compared with 580 GSP-RM's handler, and 580 GSP-RM has no
-  `INTERNAL_BIF_GET_DATA`.
-- **Stock's likely reason:** 620 moved the config-space reads to the kernel side, which can read the PCIe config space
-  itself.
-- **Suspect it when:** R620 userspace on 580 GSP-RM reads a PCIe ASPM, LTR or config register value through
-  `0x20803b01` that differs from stock's on the same GPU, or gets a different status for an unknown `featureId`.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`bif_get_data_r620_on_580`).
-- **Status:** open.
-
 ### SD-250: R620's `FB_GET_REMAPPED_BANKS` on 580 GSP-RM is NOT_SUPPORTED on every GPU
 - **Stock:** 620.85.02 exports `0x20801361` as `NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS` (8,208 B, flags 0x58:
   NON_PRIVILEGED, ROUTE_TO_PHYSICAL; `g_subdevice_nvoc.c:10622-10635`) and CPU-RM sends it to 620 GSP-RM. Its handler
@@ -3693,83 +3752,24 @@ a new entry starts at SD-26.
   (`is_unsupported_r620_control_on_580`).
 - **Status:** open.
 
-## NVLink
+### SD-206: `PCIE_GEN_INFO` on GM107..GV100 does not apply every input that lowers the configured generation
 
-### SD-154: reading or clearing the error counters of a GV100 link that is not active, or that cannot be read, is an error
-
-- **Stock:** `_nv047333rm` (580.178.04, `0x20803050`) reads the counters of each link that the discovery table of the
-  GPU lists, also when the link is not active. The register reads give no status, so a register that does not answer
-  becomes a count. `_nv038425rm` (`0x20803051`) clears them in the same way: it sets bits in the control registers of
-  the link and writes back what it read, also a fault word. In other registers it clears throughput counters (bits 1
-  and 3) and sets a bit for bit 21. Bits 0 and 2 give `INVALID_ARGUMENT`.
-- **nvdriver:** `counters_gv100` answers `NOT_SUPPORTED` for a link that nvdriver has not brought up. A PRI fault word
-  (`0xbadXXXXX` or all ones) also gives `NOT_SUPPORTED` if the link state register of that link gives one too; if not,
-  the word is taken as a count. A fault word for the lane order (`0x3000`), which is not a count, always gives
-  `NOT_SUPPORTED`. It writes no counts with an error. `clear_counters_gv100` gives `NOT_SUPPORTED`, and clears nothing,
-  for the same links and for bits 0 to 3 and 21. It also gives `NOT_SUPPORTED` when a control register reads as a fault
-  word. It does not write that register, but the registers and links before it are already cleared.
-- **Why:** a count that was not read must not look like a count, and a counter that was not cleared must not look
-  cleared. NVML asks only for links that `0x20803002` gives as active, and only for bits 8 to 17 and 20.
-- **Stock's likely reason:** guess: it starts all links itself, and its register access reports a fault in the log only.
-- **Suspect it when:** `nvidia-smi nvlink -e` shows an error for a link where stock shows a number.
-- **Code:** `src/nvidia/src/rmapi/providers/nvlink.rs` (`counters_gv100`,
-  `link_counters`, `clear_counters_gv100`).
+- **Stock:** `_nv017456rm` (`0x2d`) takes GEN (15:12) from two OBJBIF flags and limits CURR_LEVEL (19:16) to it.
+  `_nv017281rm` sets the flags at state load from BAR0 `0x88610`, a FUSE check (`0x21250`) and `0x8c1c0` bits 23:20.
+  It can also lower or force them from: a registry override (`OBJBIF+0xa34`, `+0xa38`); host bridge entries (an X79
+  without an IvyBridge-E host bridge and one Gigabyte board lose Gen3); and other object flags (`OBJBIF+0x959`,
+  `+0x95a`, `OBJGPU+0x91a`, `+0x940`, `+0x94c`, a mobile-type check and a VBIOS device id) whose meanings are not
+  established.
+- **nvdriver:** reads only the three registers. GEN is also never above the Link Capabilities speed. GPU_GEN is
+  taken from the registers only for a Gen3 strap with a clear FUSE bit; otherwise the reply is made from Link
+  Capabilities alone. Bit 24 of the reply stays clear.
+- **Why:** nvdriver has no copy of stock's host bridge list, registry override or those object flags.
+- **Stock's likely reason:** hosts and boards where a link speed is known to fail.
+- **Suspect it when:** `nvidia-smi -q` shows a "PCIe Generation / Max" above stock's on the same host, for example on
+  an X79 board or a notebook.
+- **Code:** `src/nvidia/src/gpu/cpu_rm_info.rs` (`PcieGenRegs`), `src/nvidia/src/rmapi/gpu.rs`
+  (`pcie_gen_info_from_caps`).
 - **Status:** open.
-
-### SD-199: a GV100 that is alone gets no NVLink PLL or PHY start
-
-- **Stock:** seen on one Quadro GV100 without a bridge (580.178.04, 2026-12-25; two runs with the default settings,
-  one with `NVreg_NvLinkDisable=1`). Its first power input takes about 10 W more from a certain moment on, which does
-  not come with NVLink disabled. That moment is not the open of the board: in one default run the input stayed at
-  13.5 W for 10 s (1132 MHz, no load) and rose when a CUDA program started. In the other it rose to 23 W before any
-  load, right after NVML had first been asked for the state of the links, among other things. The four links stayed in
-  state 0. The probable cause is that stock powers link hardware of a board without a partner, on some request. That
-  is a conclusion from these readings. Which request, and where in the driver, was not read.
-- **nvdriver:** with `nvlink=1` (the default) a GV100 boots MINION, the link microcontroller, if its firmware is
-  there, and sets up the clock words and resets of its links. The commands that start the link PLLs and the PHYs
-  (`INITRXTERM`, `INITPLL`, `INITPHY`), the calibration and the training are sent only once two GV100s are running
-  with MINION booted, and then to the links of both, bridged or not. Bridged links are then trained and used. A GV100
-  that is alone does not get these commands.
-- **Why:** a link needs a partner, and nvdriver looks for one only among the GPUs it runs itself. On a board that is
-  alone the power would buy nothing. Under a load that stock held at 238 W with and without NVLink, stock without it
-  ran the cores about 1% faster (1322 against 1304 MHz).
-- **Stock's likely reason:** guess: its NVLink library brings the links up as far as they get before it knows
-  whether anything is connected.
-- **Suspect it when:** (expected from the above, not measured on nvdriver) after a CUDA program has started (perhaps
-  also after an NVML query), a single GV100 draws 8 to 10 W less than on stock at the same clocks (before that, stock
-  draws no more either); the split between its power inputs differs from stock's; its power rises when a second GV100
-  is opened.
-- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`set_nvlink_ready_and_train`, comment `stock divergence SD-199`).
-- **Status:** open. Not measured: nvdriver's power beside stock's at the same clocks, nvdriver's power with two GV100s
-  open, and a V100 PCIe or SXM2 on stock.
-
-## System memory allocation
-
-### SD-162: the RM API holds system memory up to 7/8 of RAM
-- **Stock:** 580.178.04 has no budget for `NV01_MEMORY_SYSTEM` (0x3e) pages. `nv_alloc_pages` (`kernel-open/nvidia/nv.c`)
-  calls `nv_alloc_system_pages` (`nv-vm.c:482-537`), which asks the page allocator for one page or chunk after another
-  with `NV_GFP_KERNEL | __GFP_RETRY_MAYFAIL` (`nv_compute_gfp_mask`, `nv-vm.c:231-276`) and returns `NV_ERR_NO_MEMORY`
-  only when the page allocator fails. Pinned user memory (0x71) has no budget either.
-- **nvdriver:** one ceiling for everything `rmapi_node.c` holds, allocations, their page arrays and DMA maps, the
-  retained pools and pinned user pages together: 7/8 of `totalram_pages()` (`nv_rs_rmapi_total_max_pages`). With
-  `runtime_engines=1` (the default) the driver's own pages may take all of it (`nv_rs_rmapi_memory_max_pages`); with
-  `runtime_engines=0`, 256 MiB per live GPU. Past it the allocation is `NV_ERR_NO_MEMORY` (0x51) before a page is
-  allocated. The page allocation itself uses stock's flags.
-  - Before this entry the driver's pages had a ceiling of their own, half of RAM. A 32 GiB host then refused the 18 GiB
-    host-visible buffer of `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` (and `_varptr`):
-    `NV_ESC_RM_VID_HEAP_CONTROL` `ALLOC_SIZE`, flags `0x400d`, attr `0x4a000000` (LOCATION PCI, NONCONTIGUOUS,
-    WRITE_COMBINE), 0x51 five times, and the CTS reported NotSupported. Stock 620.85.02 grants it on the same host.
-- **Why:** an allocation of all free memory with `__GFP_RETRY_MAYFAIL` reclaims the host's page cache and swaps its
-  programs out before it fails; the ceiling keeps an eighth of RAM for the host. It was there before this entry; only
-  the half-of-RAM split for the driver's own pages is gone.
-- **Stock's likely reason:** the page allocator is the budget, and `__GFP_RETRY_MAYFAIL` keeps the OOM killer out.
-- **Suspect it when:** a system-memory (or host-visible Vulkan) allocation of more than 7/8 of RAM, or one that with the
-  driver's other pages and pinned user memory passes 7/8 of RAM, fails with 0x51 where stock allocates it; Vulkan reports
-  `VK_ERROR_OUT_OF_DEVICE_MEMORY`, the CTS NotSupported "Out of memory" for a buffer of 4 GiB or more.
-- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_total_max_pages`, `nv_rs_rmapi_memory_max_pages`, comments
-  `stock divergence SD-162`), `src/nvidia/src/rmapi/alloc_registry.rs` (`AllocLedger::can_admit`, which applies them),
-  `tests/offline/test_rmapi_sysmem_budget.py`.
-- **Status:** open, to stay.
 
 ## Pascal `0xc0e1` ECC controls
 
