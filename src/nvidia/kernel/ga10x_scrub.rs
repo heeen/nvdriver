@@ -768,7 +768,11 @@ pub(crate) fn set_space_running(
 fn stop_client_alloc(g: &mut Ga10xGpu) -> Result<(), i32> {
     let mut pb = crate::ga10x_mem::params(120)?;
     if client_alloc(g, STOP_CLIENT, pb.get())? != 0 {
-        return Err(EIO);
+        // The free after an earlier start may have failed: free that client now and try once more.
+        let _ = g.rm_free(STOP_CLIENT, 0, STOP_CLIENT);
+        if client_alloc(g, STOP_CLIENT, pb.get())? != 0 {
+            return Err(EIO);
+        }
     }
     objects_alloc(
         g,
@@ -1180,7 +1184,35 @@ mod tests {
     #[cfg(test)]
     static SCRUB_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// A failed copy whose channel the firmware does not stop must keep both ends allocated until the stop is confirmed.
+    /// The free after a start can fail, and the next stop makes the client again.
+    #[test]
+    fn a_stop_frees_a_client_that_an_earlier_start_left_behind() {
+        let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        unsafe { fixture_gsp_regs(true) };
+        let ok = [0u8; 64];
+        let mut exists = ok;
+        fw::wr32(&mut exists, 16, 0x19).unwrap(); // NV_ERR_INSERT_DUPLICATE_NAME
+        let replies: &[(u32, &[u8])] = &[
+            (fw::function::GSP_RM_ALLOC, &exists),
+            (fw::function::FREE, &ok),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_ALLOC, &ok),
+            (fw::function::GSP_RM_CONTROL, &ok),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7777_00f6, gsp, || {
+                let g = crate::ga10x::get(0x7777_00f6).expect("test gpu");
+                g.objs.test_seed_chan(0, 1, 0, 0x100, 0);
+                assert_eq!(set_space_running(g, 0x1000, false, &|_, _, _| 0x1000), Ok(()));
+            });
+        });
+        unsafe { fixture_gsp_regs(false) };
+    }
+
     #[test]
     fn a_later_start_makes_the_client_that_the_first_one_freed() {
         let ok = [0u8; 64];
@@ -1203,6 +1235,7 @@ mod tests {
         });
     }
 
+    /// A failed copy whose channel the firmware does not stop must keep both ends allocated until the stop is confirmed.
     #[test]
     fn failed_copy_is_pending_until_the_firmware_confirms_the_stop() {
         let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
