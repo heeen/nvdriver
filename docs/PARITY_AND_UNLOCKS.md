@@ -176,18 +176,27 @@ Neither test verifies NVIDIA hardware or GSP behavior. With `gtt=1` alone,
 existing VRAM allocations stay resident.
 
 `gtt=1 gtt_evict=1` additionally enables experimental eviction on a single
-active GV100 with only the scrub copy channel tracked. On VRAM exhaustion,
+active GV100 with only the scrub copy channel tracked, and on GPUs with GSP
+firmware (Turing and later) while other channels run, through the driver's own
+copy channel (offline tests only). On VRAM exhaustion,
 RM tries one unmapped, unaliased victim across clients and retries the grant
 once after a completed copy to coherent host memory. Before the first GPU map,
 each tracked displaced grant can return to its original extent if still free.
 CPU mappings, exports and aliases cancel only that grant's opportunity. Active mappings
-are not migrated. Neither copy direction has been verified on hardware.
+are not migrated. A grant that is in system memory, spilled or displaced, cannot become the USERD of a new channel: the
+channel allocation fails. On a Tesla V100 SXM2 16 GB a 32 MiB allocation moved to system memory and back before its first map
+with identical bytes ([#618](https://github.com/nvdriver/nvdriver/issues/618), branch `issue-618-tier2-ce` at `b0b500497`).
 
 `eviction_holds_both_endpoints_across_handle_close_until_retired` checks that
 closing a handle cannot recycle either endpoint of an outstanding transfer.
 `eviction_publishes_only_completed_copies` checks subsequent CPU and GPU map
 dispatch with simulated completion. `eviction_pending_promotion_reserves_vram_until_retirement`
 checks that a timed-out return copy keeps its destination reserved.
+
+On an RTX 2080 (TU104, `gtt=1 NVreg_GTTsize=8192`, 620.73.04 libraries, strict IOMMU) CUDA alone got
+11,672 MiB (7,606 without `gtt`), and CUDA + CUDA, CUDA + Vulkan and Vulkan + CUDA got 4,914 MiB each. All bytes
+were right. The GPU copies spilled blocks at 13 GB/s instead of 170. Programs that size themselves from the reported
+free memory still see none.
 
 On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
 32 MiB passed CPU page probes and retained its charge until `munmap`.

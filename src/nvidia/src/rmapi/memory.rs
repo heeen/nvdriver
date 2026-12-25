@@ -3005,7 +3005,8 @@ pub trait OsMemory {
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    fn flush_gpu_cache(&mut self, gpu: u32);
+    /// `Err`: the L2 may still hold lines of system memory.
+    fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), NvStatus>;
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -3388,7 +3389,9 @@ impl OsMemory for NoOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -4812,6 +4815,7 @@ impl<A: RmAlloc> Table<A> {
             self.video_use[slot] = 1;
             self.touch_video(slot);
         }
+        self.video_epoch = self.video_epoch.wrapping_add(1);
         self.video_cache_valid = false;
         Ok(())
     }
@@ -8525,15 +8529,16 @@ impl<A: RmAlloc> Table<A> {
             .max()
     }
     pub fn add_mapping(&mut self, mapping: Mapping) -> Result<(), NvStatus> {
-        let slot = self
-            .mappings
-            .insert(mapping)
-            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        // First: some callers have mapped the pages already and go on without the record.
         if !self.video_use.is_empty() {
             if let Some(slot) = self.obj_slot(mapping.client, mapping.memory) {
                 self.touch_video(slot);
             }
         }
+        let slot = self
+            .mappings
+            .insert(mapping)
+            .ok_or(status::INSUFFICIENT_RESOURCES)?;
         self.mapping_index
             .insert(mapping.client, mapping.memory, slot);
         self.mappings_live += 1;
@@ -8700,7 +8705,7 @@ pub fn release(object: &Object, os: &mut dyn OsMemory, engine: &mut dyn Engine) 
                 // The hardware side evicts the GPU's L2 lines; a provider reports its own
                 // failure, and the pages are freed anyway (stock `memdescFree`).
                 let _ = engine.evict_sysmem_from_l2(object.gpu);
-                os.flush_gpu_cache(object.gpu);
+                let _ = os.flush_gpu_cache(object.gpu);
             }
             if shared {
                 os.release_shared_pages(pages);
@@ -10398,12 +10403,14 @@ mod tests {
         let (mut table, a, b) = tracked_eviction_pair();
         for obj in [a, b] {
             let host = System::gtt(obj.size).backing(u64::from(obj.client), 0, true);
+            let epoch = table.video_epoch();
             table.commit_eviction(obj, host).unwrap();
+            assert_ne!(table.video_epoch(), epoch);
         }
         (table, a, b)
     }
 
-    fn return_target(table: &mut Table, host: Object) -> Option<Backing> {
+    fn return_target<A: RmAlloc>(table: &mut Table<A>, host: Object) -> Option<Backing> {
         table.promotion_target(
             &crate::rmapi::channel::NoEngine,
             host,
@@ -10420,7 +10427,9 @@ mod tests {
         for obj in [a, b] {
             let host = table.find(obj.client, obj.handle).unwrap();
             assert_eq!(return_target(&mut table, host), Some(obj.backing));
+            let epoch = table.video_epoch();
             table.commit_eviction(host, obj.backing).unwrap();
+            assert_ne!(table.video_epoch(), epoch);
         }
         assert!(table.promotions.is_empty());
     }
@@ -10459,6 +10468,41 @@ mod tests {
             assert_eq!(return_target(&mut table, host), None, "{case}");
             assert_eq!(return_target(&mut table, other), Some(b.backing), "{case}");
         }
+    }
+
+    #[test]
+    fn a_cpu_map_without_room_for_its_record_cancels_the_return() {
+        let mut table = Table::<crate::rmapi::slab::LimitedAlloc<1>>::new();
+        let (_, a, _) = tracked_eviction_pair();
+        table.enable_eviction_tracking();
+        table.insert(a).unwrap();
+        table.track_video(
+            a.client,
+            a.handle,
+            &make_video_block(0x4000, 0, 0, 0),
+            false,
+        );
+        let host = System::gtt(a.size).backing(0x77, 0, true);
+        table.commit_eviction(a, host).unwrap();
+        let host = table.find(a.client, a.handle).unwrap();
+        assert_eq!(return_target(&mut table, host), Some(a.backing));
+        let map = |memory| Mapping {
+            client: a.client,
+            memory,
+            gpu: a.gpu,
+            address: 0x1000,
+            video: false,
+            kernel: false,
+            phys_only: false,
+            kernel_io: false,
+            bar1_cookie: 0,
+            runtime_bar1: false,
+            userd_cookie: 0,
+        };
+        table.add_mapping(map(0x99)).unwrap();
+        assert_eq!(return_target(&mut table, host), Some(a.backing));
+        assert!(table.add_mapping(map(a.handle)).is_err());
+        assert_eq!(return_target(&mut table, host), None);
     }
 
     #[test]
@@ -12249,7 +12293,9 @@ mod tests {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::NOT_SUPPORTED
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            Ok(())
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }

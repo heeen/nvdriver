@@ -739,6 +739,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_trylock() -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
     /// The id that the mock of `nv_rs_pci_gpu_id` in `tests/kernel-unit/ffi.c` returns on this thread.
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
@@ -2988,6 +2990,8 @@ pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
             // The client-heap chunks lent to its kernel-side area (#2489). After an unconfirmed stop they stay out of
             // the heap, since GSP-RM may still write a context buffer in them, until the GPU is removed.
             spill_return_all(node, gpu_id);
+            // An eviction copy that did not end in time.
+            node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
         }
     }
 }
@@ -3705,6 +3709,8 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
                 gpu_id,
                 true,
             );
+            // An eviction copy that did not end in time.
+            node.classes.release_stopped_evictions(&mut KernelOs, &mut nv_rs_core::rmapi::channel::NoEngine, gpu_id);
         }
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::queue_backing_reclaim();
@@ -7703,6 +7709,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .classes
                     .retire_eviction(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id)
                     .is_err()
+                    // A removed GPU gets no other try: below, or in `retire_removed_pci_engine`, its stop is confirmed.
+                    && !nv_rs_pci_is_removed(pci)
                 {
                     nv_rs_rmapi_node_unlock();
                     nv_rs_rm_api_lock();
@@ -7723,6 +7731,10 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .memory
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
+            // Its engine made the eviction copies; those of a GPU with GSP firmware end in `on_ga10x_dma_quiesced`.
+            let gv100 = (*ptr::addr_of!(LIVE_ENGINES))
+                .by_gpu(gpu_id)
+                .is_some_and(|e| e.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100);
             let retired = deactivate_runtime_gpu(gpu_id, &mut *ptr::addr_of_mut!(LIVE_ENGINES));
             #[cfg(all(not(nv_rs_edu_guest), not(feature = "host"), not(test)))]
             {
@@ -7735,6 +7747,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             // the GPUs that were linked to it still have theirs.
             if let Some(node) = node_ptr.as_mut() {
                 node.gpus.drop_nvlinks_of(gpu_id);
+                if retired && gv100 {
+                    node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+                }
             }
             let mut facts = node_ptr
                 .as_mut()

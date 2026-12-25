@@ -7291,6 +7291,8 @@ pub trait EvictionEngine: Engine {
         runlists: &dyn channel::RunlistOwner,
     ) -> ScrubCeOutcome;
     fn eviction_retired(&mut self, gpu: u32, runlists: &dyn channel::RunlistOwner) -> bool;
+    /// Whether [`Self::copy_eviction`] can start a copy now. Without it a copy that has ended can still be retired.
+    fn copy_ready(&self, gpu: u32) -> bool;
 }
 
 /// State of the GPU-bound objects, beside the resource server's handle database.
@@ -7534,21 +7536,50 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         engine: &mut dyn EvictionEngine,
         gpu: u32,
     ) -> Result<(), NvStatus> {
-        let Some(slot) = self
-            .pending_evictions
-            .iter()
-            .position(|entry| entry.is_some_and(|(source, _)| source.gpu == gpu))
-        else {
+        if self.pending_eviction(gpu).is_none() {
             return Ok(());
-        };
+        }
         if !engine.eviction_retired(gpu, &self.channels) {
             return Err(status::BUSY_RETRY);
         }
-        if let Some((source, target)) = self.pending_evictions.clear_slot(slot) {
+        self.release_stopped_evictions(os, engine, gpu);
+        Ok(())
+    }
+
+    fn pending_eviction(&self, gpu: u32) -> Option<usize> {
+        self.pending_evictions
+            .iter()
+            .position(|entry| entry.is_some_and(|(source, _)| source.gpu == gpu))
+    }
+
+    /// Frees what unfinished copies on `gpu` held. The caller knows that its copy engine has stopped.
+    pub fn release_stopped_evictions(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu: u32,
+    ) {
+        while let Some(slot) = self.pending_eviction(gpu)
+            && let Some((source, target)) = self.pending_evictions.clear_slot(slot)
+        {
             self.unpin_and_release_backing(os, engine, gpu, source.size, target);
             self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
         }
-        Ok(())
+    }
+
+    /// [`Self::retire_eviction`], then whether a new copy can start.
+    fn ready_to_copy(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        gpu: u32,
+    ) -> Result<(), NvStatus> {
+        self.retire_eviction(os, engine, gpu)?;
+        if engine.copy_ready(gpu) {
+            Ok(())
+        } else {
+            Err(status::NOT_SUPPORTED)
+        }
     }
 
     /// Drain before engine shutdown can discard CE retirement state.
@@ -7573,7 +7604,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         engine: &mut dyn EvictionEngine,
         gpu: u32,
     ) -> Result<bool, NvStatus> {
-        self.retire_eviction(os, engine, gpu)?;
+        self.ready_to_copy(os, engine, gpu)?;
         let Some(source) =
             self.eviction_candidate(engine, gpu, |source| engine.hardware_pinned(source))?
         else {
@@ -7608,7 +7639,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let Backing::System { pages, .. } = source.backing else {
             return None;
         };
-        self.retire_eviction(os, engine, source.gpu).ok()?;
+        self.ready_to_copy(os, engine, source.gpu).ok()?;
         let target = self.memory.promotion_target(engine, source, heap)?;
         let Backing::Video { offset, .. } = target else {
             return None;
@@ -7627,6 +7658,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         self.migrate(os, engine, slot, source, target, path).ok()?;
         Some(target)
+    }
+
+    fn copy(
+        &self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        gpu: u32,
+        path: CopyPath<'_>,
+    ) -> ScrubCeOutcome {
+        if matches!(path, CopyPath::Promote { .. }) {
+            // The GPU may have written to these pages through its L2, which the copy goes past.
+            let written = os.flush_gpu_cache(gpu);
+            if written.and(engine.evict_sysmem_from_l2(gpu)).is_err() {
+                return ScrubCeOutcome::Unavailable;
+            }
+        }
+        engine.copy_eviction(gpu, path, &self.channels)
     }
 
     #[inline(never)]
@@ -7649,7 +7697,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        let result = match engine.copy_eviction(gpu, path, &self.channels) {
+        let result = match self.copy(os, engine, gpu, path) {
             ScrubCeOutcome::Done => self.memory.commit_eviction(source, target).map(|()| true),
             ScrubCeOutcome::Unavailable => Err(status::NOT_SUPPORTED),
             ScrubCeOutcome::RetirePending { submitted: false } => Err(status::BUSY_RETRY),
