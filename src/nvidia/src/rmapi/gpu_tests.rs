@@ -25352,6 +25352,45 @@ mod pr10_tests {
     }
 
     #[test]
+    fn depth_and_stencil_memory_moves_with_its_page_kind() {
+        // The attributes of NVOS32: depth 2:0, a float format 18, the packing 21:19.
+        for (attr, kind) in [
+            (2 | 7 << 19, 0x01u8),
+            (1, 0x02),
+            (4 | 1 << 19, 0x03),
+            (5 | 1 << 18 | 5 << 19, 0x04),
+            (4, 0x05),
+            (4 | 1 << 18 | 2 << 19, 0x06),
+        ] {
+            let (mut node, mut os, mut eng, source, dev) = eviction_fixture(ga106(0, 0x1073));
+            let (who, cl) = (caller(74, false, 1), source.client);
+            let mut p = [0u8; memory::PARAMS];
+            p[..4].copy_from_slice(&1u32.to_le_bytes());
+            p[4..8].copy_from_slice(&1u32.to_le_bytes()); // NVOS32_TYPE_DEPTH
+            p[24..28].copy_from_slice(&u32::to_le_bytes(attr));
+            p[64..72].copy_from_slice(&0x20000u64.to_le_bytes());
+            let (h, class) = (0x4103, memory::CLASS_VIDEO);
+            let made = alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, h, class, &mut p);
+            assert_eq!(made, 0);
+            let classes = &mut node.classes;
+            classes.memory.pin_object(cl, h).unwrap();
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            let moved = classes
+                .move_mapped(&mut os, &mut eng, source.gpu, &mut pins, &|_, _| Ok(SPACE))
+                .unwrap()
+                .expect("it moves");
+            for place in [moved.source.backing, moved.target] {
+                let (Backing::Video { pte_kind, .. } | Backing::System { pte_kind, .. }) = place
+                else {
+                    panic!("no memory");
+                };
+                assert_eq!(pte_kind, kind);
+            }
+            classes.finish_mapped(&mut os, &mut eng, &moved);
+        }
+    }
+
+    #[test]
     fn a_move_uses_the_pages_got_before_when_they_fit() {
         for fits in [true, false] {
             let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));

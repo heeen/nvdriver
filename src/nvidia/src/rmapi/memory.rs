@@ -2038,7 +2038,7 @@ pub(super) fn placed_like(old: Backing, grant: Video) -> Option<Backing> {
 pub enum Stay {
     /// The request named a place, a protection, a display use, or contiguous memory; or it was made without `gtt_evict`.
     Requested = 1,
-    /// Compressed, or a combined depth and stencil format.
+    /// Compressed.
     PageKind,
     CpuMapped,
     /// A second handle, an export, a peer device, or memory that overlaps it.
@@ -5483,7 +5483,9 @@ impl<A: RmAlloc> Table<A> {
         let Backing::Video {
             offset,
             bytes,
-            pte_kind: 0 | 0x06,
+            // The uncompressed kinds from Turing on (`dev_mmu.h`), before which no mapped memory moves: plain, depth and
+            // stencil. The copy takes the bytes as they are, and system memory gets the same kind.
+            pte_kind: 0..=0x06,
             scatter_id,
             ..
         } = obj.backing

@@ -1496,8 +1496,8 @@ Existing entries keep their original numbers.
   up. Memory that a program without a CUDA context mapped through the RM API alone (`NVOS46`: Vulkan and OpenGL) moves
   under the same rules when every mapping can be written again: all in one VA space, whose other holders are idle
   programs too, made with a known page kind, and without a CPU mapping, export or ContextDma. Up to 2 MiB it stays: so
-  large are the libraries' own buffers. Depth buffers move only with the generic page kind (32-bit float depth), not
-  with a combined depth and stencil format. A mapping made while the memory is away keeps it in system memory. If it is not
+  large are the libraries' own buffers. Depth and stencil buffers move with their page kind, compressed memory
+  does not. A mapping made while the memory is away keeps it in system memory. If it is not
   certain which copy the entries point to, the channels stay stopped and both copies stay allocated
   until the module is unloaded, nothing else in the space moves, and UVM maps nothing new in it. The driver does not keep
   the program itself from starting its channels again. When the
@@ -1520,8 +1520,8 @@ Existing entries keep their original numbers.
 - **Suspect it when**: a CUDA program becomes much slower after a pause of some seconds in which another one started; a
   program hangs right after another one allocated (channels that were not started again); a page fault in a program
   whose memory was moved; short stalls once a second in a program that works again after a pause.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped`, `return_mapped`, comment `Stock divergence SD-243`),
-  `src/nvidia/kernel/rmapi_node.rs` (`with_mapped_eviction`, `rewrite_rm_mapped`, `nv_rs_rmapi_memory_report`), `src/nvidia/kernel/gsp_route.rs`
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped_one`, `return_mapped`, comment `Stock divergence SD-243`),
+  `src/nvidia/kernel/rmapi_node.rs` (`evict_mapped`, `with_mapped_eviction`, `rewrite_rm_mapped`, `nv_rs_rmapi_memory_report`), `src/nvidia/kernel/gsp_route.rs`
   (`rewrite_dma_maps`), `src/nvidia/src/rmapi/gpu.rs`
   (`move_mapped`, `return_mapped`, `movable_bytes`), `src/nvidia/src/gpu/channel_idle.rs`.
 - **Status**: Open. Run on an RTX 2080 with 580.178.04 firmware (2026-12-23): two CUDA programs with 11 GiB on the 8 GiB
