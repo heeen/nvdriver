@@ -25567,6 +25567,29 @@ mod pr10_tests {
     }
 
     #[test]
+    fn only_what_the_free_memory_lacks_moves() {
+        let short = Shortfall {
+            gpu: 1,
+            client: 2,
+            bytes: 100,
+        };
+        for (free, movable, expected) in [
+            (0, Some(100), Some(100)),
+            (60, Some(100), Some(40)),
+            (60, Some(39), None),
+            (100, Some(1), Some(1)),
+            (200, Some(0), None),
+            (60, None, Some(40)),
+        ] {
+            assert_eq!(
+                short.bytes_to_move(free, movable),
+                expected,
+                "{free} {movable:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_held_spill_reports_the_shortfall_and_leaves_nothing() {
         let (mut node, mut os, mut eng, source, dev) = eviction_fixture(ga106(0, 0x1073));
         eng.eviction = None;

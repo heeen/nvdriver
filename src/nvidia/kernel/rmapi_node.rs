@@ -16083,7 +16083,8 @@ unsafe fn with_mapped_eviction(
         }
         copy(&mut saved_top[..top.1], block(top.0, top.1));
         copy(&mut saved_params[..params.1], block(params.0, params.1));
-        let mut moves = MAPPED_MOVES_MAX;
+        // A request that never fits, whatever moves, moves no more than it asks for.
+        let (mut moves, mut freed) = (0, 0u64);
         loop {
             (*node).classes.shortfall = None;
             (*node).classes.hold_spill = true;
@@ -16093,8 +16094,9 @@ unsafe fn with_mapped_eviction(
                 return result;
             };
             let before = moves;
-            if nv_rs_uvm_trylock() {
-                moves -= crate::uvm_node::evict_mapped(short, moves);
+            if moves < MAPPED_MOVES_MAX && freed < short.bytes && nv_rs_uvm_trylock() {
+                let (more, bytes) = crate::uvm_node::evict_mapped(short, MAPPED_MOVES_MAX - moves);
+                (moves, freed) = (moves + more, freed.saturating_add(bytes));
                 nv_rs_uvm_unlock();
             }
             copy(block(top.0, top.1), &saved_top[..top.1]);
@@ -16168,8 +16170,7 @@ pub(crate) unsafe fn move_mapped(
     node.classes.move_mapped(&mut KernelOs, engine, short.gpu, pins, &locate).ok()?
 }
 
-/// How many bytes have to move for `short`: what it asks for beyond the free memory, at least one object's. `None`: more than
-/// can move, so nothing should.
+/// [`Shortfall::bytes_to_move`](nv_rs_core::rmapi::gpu::Shortfall::bytes_to_move) with the GPU's memory as it is now.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn bytes_to_move(
@@ -16178,7 +16179,6 @@ pub(crate) unsafe fn bytes_to_move(
 ) -> Option<u64> {
     let (node, g) = (unsafe { RMAPI_NODE_PTR.as_mut() }?, crate::ga10x::get(short.gpu)?);
     let heap = crate::gsp_route::heap_info(g, node, short.gpu, true).ok()?;
-    let missing = short.bytes.saturating_sub(heap.free).max(1);
     crate::ga10x::nv_rs_sample_channels();
     let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
@@ -16186,7 +16186,7 @@ pub(crate) unsafe fn bytes_to_move(
     let mut stay = [0; Stay::COUNT + 1];
     // Not known while an earlier copy ends: `move_mapped` waits for that.
     let known = node.classes.video_by_stay(engine, short.gpu, &locate, &mut stay).is_ok();
-    (!known || stay[0] >= missing).then_some(missing)
+    short.bytes_to_move(heap.free, known.then_some(stay[0]))
 }
 
 /// `GpuClasses::return_mapped` for programs in use. The caller holds the RM API node's lock.

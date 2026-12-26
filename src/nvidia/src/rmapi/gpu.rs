@@ -8106,6 +8106,17 @@ pub struct Shortfall {
     pub bytes: u64,
 }
 
+impl Shortfall {
+    /// How many bytes have to move: what the request asks for beyond `free`, at least one object's, since free memory
+    /// can lie in the wrong pieces. `None`: more than `movable`, so nothing should move. An unknown `movable` stops nothing.
+    pub fn bytes_to_move(&self, free: u64, movable: Option<u64>) -> Option<u64> {
+        let missing = self.bytes.saturating_sub(free).max(1);
+        movable
+            .is_none_or(|movable| movable >= missing)
+            .then_some(missing)
+    }
+}
+
 /// How a request for video memory waits for a scrub.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScrubWait {
