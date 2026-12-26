@@ -24688,12 +24688,7 @@ mod pr10_tests {
             fail_dma_at: Some(31),
             ..Default::default()
         };
-        let result = memory::System::prepare_eviction::<crate::rmapi::slab::HostAlloc>(
-            &mut os,
-            7,
-            32 * 4096,
-            0,
-        );
+        let result = memory::MovePages::<crate::rmapi::slab::HostAlloc>::get(&mut os, 7, 32 * 4096);
         assert_eq!(result.err(), Some(status::NOT_SUPPORTED));
         assert_eq!(os.freed_pages, [0x1000_0001]);
     }
@@ -25354,6 +25349,39 @@ mod pr10_tests {
         eng.eviction = Some(ScrubCeOutcome::Done);
         eng.scrub_done = Some(u32::MAX >> 1);
         pin
+    }
+
+    #[test]
+    fn a_move_uses_the_pages_got_before_when_they_fit() {
+        for fits in [true, false] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let (classes, gpu) = (&mut node.classes, source.gpu);
+            classes
+                .memory
+                .pin_object(source.client, source.handle)
+                .unwrap();
+            let locate = |_: &memory::Object, _: &[u32]| Ok(SPACE);
+            let next = classes.next_to_move(&eng, gpu, &locate);
+            assert_eq!(next, Ok(Some(source.size)));
+            assert!(eng.space_runs.is_empty(), "asking stops nothing");
+            let of = if fits { gpu } else { gpu + 1 };
+            let pages = memory::MovePages::get(&mut os, of, source.size).unwrap();
+            classes.move_pages = Some(pages);
+            // Then no page can be had any more.
+            os.gtt = false;
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            let moved = classes.move_mapped(&mut os, &mut eng, gpu, &mut pins, &locate);
+            if fits {
+                let moved = moved.unwrap().unwrap();
+                assert!(matches!(moved.target, Backing::System { .. }));
+                assert!(classes.move_pages.is_none() && os.freed_pages.is_empty());
+                classes.finish_mapped(&mut os, &mut eng, &moved);
+            } else {
+                assert!(moved.is_err() && eng.space_runs.is_empty());
+                classes.move_pages.take().unwrap().free(&mut os);
+                assert_eq!(os.freed_pages.len(), 1);
+            }
+        }
     }
 
     #[test]

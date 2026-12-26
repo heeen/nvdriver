@@ -8172,6 +8172,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     stopped_spaces: Slab<(u32, u64, u32), 0, A>,
     /// A video memory request that does not fit fails and is noted in `shortfall`, instead of getting system memory.
     pub hold_spill: bool,
+    /// For the next [`Self::move_mapped`], got before the caller took the lock. The caller frees what is left.
+    pub move_pages: Option<memory::MovePages<A>>,
     pub shortfall: Option<Shortfall>,
     /// For class 0x40. The driver's own grants always wait inside.
     pub scrub_wait: ScrubWait,
@@ -8343,6 +8345,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             pending_evictions: Slab::new(),
             stopped_spaces: Slab::new(),
             hold_spill: false,
+            move_pages: None,
             shortfall: None,
             scrub_wait: ScrubWait::Inside,
             entries: Slab::new(),
@@ -8502,8 +8505,47 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .pending_evictions
             .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
-        let (target, dma) = memory::System::prepare_eviction::<A>(os, gpu, source.size, pte_kind)?;
+        let pages = memory::MovePages::<A>::get(os, gpu, source.size)?;
+        let (target, dma) = pages.into_target(pte_kind);
         self.migrate(os, engine, slot, source, target, dma.as_slice(), None)
+    }
+
+    /// The size of the memory that [`Self::move_mapped`] would move now.
+    #[inline(never)]
+    pub fn next_to_move(
+        &mut self,
+        engine: &dyn EvictionEngine,
+        gpu: u32,
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
+    ) -> Result<Option<u64>, NvStatus> {
+        let mut pins = super::slab::DynVec::new();
+        let victim = self.mapped_victim(engine, gpu, &mut pins, locate)?;
+        Ok(victim.map(|source| source.size))
+    }
+
+    fn mapped_victim(
+        &mut self,
+        engine: &dyn EvictionEngine,
+        gpu: u32,
+        pins: &mut super::slab::DynVec<u32, A>,
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
+    ) -> Result<Option<memory::Object>, NvStatus> {
+        let others = self.memory_in_other_use(false)?;
+        self.memory
+            .select_mapped_victim(engine, gpu, pins, |source, pins| {
+                let pinned = engine.hardware_pinned(source).then_some(Stay::Driver);
+                pinned.or_else(|| {
+                    stays(
+                        &others,
+                        &self.stopped_spaces,
+                        (&self.entries, &self.spaces),
+                        &self.dma_maps,
+                        locate,
+                        source,
+                        pins,
+                    )
+                })
+            })
     }
 
     /// Copies the oldest memory that only UVM or only the RM API has mapped to system pages and gives its handle, its
@@ -8522,24 +8564,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
     ) -> Result<Option<MappedMove>, NvStatus> {
         self.ready_to_copy(os, engine, gpu)?;
-        let others = self.memory_in_other_use(false)?;
-        let Some(source) =
-            self.memory
-                .select_mapped_victim(engine, gpu, pins, |source, pins| {
-                    let pinned = engine.hardware_pinned(source).then_some(Stay::Driver);
-                    pinned.or_else(|| {
-                        stays(
-                            &others,
-                            &self.stopped_spaces,
-                            (&self.entries, &self.spaces),
-                            &self.dma_maps,
-                            locate,
-                            source,
-                            pins,
-                        )
-                    })
-                })?
-        else {
+        let Some(source) = self.mapped_victim(engine, gpu, pins, locate)? else {
             return Ok(None);
         };
         let (Backing::Video { pte_kind, .. }, Ok(space)) = (
@@ -8552,7 +8577,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .pending_evictions
             .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
-        let (target, dma) = memory::System::prepare_eviction::<A>(os, gpu, source.size, pte_kind)?;
+        // Of another size when a program has worked meanwhile: then this move gets its own.
+        let ready = self
+            .move_pages
+            .take_if(|pages| (pages.gpu, pages.size) == (gpu, source.size));
+        let pages = match ready {
+            Some(pages) => pages,
+            None => memory::MovePages::get(os, gpu, source.size)?,
+        };
+        let (target, dma) = pages.into_target(pte_kind);
         let mapped = Some((space, pins.as_slice()));
         self.migrate(os, engine, slot, source, target, dma.as_slice(), mapped)?;
         Ok(Some(MappedMove {

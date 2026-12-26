@@ -9302,34 +9302,15 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mm_shutdown(file: *mut UvmFile) {
     }
 }
 
-/// Moves mapped memory of other programs to system pages, the oldest first, until `short.bytes` are free, nothing is left
-/// to move, or after `most` objects. The objects and bytes moved. Stock divergence SD-243: stock never moves external
-/// mappings.
+/// Moves the oldest mapped memory of another program than that of `short` to system pages: the bytes moved. Stock
+/// divergence SD-243: stock never moves external mappings.
 ///
 /// # Safety
 /// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: u32) -> (u32, u64) {
+pub(crate) unsafe fn evict_mapped_one(short: nv_rs_core::rmapi::gpu::Shortfall) -> Option<u64> {
     unsafe {
-        with_rmapi_lock(|| {
-            if short.bytes > rmapi_node::MAPPED_MOVE_MAX {
-                return (0, 0);
-            }
-            let locate = |pins: &[u32]| space_of_pins(short.gpu, pins).map(|(_, space)| space);
-            let Some(missing) = rmapi_node::bytes_to_move(short, &locate) else {
-                return (0, 0);
-            };
-            let (mut moves, mut freed) = (0, 0u64);
-            while freed < missing && moves < most {
-                let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::move_mapped(short, pins, locate);
-                let Some(bytes) = move_mapped_one(short.gpu, step) else {
-                    break;
-                };
-                freed = freed.saturating_add(bytes);
-                moves += 1;
-            }
-            (moves, freed)
-        })
+        with_rmapi_lock(|| move_mapped_one(short.gpu, |pins, locate| rmapi_node::move_mapped(short, pins, locate)))
     }
 }
 
@@ -9338,13 +9319,13 @@ pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most
 #[cfg(not(nv_rs_edu_guest))]
 const MAPPED_RETURN_MAX: u64 = 256 << 20;
 
-/// Moves mapped memory of programs in use that [`evict_mapped`] took, or `gtt_evict` before it was mapped, back to its
+/// Moves mapped memory of programs in use that [`evict_mapped_one`] took, or `gtt_evict` before it was mapped, back to its
 /// old place in video memory, where that is free. Nothing else moves for it, and only idle programs lose memory: two
 /// programs in use take none from each other.
 /// Stock divergence SD-243.
 ///
 /// # Safety
-/// As [`evict_mapped`].
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn return_mapped(gpu: u32) {
     unsafe {

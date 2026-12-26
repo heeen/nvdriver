@@ -2494,23 +2494,32 @@ pub struct System {
     pub smmu_refused: bool,
 }
 
-impl System {
-    /// Resolve every page before the first CE push; the token owns the DMA mappings.
+/// System pages for a move out of video memory, with their addresses for the GPU. Getting them takes most of the time of
+/// a move and needs none of the RM API's state.
+pub struct MovePages<A: RmAlloc> {
+    pub gpu: u32,
+    pub size: u64,
+    pages: OsToken,
+    dma: DynVec<u64, A>,
+}
+
+impl<A: RmAlloc> MovePages<A> {
+    /// Resolves every page before the first copy; the token owns the DMA mappings.
     #[inline(never)]
-    pub(super) fn prepare_eviction<A: RmAlloc>(
-        os: &mut dyn OsMemory,
-        gpu: u32,
-        size: u64,
-        pte_kind: u8,
-    ) -> Result<(Backing, DynVec<u64, A>), NvStatus> {
-        let request = Self::gtt(size);
+    pub fn get(os: &mut dyn OsMemory, gpu: u32, size: u64) -> Result<Self, NvStatus> {
+        let request = System::gtt(size);
         if size == 0 || !size.is_multiple_of(request.page) {
             return Err(status::INVALID_ARGUMENT);
         }
         let count = size / request.page;
         let pages = os.alloc_gtt_pages(gpu, count)?;
-        match Self::migration_dma(os, gpu, pages, size) {
-            Ok(dma) => Ok((request.backing(pages, pte_kind, true), dma)),
+        match System::migration_dma(os, gpu, pages, size) {
+            Ok(dma) => Ok(Self {
+                gpu,
+                size,
+                pages,
+                dma,
+            }),
             Err(st) => {
                 os.free_pages(gpu, pages, count, request.contiguous, request.cache);
                 Err(st)
@@ -2518,6 +2527,26 @@ impl System {
         }
     }
 
+    /// For a move that does not happen.
+    pub fn free(self, os: &mut dyn OsMemory) {
+        let request = System::gtt(self.size);
+        let count = self.size / request.page;
+        os.free_pages(
+            self.gpu,
+            self.pages,
+            count,
+            request.contiguous,
+            request.cache,
+        );
+    }
+
+    pub(super) fn into_target(self, pte_kind: u8) -> (Backing, DynVec<u64, A>) {
+        let target = System::gtt(self.size).backing(self.pages, pte_kind, true);
+        (target, self.dma)
+    }
+}
+
+impl System {
     #[inline(never)]
     pub(super) fn migration_dma<A: RmAlloc>(
         os: &mut dyn OsMemory,

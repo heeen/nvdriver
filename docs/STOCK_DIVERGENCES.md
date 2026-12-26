@@ -1485,8 +1485,9 @@ Existing entries keep their original numbers.
   memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back, but
   only to its old place. No memory returns after a failed try or after it got a user other than its mappings in one GPU VA
   space. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
-  64 objects. Only what the free memory lacks moves, and nothing when all that can move is not enough. A move holds up
-  every driver call: 1.2 s for a block of 4.35 GiB, 0.6 s for its return. Memory in several pieces moves too, one copy
+  64 objects. Only what the free memory lacks moves, and nothing when all that can move is not enough. A copy holds up
+  every driver call: 0.4 s for a block of 4.35 GiB, 0.6 s for its return. The system pages for it take another 0.8 s,
+  got before the copy while others can call the driver; what moves is chosen again after that. Memory in several pieces moves too, one copy
   for each. A request that could not use system memory
   instead moves nothing. libcuda's own buffers stay:
   those with a handle up to the client's highest when it ended its context creation
