@@ -1483,8 +1483,9 @@ Existing entries keep their original numbers.
   call for longer. On GV100 and on Ampere and later, where nobody can tell that a program works, it stays in system
   memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back. No
   memory returns to another place, nor after a failed try or after it got a user other than its mappings in one GPU VA
-  space. No request above 1 GiB moves mapped memory, no mapped object above 1 GiB moves, and one request moves at most
-  64 objects. A request that could not use system memory
+  space. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
+  64 objects. Only what the free memory lacks moves, and nothing when all that can move is not enough. A move holds up
+  every driver call: 1.2 s for a block of 4.35 GiB, 0.6 s for its return. A request that could not use system memory
   instead moves nothing. libcuda's own buffers stay:
   those with a handle up to the client's highest when it ended its context creation
   (`NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`); nothing of a client moves before that. A later context, also one on
@@ -1508,8 +1509,7 @@ Existing entries keep their original numbers.
   the UVM lock is busy, the copy engine is not ready or kernel memory is short. It is a sum: a request above
   `MoveMaxRequest` moves nothing. The lines `Stays...` show the rest of the programs' video memory by the reason why it
   stays (`Stay` in `rmapi/memory.rs`). A smaller one moves whole objects, at most 64, until it is covered, so the last one
-  can take the total above the request. It helps only when the freed pieces are contiguous or the request can use
-  scattered pages. Memory that nothing has mapped is not in it. GPUs without GSP firmware show `# unavailable`.
+  can take the total above the request. Memory that nothing has mapped is not in it. GPUs without GSP firmware show `# unavailable`.
   `HEAP_FREE`, and so `cuMemGetInfo`, does not count movable memory.
 - **Why**: more than one program can use more video memory than the card has, as on Windows.
 - **Stock's likely reason**: guess: such memory may have been handed to a peer device by its physical address, so stock

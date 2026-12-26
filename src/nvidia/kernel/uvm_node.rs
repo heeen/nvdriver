@@ -9302,29 +9302,33 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mm_shutdown(file: *mut UvmFile) {
     }
 }
 
-/// Moves mapped memory of other programs to system pages, the oldest first, until `short.bytes` are free or nothing is
-/// left to move. Stock divergence SD-243: stock never moves external mappings.
+/// Moves mapped memory of other programs to system pages, the oldest first, until `short.bytes` are free, nothing is left
+/// to move, or after `most` objects. The number of objects moved. Stock divergence SD-243: stock never moves external
+/// mappings.
 ///
 /// # Safety
 /// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall) {
+pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: u32) -> u32 {
     unsafe {
         with_rmapi_lock(|| {
             if short.bytes > rmapi_node::MAPPED_MOVE_MAX {
-                return;
+                return 0;
             }
-            let mut freed = 0u64;
-            for _ in 0..rmapi_node::MAPPED_MOVES_MAX {
+            let locate = |pins: &[u32]| space_of_pins(short.gpu, pins).map(|(_, space)| space);
+            let Some(missing) = rmapi_node::bytes_to_move(short, &locate) else {
+                return 0;
+            };
+            let (mut freed, mut moves) = (0u64, 0);
+            while freed < missing && moves < most {
                 let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::move_mapped(short, pins, locate);
                 let Some(bytes) = move_mapped_one(short.gpu, step) else {
                     break;
                 };
                 freed = freed.saturating_add(bytes);
-                if freed >= short.bytes {
-                    break;
-                }
+                moves += 1;
             }
+            moves
         })
     }
 }

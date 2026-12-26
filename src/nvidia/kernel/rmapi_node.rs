@@ -16058,8 +16058,9 @@ unsafe fn note_context_ready(node: *mut Node, top: (*mut u8, usize), params: (*m
     }
 }
 
-/// `run` for a request that may allocate video memory. When it finds no room, moves mapped memory of other programs
-/// away and runs it again with its original arguments; only this second run may spill to system memory.
+/// `run` for a request that may allocate video memory. While it finds no room, moves mapped memory of other programs
+/// away and runs it again with its original arguments; only the last run, after nothing more moved, may spill to system
+/// memory. More than one round: the free memory can be enough and still be in the wrong pieces.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn with_mapped_eviction(
@@ -16082,20 +16083,26 @@ unsafe fn with_mapped_eviction(
         }
         copy(&mut saved_top[..top.1], block(top.0, top.1));
         copy(&mut saved_params[..params.1], block(params.0, params.1));
-        (*node).classes.shortfall = None;
-        (*node).classes.hold_spill = true;
-        let result = run();
-        (*node).classes.hold_spill = false;
-        let Some(short) = (*node).classes.shortfall.take() else {
-            return result;
-        };
-        if nv_rs_uvm_trylock() {
-            crate::uvm_node::evict_mapped(short);
-            nv_rs_uvm_unlock();
+        let mut moves = MAPPED_MOVES_MAX;
+        loop {
+            (*node).classes.shortfall = None;
+            (*node).classes.hold_spill = true;
+            let result = run();
+            (*node).classes.hold_spill = false;
+            let Some(short) = (*node).classes.shortfall.take() else {
+                return result;
+            };
+            let before = moves;
+            if nv_rs_uvm_trylock() {
+                moves -= crate::uvm_node::evict_mapped(short, moves);
+                nv_rs_uvm_unlock();
+            }
+            copy(block(top.0, top.1), &saved_top[..top.1]);
+            copy(block(params.0, params.1), &saved_params[..params.1]);
+            if moves == before {
+                return run();
+            }
         }
-        copy(block(top.0, top.1), &saved_top[..top.1]);
-        copy(block(params.0, params.1), &saved_params[..params.1]);
-        run()
     }
 }
 
@@ -16130,9 +16137,11 @@ pub unsafe extern "C" fn nv_rs_return_mapped() {
 use nv_rs_core::rmapi::memory::Stay;
 
 /// The largest request that memory moves for, and the largest object that moves for it. A move holds the locks of
-/// every RM and UVM call: 2 GiB, the most for one request, take about 0.2 s over PCIe 3.0 x16.
+/// every RM and UVM call. Measured on an RTX 2080 over PCIe 3.0 x16: a block of 4.35 GiB takes 1.2 s, of which 0.8 s get
+/// the system pages ready, and 0.6 s on its way back.
+/// shortcut: so nothing larger moves; get the pages before the locks if that is too long or too small.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) const MAPPED_MOVE_MAX: u64 = 1 << 30;
+pub(crate) const MAPPED_MOVE_MAX: u64 = 8 << 30;
 
 /// The most objects that move for one request: each one costs several calls to GSP-RM besides its copy.
 /// shortcut: a large request over many smaller objects moves these and still finds no room; choose by size then.
@@ -16157,6 +16166,27 @@ pub(crate) unsafe fn move_mapped(
     let server = &node.server;
     let locate = movable_for(server, short.gpu, server.client_pid(short.client), locate);
     node.classes.move_mapped(&mut KernelOs, engine, short.gpu, pins, &locate).ok()?
+}
+
+/// How many bytes have to move for `short`: what it asks for beyond the free memory, at least one object's. `None`: more than
+/// can move, so nothing should.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn bytes_to_move(
+    short: nv_rs_core::rmapi::gpu::Shortfall,
+    locate: &dyn Fn(&[u32]) -> Option<u64>,
+) -> Option<u64> {
+    let (node, g) = (unsafe { RMAPI_NODE_PTR.as_mut() }?, crate::ga10x::get(short.gpu)?);
+    let heap = crate::gsp_route::heap_info(g, node, short.gpu, true).ok()?;
+    let missing = short.bytes.saturating_sub(heap.free).max(1);
+    crate::ga10x::nv_rs_sample_channels();
+    let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
+    let locate = movable_for(&node.server, short.gpu, node.server.client_pid(short.client), locate);
+    let mut stay = [0; Stay::COUNT + 1];
+    // Not known while an earlier copy ends: `move_mapped` waits for that.
+    let known = node.classes.video_by_stay(engine, short.gpu, &locate, &mut stay).is_ok();
+    (!known || stay[0] >= missing).then_some(missing)
 }
 
 /// `GpuClasses::return_mapped` for programs in use. The caller holds the RM API node's lock.
