@@ -1476,13 +1476,14 @@ Existing entries keep their original numbers.
   one, none can be read: nothing moves there. Nor does memory in a space that another RM client holds, whose channels
   nobody has judged. All channels of that space stop (`NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`),
   the memory is copied, its page table entries are written again, the channels start. Once a second, memory that moved
-  returns in the same way when a channel of its program was seen in use and its old place in video memory is free. After
+  returns in the same way when a channel of its program was seen in use and there is room: to its old place if that is
+  free, else to any other one, in several pieces if it must. After
   256 MiB, which the last object may exceed, the rest waits for the next second. Nothing else moves for it, so two
   programs in use take no memory from each other. Memory that `gtt_evict=1` moved while nothing mapped it returns in the
   same way once CUDA has mapped it again, whatever its size, so a large object can hold up its program and every driver
   call for longer. On GV100 and on Ampere and later, where nobody can tell that a program works, it stays in system
-  memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back. No
-  memory returns to another place, nor after a failed try or after it got a user other than its mappings in one GPU VA
+  memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back, but
+  only to its old place. No memory returns after a failed try or after it got a user other than its mappings in one GPU VA
   space. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
   64 objects. Only what the free memory lacks moves, and nothing when all that can move is not enough. A move holds up
   every driver call: 1.2 s for a block of 4.35 GiB, 0.6 s for its return. A request that could not use system memory

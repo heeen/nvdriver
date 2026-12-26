@@ -16200,7 +16200,6 @@ pub(crate) unsafe fn return_mapped(
     let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, gpu)?;
     let heap = node.gpus.facts(gpu)?.video?;
-    let server = &node.server;
     let locate = |source: &nv_rs_core::rmapi::memory::Object, pins: &[u32]| {
         let owner = node.server.client_pid(source.client).ok_or(Stay::InUse)?;
         let g = crate::ga10x::get(gpu).ok_or(Stay::InUse)?;

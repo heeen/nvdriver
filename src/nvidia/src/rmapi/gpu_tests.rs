@@ -22296,6 +22296,9 @@ mod pr10_tests {
         fail_map_before_write: bool,
         fail_map_touched_confirmed: bool,
         fail_vram_map_after: Option<usize>,
+        /// Outcomes of the copies before the last one, which has `eviction`.
+        first_pieces: Vec<ScrubCeOutcome>,
+        copied_pages: usize,
         last_unconfirmed: bool,
         last_touched_ptes: bool,
         clear_unconfirmed_on_unmap: bool,
@@ -22350,9 +22353,13 @@ mod pr10_tests {
             if let Some(log) = &self.dma_cleanup_log {
                 log.borrow_mut().push(DmaCleanupEvent::Copy);
             }
-            assert_eq!(pages.len(), 32);
-            assert_eq!(pages[31], 0x1_0003_e000);
-            self.eviction.take().unwrap()
+            self.copied_pages += pages.len();
+            if self.first_pieces.is_empty() {
+                assert_eq!(core::mem::take(&mut self.copied_pages), 32);
+                assert_eq!(pages.last(), Some(&0x1_0003_e000));
+            }
+            let first = self.first_pieces.pop();
+            first.unwrap_or_else(|| self.eviction.take().unwrap())
         }
         fn eviction_retired(&mut self, _: u32, _: &dyn RunlistOwner) -> bool {
             self.retired
@@ -25325,6 +25332,131 @@ mod pr10_tests {
         }
     }
 
+    /// `source` in system memory with one UVM mapping: its pin.
+    fn moved_away(
+        node: &mut Node,
+        os: &mut TestOs,
+        eng: &mut TestEngine,
+        source: &memory::Object,
+    ) -> u32 {
+        let classes = &mut node.classes;
+        let pin = classes
+            .memory
+            .pin_object(source.client, source.handle)
+            .unwrap();
+        let mut pins = crate::rmapi::slab::DynVec::new();
+        let moved = classes
+            .move_mapped(os, eng, source.gpu, &mut pins, &|_, _| Ok(SPACE))
+            .unwrap()
+            .unwrap();
+        classes.finish_mapped(os, eng, &moved);
+        eng.copy_endpoints.clear();
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        eng.scrub_done = Some(u32::MAX >> 1);
+        pin
+    }
+
+    #[test]
+    fn moved_memory_returns_to_any_free_place_when_its_old_one_is_taken() {
+        // The free memory: one range, two pieces, two pieces whose second copy fails, not enough.
+        for case in ["whole", "pieces", "second copy failed", "too little"] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let pin = moved_away(&mut node, &mut os, &mut eng, &source);
+            let (classes, gpu) = (&mut node.classes, source.gpu);
+            let host = classes.memory.find(source.client, source.handle).unwrap();
+            let Backing::Video {
+                offset,
+                bytes,
+                page,
+                pte_kind,
+                ..
+            } = source.backing
+            else {
+                panic!("the fixture is in video memory")
+            };
+            let half = bytes / 2;
+            // Taken: the old place, and behind it half of its size after the first free half.
+            let last = offset
+                + bytes
+                + if case == "too little" {
+                    half
+                } else {
+                    bytes + half
+                }
+                - 1;
+            let heap = memory::VideoRegion { base: offset, last };
+            let middle = Backing::Video {
+                offset: offset + bytes + half,
+                bytes: half,
+                page,
+                pte_kind,
+                scatter_id: 0,
+            };
+            for (handle, backing) in [(0x4998, source.backing), (0x4999, middle)] {
+                if case != "whole" || handle == 0x4998 {
+                    let taken = memory::Object {
+                        handle,
+                        backing,
+                        ..source
+                    };
+                    classes.memory.insert(taken).unwrap();
+                }
+            }
+            let copies = if matches!(case, "whole" | "too little") {
+                1
+            } else {
+                2
+            };
+            eng.first_pieces = vec![ScrubCeOutcome::Done; copies - 1];
+            if case == "second copy failed" {
+                eng.eviction = Some(ScrubCeOutcome::Unavailable);
+            }
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            let used = classes.memory.video_allocated_bytes(gpu).unwrap();
+            let back =
+                classes.return_mapped(&mut os, &mut eng, gpu, heap, &mut pins, &|_, _| Ok(SPACE));
+            let now = |classes: &GpuClasses<_, _>| {
+                let of = |c, h| classes.memory.find(c, h).unwrap().backing;
+                assert_eq!(of(source.client, source.handle), of(0, pin));
+                of(0, pin)
+            };
+            if matches!(case, "second copy failed" | "too little") {
+                assert_eq!(back.is_err(), case == "second copy failed");
+                assert!(back.is_err() || back.unwrap().is_none());
+                assert_eq!(now(classes), host.backing, "{case}");
+                assert_eq!(
+                    classes.memory.video_allocated_bytes(gpu),
+                    Ok(used),
+                    "{case}"
+                );
+                assert_eq!(classes.memory.scatter_segment_count(), 0, "{case}");
+                continue;
+            }
+            let back = back.unwrap().unwrap();
+            classes.finish_mapped(&mut os, &mut eng, &back);
+            assert_eq!(now(classes), back.target);
+            let object = classes.memory.find(source.client, source.handle).unwrap();
+            let mut places = Vec::new();
+            classes.memory.any_piece(&object, |piece| {
+                assert!(matches!(piece.backing, Backing::Video { page: p, pte_kind: k, .. } if (p, k) == (page, pte_kind)));
+                places.extend(match piece.backing {
+                    Backing::Video { offset, bytes, .. } => Some((offset, bytes)),
+                    _ => None,
+                });
+                false
+            });
+            let free = offset + bytes;
+            let expected = match case {
+                "whole" => vec![(free, bytes)],
+                _ => vec![(free, half), (free + bytes, half)],
+            };
+            assert_eq!(places, expected, "{case}");
+            let copied: Vec<u64> = eng.copy_endpoints.iter().map(|&(_, to)| to).collect();
+            let starts: Vec<u64> = expected.iter().map(|&(at, _)| at).collect();
+            assert_eq!(copied, starts, "{case}");
+        }
+    }
+
     #[test]
     fn moved_memory_returns_to_its_old_place_once_that_is_free() {
         for case in [
@@ -25336,7 +25468,14 @@ mod pr10_tests {
         ] {
             let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
             let gpu = source.gpu;
-            let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+            // No room but the old place.
+            let Backing::Video { offset, bytes, .. } = source.backing else {
+                panic!("the fixture is in video memory")
+            };
+            let heap = memory::VideoRegion {
+                base: offset,
+                last: offset + bytes - 1,
+            };
             let classes = &mut node.classes;
             let unmapped = case == "moved before it was mapped";
             if unmapped {
@@ -25384,9 +25523,6 @@ mod pr10_tests {
                 .is_none());
             classes.memory.remove(taken.client, taken.handle).unwrap();
             // Its memory is wiped after the free. No later grant or free looks for the end of that.
-            let Backing::Video { offset, bytes, .. } = source.backing else {
-                panic!("the fixture is in video memory")
-            };
             assert!(classes.memory.arm_scrub(gpu));
             assert!(classes.memory.mark_scrubbing(gpu, offset, bytes, 5));
             eng.scrub_done = Some(4);

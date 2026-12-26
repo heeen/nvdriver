@@ -1985,6 +1985,44 @@ pub fn gtt_request(
     Ok(grant)
 }
 
+/// A request for as much video memory as `old` has, with its page size, in one piece or several.
+pub(super) fn request_like(old: Backing) -> Option<[u8; PARAMS]> {
+    let Backing::Video { bytes, page, .. } = old else {
+        return None;
+    };
+    let mut block = [0; PARAMS];
+    let page = match page {
+        PAGE_4K => 1,
+        PAGE_2M => 3,
+        _ => 2,
+    };
+    // The driver asks for a client that has the memory already; 0 would be no owner at all.
+    put(&mut block, 0, 1);
+    put(&mut block, 24, page << 23 | 3 << 27);
+    put_quad(&mut block, 64, bytes);
+    Some(block)
+}
+
+/// The grant for [`request_like`] as a backing with the page kind of `old`.
+pub(super) fn placed_like(old: Backing, grant: Video) -> Option<Backing> {
+    let Backing::Video {
+        bytes,
+        page,
+        pte_kind,
+        ..
+    } = old
+    else {
+        return None;
+    };
+    Some(Backing::Video {
+        offset: grant.offset,
+        bytes,
+        page,
+        pte_kind,
+        scatter_id: grant.scatter_id,
+    })
+}
+
 /// Why a program's video memory stays where it is. The number is its place in [`StayBytes`]; 0 there is what can move.
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5057,20 +5095,19 @@ impl<A: RmAlloc> Table<A> {
         !self.promotions.is_empty()
     }
 
-    /// A mapped object that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before it was mapped, took from
-    /// video memory and whose place there is free again: the object, that place, and in `pins` its mappings' pins. Any
-    /// other user it got since then has ended its note. `exclude` sees the object as it would be there and refuses pins
-    /// that are not of mappings.
+    /// The first mapped object from note `next` on that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before
+    /// it was mapped, took from video memory: the object, its old place, and in `pins` its mappings' pins. Any other user
+    /// it got since then has ended its note. `exclude` sees the object as it was there and refuses pins that are not of
+    /// mappings. `next` is then the note after it.
     pub(super) fn select_return(
-        &mut self,
-        engine: &dyn super::channel::Engine,
+        &self,
+        next: &mut usize,
         gpu: u32,
-        heap: VideoRegion,
         pins: &mut DynVec<u32, A>,
         exclude: impl Fn(&Object, &[u32]) -> Option<Stay>,
     ) -> Result<Option<(Object, Backing)>, NvStatus> {
-        for i in 0..self.promotions.len() {
-            let (slot, token, target) = self.promotions[i];
+        while let Some(&(slot, token, target)) = self.promotions.as_slice().get(*next) {
+            *next += 1;
             let noted = |o: &Object| {
                 o.gpu == gpu && matches!(o.backing, Backing::System { pages, .. } if pages == token)
             };
@@ -5085,7 +5122,6 @@ impl<A: RmAlloc> Table<A> {
             };
             if self.mapped_one_way(slot, gpu, source.backing, pins.as_slice())
                 && exclude(&returned, pins.as_slice()).is_none()
-                && let Some(target) = self.free_place(engine, gpu, target, heap)
             {
                 return Ok(Some((source, target)));
             }
@@ -5093,8 +5129,8 @@ impl<A: RmAlloc> Table<A> {
         Ok(None)
     }
 
-    /// `target`, the video memory that the object in `slot` had, when nothing uses any of it.
-    fn free_place(
+    /// `target`, the video memory that an object had, when nothing uses any of it.
+    pub(super) fn free_place(
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
@@ -5454,6 +5490,32 @@ impl<A: RmAlloc> Table<A> {
             }));
         }
         Ok(exclude(obj, held))
+    }
+
+    /// Whether `test` holds for `object` with one of the pieces of its video memory as its backing; stops there.
+    pub(super) fn any_piece(&self, object: &Object, mut test: impl FnMut(&Object) -> bool) -> bool {
+        let Backing::Video {
+            offset,
+            bytes,
+            page,
+            pte_kind,
+            scatter_id,
+        } = object.backing
+        else {
+            return test(object);
+        };
+        self.visit_video_extents(offset, bytes, scatter_id, |piece| {
+            let backing = Backing::Video {
+                offset: piece.base,
+                bytes: piece.last - piece.base + 1,
+                page,
+                pte_kind,
+                scatter_id: 0,
+            };
+            let hit = test(&Object { backing, ..*object });
+            (!hit).then_some(()).ok_or(status::STATE_IN_USE)
+        })
+        .is_err()
     }
 
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
@@ -11269,20 +11331,10 @@ mod tests {
     fn memory_that_moved_unmapped_can_return_after_uvm_maps_it() {
         let (mut table, a, _) = displaced_pair();
         let host = table.find(a.client, a.handle).unwrap();
-        let heap = VideoRegion {
-            base: 0,
-            last: 0xffff,
-        };
         let select = |table: &mut Table| {
             let mut pins = DynVec::new();
             let found = table
-                .select_return(
-                    &crate::rmapi::channel::NoEngine,
-                    7,
-                    heap,
-                    &mut pins,
-                    |_, _| None,
-                )
+                .select_return(&mut 0, 7, &mut pins, |_, _| None)
                 .unwrap();
             let mut pins = pins.as_slice().to_vec();
             pins.sort_unstable();
