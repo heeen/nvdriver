@@ -25454,6 +25454,32 @@ mod pr10_tests {
             let copied: Vec<u64> = eng.copy_endpoints.iter().map(|&(_, to)| to).collect();
             let starts: Vec<u64> = expected.iter().map(|&(at, _)| at).collect();
             assert_eq!(copied, starts, "{case}");
+            // And away again, piece by piece: first with a copy that fails, then for good.
+            for last in [ScrubCeOutcome::Unavailable, ScrubCeOutcome::Done] {
+                eng.copy_endpoints.clear();
+                eng.first_pieces = vec![ScrubCeOutcome::Done; copies - 1];
+                eng.eviction = Some(last);
+                let moved =
+                    classes.move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Ok(SPACE));
+                let copied: Vec<u64> = eng.copy_endpoints.iter().map(|&(from, _)| from).collect();
+                assert_eq!(copied, starts, "{case}");
+                if last == ScrubCeOutcome::Unavailable {
+                    assert!(moved.is_err());
+                    assert_eq!(now(classes), object.backing, "{case}");
+                    let pieces = if copies == 1 { 0 } else { copies };
+                    assert_eq!(classes.memory.scatter_segment_count(), pieces);
+                    continue;
+                }
+                let moved = moved.unwrap().unwrap();
+                classes.finish_mapped(&mut os, &mut eng, &moved);
+                assert!(matches!(now(classes), Backing::System { .. }));
+                assert_eq!(classes.memory.scatter_segment_count(), 0);
+                assert_eq!(
+                    classes.memory.video_allocated_bytes(gpu),
+                    Ok(used),
+                    "{case}"
+                );
+            }
         }
     }
 

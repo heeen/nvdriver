@@ -52,7 +52,7 @@ int main(int argc, char **argv)
     (void)argc;
     if (strcmp(argv[1], "refused") != 0)
         given = (struct nv_rs_memory_report){ 8ull << 30, 3ull << 30, 1ull << 30,
-            strcmp(argv[1], "off") != 0 ? 1ull << 30 : 0, { 5ull << 20, 1ull << 20, [12] = 7ull << 20 },
+            strcmp(argv[1], "off") != 0 ? 1ull << 30 : 0, { 5ull << 20, 1ull << 20, [11] = 7ull << 20 },
             strcmp(argv[1], "busy") != 0 };
     assert(nv_rs_proc_gpu_memory_show(&m, NULL) == 0 && locked == 0);
     return 0;
@@ -69,7 +69,6 @@ MoveMaxRequest:     1048576 kB
 REASONS = """\
 StaysRequested:        1024 kB
 StaysPageKind:            0 kB
-StaysScattered:           0 kB
 StaysCpuMapped:           0 kB
 StaysOtherUser:           0 kB
 StaysUnmapped:            0 kB

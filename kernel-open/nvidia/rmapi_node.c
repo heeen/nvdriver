@@ -2015,7 +2015,7 @@ struct nv_rs_memory_report {
     u64 free;
     u64 largest_free;
     u64 move_max;
-    u64 stay[13]; /* what can move, then what stays: Stay in rmapi/memory.rs */
+    u64 stay[12]; /* what can move, then what stays: Stay in rmapi/memory.rs */
     bool stay_known;
 };
 extern bool nv_rs_rmapi_memory_report(u32 gpu_id, u32 pid, struct nv_rs_memory_report *out);
@@ -2025,7 +2025,7 @@ extern bool nv_rs_rmapi_memory_report(u32 gpu_id, u32 pid, struct nv_rs_memory_r
 static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
-    static const char *const why[] = { "Movable:", "StaysRequested:", "StaysPageKind:", "StaysScattered:", "StaysCpuMapped:",
+    static const char *const why[] = { "Movable:", "StaysRequested:", "StaysPageKind:", "StaysCpuMapped:",
         "StaysOtherUser:", "StaysUnmapped:", "StaysMapping:", "StaysDriver:", "StaysSpaceShared:", "StaysTooLarge:",
         "StaysLibrary:", "StaysInUse:" };
     struct nv_rs_memory_report report = { 0 };
@@ -2035,7 +2035,7 @@ static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
     bool ok = false;
 
     (void)v;
-    BUILD_BUG_ON(sizeof(struct nv_rs_memory_report) != 144 || ARRAY_SIZE(why) != ARRAY_SIZE(report.stay));
+    BUILD_BUG_ON(sizeof(struct nv_rs_memory_report) != 136 || ARRAY_SIZE(why) != ARRAY_SIZE(report.stay));
     nv_rs_rmapi_lock_acquire();
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (node && node->live)

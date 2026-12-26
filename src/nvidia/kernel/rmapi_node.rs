@@ -16267,7 +16267,7 @@ pub struct MemoryReport {
     /// False: a lock was busy or the tables could not be read; `stay` says nothing.
     stay_known: bool,
 }
-const _: () = assert!(size_of::<MemoryReport>() == 144);
+const _: () = assert!(size_of::<MemoryReport>() == 136);
 
 /// Fills `out` for a reader in the process `pid`; false for a GPU without this report.
 ///
