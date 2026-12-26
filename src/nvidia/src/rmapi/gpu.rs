@@ -71,7 +71,7 @@ use crate::rmapi::ctrl_ext7;
 use crate::rmapi::ctrl_ext8;
 use crate::rmapi::ctrl_ext9;
 use crate::rmapi::event;
-use crate::rmapi::memory::{self, Backing, OsMemory, VideoRegion};
+use crate::rmapi::memory::{self, Backing, OsMemory, Stay, VideoRegion};
 use crate::rmapi::providers::bif::{self, Atomics};
 use crate::rmapi::providers::class_db::{self, DisplayFuse, Stage};
 use crate::rmapi::providers::kernel_bus::{self, Chipset};
@@ -8040,18 +8040,20 @@ impl DmaMapRecord {
 /// the space of UVM's mappings, `pins`. Without `pins` the RM API made the mappings, and `dma_maps` tells the space.
 fn space_of_mappings<A: RmAlloc>(
     dma_maps: &Slab<DmaMapRecord, 0, A>,
-    locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
+    locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
     source: &memory::Object,
     pins: &[u32],
-) -> Option<u64> {
-    let of_uvm = locate(source, pins)?;
+) -> Result<u64, Stay> {
     if !pins.is_empty() {
-        return Some(of_uvm);
+        return locate(source, pins);
     }
     let mut maps = dma_maps.iter().flatten().filter(|rec| rec.maps(source));
-    let first = maps.next().filter(|rec| rec.rewritable())?;
-    maps.all(|rec| rec.rewritable() && rec.space_id == first.space_id)
-        .then_some(first.space_id)
+    let first = maps.next().filter(|rec| rec.rewritable());
+    let space = first
+        .map(|rec| rec.space_id)
+        .filter(|&space| maps.all(|rec| rec.rewritable() && rec.space_id == space))
+        .ok_or(Stay::Mapping)?;
+    locate(source, pins).map(|_| space)
 }
 
 /// Whether [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] leaves the mapped `source` where it is.
@@ -8062,10 +8064,10 @@ fn stays<const N: usize, A: RmAlloc>(
     (entries, spaces): (&Slab<Entry, N, A>, &Slab<SpaceEntry, 0, A>),
     dma_maps: &Slab<DmaMapRecord, 0, A>,
     engine: &dyn EvictionEngine,
-    locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
+    locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
     source: &memory::Object,
     pins: &[u32],
-) -> bool {
+) -> Option<Stay> {
     // Not while a start is owed: it would come even if this move ended with uncertain entries.
     let start_owed = |space| {
         stopped
@@ -8076,7 +8078,7 @@ fn stays<const N: usize, A: RmAlloc>(
     // A move stops every channel in the space, and `locate` has judged only the program that owns the memory. Vulkan and
     // OpenGL hold their space in several clients: without UVM's `pins` it judges the program of each.
     let judged =
-        |client| pins.is_empty() && locate(&memory::Object { client, ..*source }, pins).is_some();
+        |client| pins.is_empty() && locate(&memory::Object { client, ..*source }, pins).is_ok();
     let shared = |space| {
         let handles = spaces.iter().flatten().map(|e| (e.client, e.space_id));
         // A device made with `hClientShare` has no handle to the default space that it shares.
@@ -8084,10 +8086,13 @@ fn stays<const N: usize, A: RmAlloc>(
         let mut holders = handles.chain(devices.map(|e| (e.client, e.default_space_id)));
         holders.any(|(client, id)| id == space && client != source.client && !judged(client))
     };
-    held_elsewhere(others, source)
-        || engine.hardware_pinned(source)
-        || space_of_mappings(dma_maps, locate, source, pins)
-            .is_none_or(|space| start_owed(space) || shared(space))
+    if held_elsewhere(others, source) || engine.hardware_pinned(source) {
+        return Some(Stay::Driver);
+    }
+    match space_of_mappings(dma_maps, locate, source, pins) {
+        Ok(space) => (start_owed(space) || shared(space)).then_some(Stay::SpaceShared),
+        Err(why) => Some(why),
+    }
 }
 
 /// In [`GpuClasses::stopped_spaces`] for the seconds: [`GpuClasses::keep_space_stopped`].
@@ -8511,7 +8516,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         engine: &mut dyn EvictionEngine,
         gpu: u32,
         pins: &mut super::slab::DynVec<u32, A>,
-        locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
     ) -> Result<Option<MappedMove>, NvStatus> {
         self.ready_to_copy(os, engine, gpu)?;
         let others = self.memory_in_other_use(false)?;
@@ -8536,7 +8541,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             Backing::Video {
                 offset, pte_kind, ..
             },
-            Some(space),
+            Ok(space),
         ) = (
             source.backing,
             space_of_mappings(&self.dma_maps, locate, &source, pins.as_slice()),
@@ -8573,7 +8578,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu: u32,
         heap: memory::VideoRegion,
         pins: &mut super::slab::DynVec<u32, A>,
-        locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
     ) -> Result<Option<MappedMove>, NvStatus> {
         if !self.memory.has_displaced() {
             return Ok(None);
@@ -8600,7 +8605,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         else {
             return Ok(None);
         };
-        let (Backing::System { pages, .. }, Backing::Video { offset, .. }, Some(space)) = (
+        let (Backing::System { pages, .. }, Backing::Video { offset, .. }, Ok(space)) = (
             source.backing,
             target,
             space_of_mappings(&self.dma_maps, locate, &source, pins.as_slice()),
@@ -8637,13 +8642,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }))
     }
 
-    /// The bytes that [`Self::move_mapped`] calls with the same `locate` could move, one object after the other.
-    pub fn movable_bytes(
+    /// The bytes that [`Self::move_mapped`] calls with the same `locate` could move, one object after the other, and why
+    /// the rest of the programs' video memory stays.
+    pub fn video_by_stay(
         &mut self,
         engine: &dyn EvictionEngine,
         gpu: u32,
-        locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
-    ) -> Result<u64, NvStatus> {
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
+        out: &mut memory::StayBytes,
+    ) -> Result<(), NvStatus> {
         if !engine.copy_ready(gpu) {
             return Err(status::NOT_SUPPORTED);
         }
@@ -8651,8 +8658,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return Err(status::BUSY_RETRY);
         }
         let others = self.memory_in_other_use(false)?;
-        self.memory
-            .mapped_victim_bytes(engine, gpu, |source, pins| {
+        self.memory.video_by_stay(
+            engine,
+            gpu,
+            |source, pins| {
                 stays(
                     &others,
                     &self.stopped_spaces,
@@ -8663,7 +8672,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     source,
                     pins,
                 )
-            })
+            },
+            out,
+        )
     }
 
     fn set_space_running(

@@ -16126,6 +16126,9 @@ pub unsafe extern "C" fn nv_rs_return_mapped() {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::rmapi::memory::Stay;
+
 /// The largest request that memory moves for, and the largest object that moves for it. A move holds the locks of
 /// every RM and UVM call: 2 GiB, the most for one request, take about 0.2 s over PCIe 3.0 x16.
 #[cfg(not(nv_rs_edu_guest))]
@@ -16169,9 +16172,12 @@ pub(crate) unsafe fn return_mapped(
     let heap = node.gpus.facts(gpu)?.video?;
     let server = &node.server;
     let locate = |source: &nv_rs_core::rmapi::memory::Object, pins: &[u32]| {
-        let owner = server.client_pid(source.client)?;
-        let g = crate::ga10x::get(gpu)?;
-        crate::ga10x_objects::program_in_use(g, source.client, owner).then(|| space_or_rm_mapped(locate, pins)).flatten()
+        let owner = node.server.client_pid(source.client).ok_or(Stay::InUse)?;
+        let g = crate::ga10x::get(gpu).ok_or(Stay::InUse)?;
+        if !crate::ga10x_objects::program_in_use(g, source.client, owner) {
+            return Err(Stay::InUse);
+        }
+        space_or_rm_mapped(locate, pins)
     };
     node.classes.return_mapped(&mut KernelOs, engine, gpu, heap, pins, &locate).ok()?
 }
@@ -16183,27 +16189,33 @@ fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::R
     gpu: u32,
     requester: Option<u32>,
     locate: &'a dyn Fn(&[u32]) -> Option<u64>,
-) -> impl Fn(&nv_rs_core::rmapi::memory::Object, &[u32]) -> Option<u64> + 'a {
+) -> impl Fn(&nv_rs_core::rmapi::memory::Object, &[u32]) -> Result<u64, Stay> + 'a {
     move |source, pins| {
-        let owner = server.client_pid(source.client)?;
-        let g = crate::ga10x::get(gpu)?;
-        let movable = source.size <= MAPPED_MOVE_MAX
-            && Some(owner) != requester
-            // In system memory, libcuda's shader local memory stops its program while another one computes.
-            && if pins.is_empty() {
-                source.size > GRAPHICS_OWN_MAX && !server.has_cuda_context(source.client)
-            } else {
-                server.is_program_memory(source.client, source.handle)
-            }
-            && crate::ga10x_objects::program_idle(g, source.client, owner);
-        movable.then(|| space_or_rm_mapped(locate, pins)).flatten()
+        let (Some(owner), Some(g)) = (server.client_pid(source.client), crate::ga10x::get(gpu)) else {
+            return Err(Stay::InUse);
+        };
+        // In system memory, libcuda's shader local memory stops its program while another one computes.
+        let of_program = if pins.is_empty() {
+            source.size > GRAPHICS_OWN_MAX && !server.has_cuda_context(source.client)
+        } else {
+            server.is_program_memory(source.client, source.handle)
+        };
+        if !of_program {
+            Err(Stay::Library)
+        } else if source.size > MAPPED_MOVE_MAX {
+            Err(Stay::TooLarge)
+        } else if Some(owner) == requester || !crate::ga10x_objects::program_idle(g, source.client, owner) {
+            Err(Stay::InUse)
+        } else {
+            space_or_rm_mapped(locate, pins)
+        }
     }
 }
 
 /// `locate(pins)`. Without `pins` the RM API made the mappings and the caller finds their space itself.
 #[cfg(not(nv_rs_edu_guest))]
-fn space_or_rm_mapped(locate: &dyn Fn(&[u32]) -> Option<u64>, pins: &[u32]) -> Option<u64> {
-    if pins.is_empty() { Some(0) } else { locate(pins) }
+fn space_or_rm_mapped(locate: &dyn Fn(&[u32]) -> Option<u64>, pins: &[u32]) -> Result<u64, Stay> {
+    if pins.is_empty() { Ok(0) } else { locate(pins).ok_or(Stay::Mapping) }
 }
 
 /// The Vulkan and OpenGL libraries' own buffers, which they make with a device or context, are up to this size (measured
@@ -16218,14 +16230,15 @@ pub struct MemoryReport {
     total: u64,
     free: u64,
     largest_free: u64,
-    /// Memory of idle processes other than the reader's that [`move_mapped`] could move, over any number of requests.
-    movable: u64,
     /// The largest request that memory moves for.
     move_max: u64,
-    /// False: a lock was busy or the tables could not be read; `movable` says nothing.
-    movable_known: bool,
+    /// First the memory of idle processes other than the reader's that [`move_mapped`] could move, over any number of
+    /// requests, then the rest of the programs' video memory by the reason why it stays.
+    stay: nv_rs_core::rmapi::memory::StayBytes,
+    /// False: a lock was busy or the tables could not be read; `stay` says nothing.
+    stay_known: bool,
 }
-const _: () = assert!(size_of::<MemoryReport>() == 48);
+const _: () = assert!(size_of::<MemoryReport>() == 144);
 
 /// Fills `out` for a reader in the process `pid`; false for a GPU without this report.
 ///
@@ -16242,25 +16255,26 @@ pub unsafe extern "C" fn nv_rs_rmapi_memory_report(gpu_id: u32, pid: u32, out: *
             return false;
         };
         let enabled = nv_rs_rmapi_evict_mapped_enabled();
-        let mut movable = if enabled { None } else { Some(0) };
-        if enabled && nv_rs_uvm_trylock() {
-            movable = crate::uvm_node::with_space_of_pins(gpu_id, |locate| {
-                let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-                let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, gpu_id)?;
-                // With the state of the last second: a reader makes no work on other GPUs.
-                let locate = movable_for(&node.server, gpu_id, Some(pid), locate);
-                node.classes.movable_bytes(engine, gpu_id, &locate).ok()
-            });
-            nv_rs_uvm_unlock();
-        }
         out.write(MemoryReport {
             total: heap.size,
             free: heap.free,
             largest_free: heap.largest_free,
-            movable: movable.unwrap_or(0),
             move_max: if enabled { MAPPED_MOVE_MAX } else { 0 },
-            movable_known: movable.is_some(),
+            stay: [0; Stay::COUNT + 1],
+            stay_known: !enabled,
         });
+        if enabled && nv_rs_uvm_trylock() {
+            let out = &mut *out;
+            out.stay_known = crate::uvm_node::with_space_of_pins(gpu_id, |locate| {
+                let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, gpu_id)?;
+                // With the state of the last second: a reader makes no work on other GPUs.
+                let locate = movable_for(&node.server, gpu_id, Some(pid), locate);
+                node.classes.video_by_stay(engine, gpu_id, &locate, &mut out.stay).ok()
+            })
+            .is_some();
+            nv_rs_uvm_unlock();
+        }
         true
     }
 }

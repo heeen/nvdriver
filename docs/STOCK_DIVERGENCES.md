@@ -1506,7 +1506,8 @@ Existing entries keep their original numbers.
   apart from it, the memory of idle processes other than the reader's that could move (`Movable`), by the
   last sample. It is `unknown` while
   the UVM lock is busy, the copy engine is not ready or kernel memory is short. It is a sum: a request above
-  `MoveMaxRequest` moves nothing. A smaller one moves whole objects, at most 64, until it is covered, so the last one
+  `MoveMaxRequest` moves nothing. The lines `Stays...` show the rest of the programs' video memory by the reason why it
+  stays (`Stay` in `rmapi/memory.rs`). A smaller one moves whole objects, at most 64, until it is covered, so the last one
   can take the total above the request. It helps only when the freed pieces are contiguous or the request can use
   scattered pages. Memory that nothing has mapped is not in it. GPUs without GSP firmware show `# unavailable`.
   `HEAP_FREE`, and so `cuMemGetInfo`, does not count movable memory.

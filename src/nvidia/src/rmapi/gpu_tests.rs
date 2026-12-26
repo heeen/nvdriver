@@ -24709,6 +24709,17 @@ mod pr10_tests {
         );
     }
 
+    fn movable_bytes(
+        classes: &mut GpuClasses<64>,
+        engine: &dyn EvictionEngine,
+        gpu: u32,
+        locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, memory::Stay>,
+    ) -> Result<u64, nv_rs_abi::NvStatus> {
+        let mut out = [0; memory::Stay::COUNT + 1];
+        classes.video_by_stay(engine, gpu, locate, &mut out)?;
+        Ok(out[0])
+    }
+
     fn eviction_fixture(mut g: Gpu) -> (Box<Node>, TestOs, TestEngine, memory::Object, u32) {
         let mut node = Box::new(Node::new());
         let gpu = g.card.gpu_id;
@@ -24993,18 +25004,25 @@ mod pr10_tests {
             assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(false));
             assert!(
                 classes
-                    .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| None)
+                    .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Err(
+                        memory::Stay::InUse
+                    ))
                     .unwrap()
                     .is_none(),
                 "not in one VA space"
             );
-            let only = |_: &memory::Object, held: &[u32]| (held == [pin]).then_some(SPACE);
-            let movable = |classes: &mut GpuClasses<_, _>, eng: &_| {
-                classes.movable_bytes(eng, gpu, &only).unwrap()
+            let only = |_: &memory::Object, held: &[u32]| {
+                (held == [pin]).then_some(SPACE).ok_or(memory::Stay::InUse)
             };
-            assert_eq!(classes.movable_bytes(&eng, gpu, &|_, _| None), Ok(0));
+            let movable = |classes: &mut GpuClasses<_, _>, eng: &_| {
+                movable_bytes(classes, eng, gpu, &only).unwrap()
+            };
+            assert_eq!(
+                movable_bytes(classes, &eng, gpu, &|_, _| Err(memory::Stay::InUse)),
+                Ok(0)
+            );
             eng.no_copies = true;
-            assert!(classes.movable_bytes(&eng, gpu, &|_, _| None).is_err());
+            assert!(movable_bytes(classes, &eng, gpu, &|_, _| Err(memory::Stay::InUse)).is_err());
             eng.no_copies = false;
             assert_eq!(movable(classes, &eng), source.size);
             assert!(eng.space_runs.is_empty(), "asking stops nothing");
@@ -25080,13 +25098,18 @@ mod pr10_tests {
             let heap = node.gpus.facts(source.gpu).unwrap().video.unwrap();
             let (classes, gpu) = (&mut node.classes, source.gpu);
             let mut pins = crate::rmapi::slab::DynVec::new();
-            let any = |_: &memory::Object, held: &[u32]| held.is_empty().then_some(0);
+            let any = |_: &memory::Object, held: &[u32]| {
+                held.is_empty().then_some(0).ok_or(memory::Stay::InUse)
+            };
             for at in [(0x5001, 0x20_0000), (0x5002, 0x40_0000)] {
                 rm_map(classes, &source, at, SPACE);
             }
             assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(false));
-            assert_eq!(classes.movable_bytes(&eng, gpu, &|_, _| None), Ok(0));
-            assert_eq!(classes.movable_bytes(&eng, gpu, &any), Ok(source.size));
+            assert_eq!(
+                movable_bytes(classes, &eng, gpu, &|_, _| Err(memory::Stay::InUse)),
+                Ok(0)
+            );
+            assert_eq!(movable_bytes(classes, &eng, gpu, &any), Ok(source.size));
             let moved = classes
                 .move_mapped(&mut os, &mut eng, gpu, &mut pins, &any)
                 .unwrap()
@@ -25140,14 +25163,14 @@ mod pr10_tests {
         let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
         let (classes, gpu) = (&mut node.classes, source.gpu);
         let mut pins = crate::rmapi::slab::DynVec::new();
-        let any = |_: &memory::Object, _: &[u32]| Some(0);
+        let any = |_: &memory::Object, _: &[u32]| Ok(0);
         rm_map(classes, &source, (0x5001, 0x20_0000), SPACE);
         let moved = classes
             .move_mapped(&mut os, &mut eng, gpu, &mut pins, &any)
             .unwrap()
             .unwrap();
         classes.undo_mapped(&moved, &[]).unwrap();
-        assert_eq!(classes.movable_bytes(&eng, gpu, &any), Ok(0), "both held");
+        assert_eq!(movable_bytes(classes, &eng, gpu, &any), Ok(0), "both held");
         classes.keep_space_stopped(&moved);
         let other = memory::Object {
             handle: 0x4999,
@@ -25168,7 +25191,7 @@ mod pr10_tests {
             .track_video(other.client, other.handle, &input, true);
         for (space, left) in [(SPACE, 0), (SPACE + 1, source.size)] {
             let rec = rm_map(classes, &other, (0x5002, 0x40_0000), space);
-            assert_eq!(classes.movable_bytes(&eng, gpu, &any), Ok(left));
+            assert_eq!(movable_bytes(classes, &eng, gpu, &any), Ok(left));
             classes.consume_dma_map(rec.client, rec.dma, 0, rec.va, 0);
             classes.memory.unpin_export(gpu, other.backing);
             classes
@@ -25179,7 +25202,11 @@ mod pr10_tests {
         eng.space_runs.clear();
         classes.forget_stopped_spaces(gpu);
         rm_map(classes, &other, (0x5002, 0x40_0000), SPACE);
-        assert_eq!(classes.movable_bytes(&eng, gpu, &any), Ok(0), "session end");
+        assert_eq!(
+            movable_bytes(classes, &eng, gpu, &any),
+            Ok(0),
+            "session end"
+        );
         (0..300).for_each(|_| classes.start_stopped_spaces(&mut eng, gpu));
         assert!(eng.space_runs.is_empty());
     }
@@ -25217,7 +25244,7 @@ mod pr10_tests {
             change(classes, &source, rec);
             let left = if moves { source.size } else { 0 };
             assert_eq!(
-                classes.movable_bytes(&eng, source.gpu, &|_, _| Some(SPACE)),
+                movable_bytes(classes, &eng, source.gpu, &|_, _| Ok(SPACE)),
                 Ok(left),
                 "{case}"
             );
@@ -25268,7 +25295,7 @@ mod pr10_tests {
             classes.memory.pin_object(cl, source.handle).unwrap();
             let mut pins = crate::rmapi::slab::DynVec::new();
             let moved = classes
-                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Some(space))
+                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Ok(space))
                 .unwrap();
             assert_eq!(moved.is_none(), case != "own");
             assert_eq!(eng.space_runs.is_empty(), case != "own");
@@ -25320,7 +25347,9 @@ mod pr10_tests {
                 .pin_object(source.client, source.handle)
                 .unwrap();
             let mut pins = crate::rmapi::slab::DynVec::new();
-            let in_space = |_: &memory::Object, held: &[u32]| (held == [pin]).then_some(SPACE);
+            let in_space = |_: &memory::Object, held: &[u32]| {
+                (held == [pin]).then_some(SPACE).ok_or(memory::Stay::InUse)
+            };
             if !unmapped {
                 let moved = classes
                     .move_mapped(&mut os, &mut eng, gpu, &mut pins, &in_space)
@@ -25341,13 +25370,15 @@ mod pr10_tests {
             };
             classes.memory.insert(taken).unwrap();
             eng.eviction = Some(ScrubCeOutcome::Done);
-            let mut try_return =
-                |classes: &mut GpuClasses<_, _>,
-                 os: &mut TestOs,
-                 eng: &mut TestEngine,
-                 locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>| {
-                    classes.return_mapped(os, eng, gpu, heap, &mut pins, locate)
-                };
+            let mut try_return = |classes: &mut GpuClasses<_, _>,
+                                  os: &mut TestOs,
+                                  eng: &mut TestEngine,
+                                  locate: &dyn Fn(
+                &memory::Object,
+                &[u32],
+            ) -> Result<u64, memory::Stay>| {
+                classes.return_mapped(os, eng, gpu, heap, &mut pins, locate)
+            };
             assert!(try_return(classes, &mut os, &mut eng, &in_space)
                 .unwrap()
                 .is_none());
@@ -25371,9 +25402,11 @@ mod pr10_tests {
                 .is_none());
             eng.uvm_pin = None;
             // The program does not work now.
-            assert!(try_return(classes, &mut os, &mut eng, &|_, _| None)
-                .unwrap()
-                .is_none());
+            assert!(
+                try_return(classes, &mut os, &mut eng, &|_, _| Err(memory::Stay::InUse))
+                    .unwrap()
+                    .is_none()
+            );
             // The kernel holds it for something other than a mapping.
             let other = classes
                 .memory
@@ -25432,7 +25465,7 @@ mod pr10_tests {
                 .unwrap()
                 .is_none());
             let left = if returned { source.size } else { 0 };
-            assert_eq!(classes.movable_bytes(&eng, gpu, &in_space), Ok(left));
+            assert_eq!(movable_bytes(classes, &eng, gpu, &in_space), Ok(left));
         }
     }
 
@@ -25456,7 +25489,7 @@ mod pr10_tests {
             eng.eviction = Some(outcome);
             eng.refuse_stop = refuse_stop;
             assert!(classes
-                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Some(SPACE))
+                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Ok(SPACE))
                 .is_err());
             let copies = usize::from(!refuse_stop);
             assert_eq!(eng.copy_endpoints.len(), copies, "no copy while they run");
@@ -25467,7 +25500,7 @@ mod pr10_tests {
             }
             // The copy engine may still write to the pages of a copy that did not end.
             assert_eq!(os.freed_pages.is_empty(), parked);
-            let movable = classes.movable_bytes(&eng, gpu, &|_, _| Some(SPACE));
+            let movable = movable_bytes(classes, &eng, gpu, &|_, _| Ok(SPACE));
             assert_eq!(
                 movable.is_err(),
                 parked,
@@ -25490,7 +25523,7 @@ mod pr10_tests {
                 .pin_object(source.client, source.handle)
                 .unwrap();
             let mut pins = crate::rmapi::slab::DynVec::new();
-            let space = |_: &memory::Object, _: &[u32]| Some(SPACE);
+            let space = |_: &memory::Object, _: &[u32]| Ok(SPACE);
             (eng.eviction, eng.refuse_start) = (Some(copy), true);
             let moved = classes.move_mapped(&mut os, &mut eng, gpu, &mut pins, &space);
             if copy == ScrubCeOutcome::Done {
@@ -25501,7 +25534,7 @@ mod pr10_tests {
                 eng.eviction = Some(ScrubCeOutcome::Done);
                 let next = classes.move_mapped(&mut os, &mut eng, gpu, &mut pins, &space);
                 assert!(next.unwrap().is_none(), "another program's memory is next");
-                assert_eq!(classes.movable_bytes(&eng, gpu, &space), Ok(0));
+                assert_eq!(movable_bytes(classes, &eng, gpu, &space), Ok(0));
                 assert!(eng.space_runs.is_empty(), "a request starts nothing");
             }
             let mut starts = |eng: &mut TestEngine, gpu| {

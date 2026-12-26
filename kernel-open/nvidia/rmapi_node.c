@@ -1348,7 +1348,7 @@ module_param(gtt_evict, bool, 0444);
 MODULE_PARM_DESC(gtt_evict, "Allow experimental eviction of unmapped video memory with gtt=1 (GV100, and GPUs with GSP firmware)");
 static bool gtt_evict_mapped;
 module_param(gtt_evict_mapped, bool, 0444);
-MODULE_PARM_DESC(gtt_evict_mapped, "With gtt=1 gtt_evict=1, also move CUDA memory that other programs have mapped (GPUs with GSP firmware). It returns when its program works again and its old place is free");
+MODULE_PARM_DESC(gtt_evict_mapped, "With gtt=1 gtt_evict=1, also move memory of idle CUDA, Vulkan and OpenGL programs that they have mapped (GPUs with GSP firmware). It returns when its program works again and its old place is free");
 module_param(gtt, bool, 0444);
 MODULE_PARM_DESC(gtt, "Spill eligible exhausted local allocations to DMA-mapped system pages");
 static unsigned int NVreg_GTTsize;
@@ -2014,9 +2014,9 @@ struct nv_rs_memory_report {
     u64 total;
     u64 free;
     u64 largest_free;
-    u64 movable;
     u64 move_max;
-    bool movable_known;
+    u64 stay[13]; /* what can move, then what stays: Stay in rmapi/memory.rs */
+    bool stay_known;
 };
 extern bool nv_rs_rmapi_memory_report(u32 gpu_id, u32 pid, struct nv_rs_memory_report *out);
 
@@ -2025,13 +2025,17 @@ extern bool nv_rs_rmapi_memory_report(u32 gpu_id, u32 pid, struct nv_rs_memory_r
 static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
+    static const char *const why[] = { "Movable:", "StaysRequested:", "StaysPageKind:", "StaysScattered:", "StaysCpuMapped:",
+        "StaysOtherUser:", "StaysUnmapped:", "StaysMapping:", "StaysDriver:", "StaysSpaceShared:", "StaysTooLarge:",
+        "StaysLibrary:", "StaysInUse:" };
     struct nv_rs_memory_report report = { 0 };
     unsigned long flags;
+    unsigned int i;
     u32 gpu_id = 0;
     bool ok = false;
 
     (void)v;
-    BUILD_BUG_ON(sizeof(struct nv_rs_memory_report) != 48);
+    BUILD_BUG_ON(sizeof(struct nv_rs_memory_report) != 144 || ARRAY_SIZE(why) != ARRAY_SIZE(report.stay));
     nv_rs_rmapi_lock_acquire();
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (node && node->live)
@@ -2047,11 +2051,14 @@ static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
     seq_printf(m, "Total:           %10llu kB\n", report.total >> 10);
     seq_printf(m, "Free:            %10llu kB\n", report.free >> 10);
     seq_printf(m, "LargestFree:     %10llu kB\n", report.largest_free >> 10);
-    if (report.movable_known)
-        seq_printf(m, "Movable:         %10llu kB\n", report.movable >> 10);
-    else
+    if (!report.stay_known)
         seq_puts(m, "Movable:            unknown\n");
+    else
+        seq_printf(m, "%-17s%10llu kB\n", why[0], report.stay[0] >> 10);
     seq_printf(m, "MoveMaxRequest:  %10llu kB\n", report.move_max >> 10);
+    /* Only with gtt_evict_mapped=1 does anybody look for the reasons. */
+    for (i = 1; report.stay_known && report.move_max && i < ARRAY_SIZE(why); i++)
+        seq_printf(m, "%-17s%10llu kB\n", why[i], report.stay[i] >> 10);
     return 0;
 }
 
