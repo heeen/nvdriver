@@ -25039,6 +25039,191 @@ mod pr10_tests {
         }
     }
 
+    /// Maps `source` at `va` as `NV_ESC_RM_MAP_MEMORY_DMA` leaves it: the export pin, then the record and the range.
+    fn rm_map(
+        classes: &mut GpuClasses<64>,
+        source: &memory::Object,
+        (dma, va): (u32, u64),
+        space_id: u64,
+    ) -> DmaMapRecord {
+        let rec = DmaMapRecord {
+            client: source.client,
+            dma,
+            memory: source.handle,
+            resolved_mem: source.handle,
+            gpu: source.gpu,
+            space_pdb: 0x9000,
+            space_id,
+            va,
+            size: source.size,
+            phys_gpu: source.gpu,
+            phys_size: source.size,
+            phys_backing: Some(source.backing),
+            pending_cleanup: false,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+            made: DmaMapMade::new(0, 8),
+        };
+        assert!(classes.memory.pin_export(source.gpu, source.backing));
+        assert_eq!(classes.record_dma_map(rec), Ok(None));
+        assert!(classes
+            .memory
+            .record_dma_va(rec.client, 0, dma, rec.memory, va, rec.size, true));
+        rec
+    }
+
+    #[test]
+    fn memory_that_the_rm_api_mapped_moves_with_all_its_mappings_and_returns() {
+        for undo in [false, true] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let heap = node.gpus.facts(source.gpu).unwrap().video.unwrap();
+            let (classes, gpu) = (&mut node.classes, source.gpu);
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            let any = |_: &memory::Object, held: &[u32]| held.is_empty().then_some(0);
+            for at in [(0x5001, 0x20_0000), (0x5002, 0x40_0000)] {
+                rm_map(classes, &source, at, SPACE);
+            }
+            assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(false));
+            assert_eq!(classes.movable_bytes(&eng, gpu, &|_, _| None), Ok(0));
+            assert_eq!(classes.movable_bytes(&eng, gpu, &any), Ok(source.size));
+            let moved = classes
+                .move_mapped(&mut os, &mut eng, gpu, &mut pins, &any)
+                .unwrap()
+                .unwrap();
+            assert_eq!((moved.space, pins.len()), (SPACE, 0));
+            assert_eq!(eng.space_runs, [(SPACE, false, 0)]);
+            let mapped = |classes: &GpuClasses<_, _>, backing| {
+                let object = classes.memory.find(source.client, source.handle).unwrap();
+                assert_eq!(object.backing, backing);
+                let maps: Vec<_> = classes.dma_maps_of(&object).copied().collect();
+                assert_eq!(maps.len(), 2);
+                assert!(maps.iter().all(|rec| rec.phys_backing == Some(backing)));
+            };
+            mapped(classes, moved.target);
+            if undo {
+                classes.undo_mapped(&moved, &[]).unwrap();
+                mapped(classes, source.backing);
+            }
+            classes.finish_mapped(&mut os, &mut eng, &moved);
+            assert_eq!(eng.space_runs[1..], [(SPACE, true, 1)]);
+            // Only the backing that no mapping uses is free.
+            assert_eq!(os.freed_pages.len(), usize::from(undo));
+            assert_eq!(eng.async_scrubs.len(), usize::from(!undo));
+            assert!(!classes
+                .memory
+                .has_backing_ref(gpu, if undo { moved.target } else { source.backing }));
+            if undo {
+                continue;
+            }
+            // A new mapping does not bring it back past the old ones.
+            let host = classes.memory.find(source.client, source.handle).unwrap();
+            eng.eviction = Some(ScrubCeOutcome::Done);
+            assert_eq!(
+                classes.promote_before_map(&mut os, &mut eng, host, heap),
+                None
+            );
+            eng.scrub_done = Some(u32::MAX >> 1);
+            let back = classes
+                .return_mapped(&mut os, &mut eng, gpu, heap, &mut pins, &any)
+                .unwrap()
+                .unwrap();
+            mapped(classes, source.backing);
+            classes.finish_mapped(&mut os, &mut eng, &back);
+            assert_eq!(os.freed_pages.len(), 1);
+            assert!(!classes.memory.has_backing_ref(gpu, host.backing));
+        }
+    }
+
+    #[test]
+    fn a_space_with_uncertain_entries_never_starts_and_nothing_else_moves_in_it() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+        let (classes, gpu) = (&mut node.classes, source.gpu);
+        let mut pins = crate::rmapi::slab::DynVec::new();
+        let any = |_: &memory::Object, _: &[u32]| Some(0);
+        rm_map(classes, &source, (0x5001, 0x20_0000), SPACE);
+        let moved = classes
+            .move_mapped(&mut os, &mut eng, gpu, &mut pins, &any)
+            .unwrap()
+            .unwrap();
+        classes.undo_mapped(&moved, &[]).unwrap();
+        assert_eq!(classes.movable_bytes(&eng, gpu, &any), Ok(0), "both held");
+        classes.keep_space_stopped(&moved);
+        let other = memory::Object {
+            handle: 0x4999,
+            backing: Backing::Video {
+                offset: 0x1008_0000,
+                bytes: source.size,
+                page: 0x1000,
+                pte_kind: 6,
+                scatter_id: 0,
+            },
+            ..source
+        };
+        classes.memory.insert(other).unwrap();
+        let mut input = [0u8; memory::PARAMS];
+        input[..4].copy_from_slice(&1u32.to_le_bytes());
+        classes
+            .memory
+            .track_video(other.client, other.handle, &input, true);
+        for (space, left) in [(SPACE, 0), (SPACE + 1, source.size)] {
+            let rec = rm_map(classes, &other, (0x5002, 0x40_0000), space);
+            assert_eq!(classes.movable_bytes(&eng, gpu, &any), Ok(left));
+            classes.consume_dma_map(rec.client, rec.dma, 0, rec.va, 0);
+            classes.memory.unpin_export(gpu, other.backing);
+            classes
+                .memory
+                .take_dma_va(rec.client, 0, rec.dma, rec.memory, rec.va, 0)
+                .unwrap();
+        }
+        eng.space_runs.clear();
+        classes.forget_stopped_spaces(gpu);
+        rm_map(classes, &other, (0x5002, 0x40_0000), SPACE);
+        assert_eq!(classes.movable_bytes(&eng, gpu, &any), Ok(0), "session end");
+        (0..300).for_each(|_| classes.start_stopped_spaces(&mut eng, gpu));
+        assert!(eng.space_runs.is_empty());
+    }
+
+    #[test]
+    fn memory_that_the_rm_api_mapped_stays_when_a_mapping_cannot_be_written_again() {
+        type Change = fn(&mut GpuClasses<64>, &memory::Object, DmaMapRecord);
+        let cases: [(&str, bool, Change); 6] = [
+            ("nothing else", true, |_, _, _| {}),
+            ("not known how", false, |c, _, rec| {
+                c.record_dma_map(DmaMapRecord { made: None, ..rec })
+                    .unwrap();
+            }),
+            ("not in the page tables", false, |c, _, rec| {
+                c.record_dma_map(DmaMapRecord {
+                    hw_mapped: false,
+                    ..rec
+                })
+                .unwrap();
+            }),
+            ("a second space", false, |c, source, _| {
+                rm_map(c, source, (0x5002, 0x40_0000), SPACE + 1);
+            }),
+            ("an export", false, |c, source, _| {
+                assert!(c.memory.pin_export(source.gpu, source.backing));
+            }),
+            ("a UVM mapping", false, |c, source, _| {
+                c.memory.pin_object(source.client, source.handle).unwrap();
+            }),
+        ];
+        for (case, moves, change) in cases {
+            let (mut node, _, eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let classes = &mut node.classes;
+            let rec = rm_map(classes, &source, (0x5001, 0x20_0000), SPACE);
+            change(classes, &source, rec);
+            let left = if moves { source.size } else { 0 };
+            assert_eq!(
+                classes.movable_bytes(&eng, source.gpu, &|_, _| Some(SPACE)),
+                Ok(left),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn mapped_memory_stays_while_another_client_holds_the_space() {
         for case in ["handle", "device", "own"] {
@@ -25581,14 +25766,15 @@ mod pr10_tests {
     #[test]
     fn gtt_spills_only_relocatable_local_memory_after_exhaustion() {
         let ampere = ga106(0, 0x1073);
-        check_gtt_spill(ampere);
+        check_gtt_spill(ampere, 0);
         let mut gb203 = v100(0);
         gb203.card.gpu_id = 0x1073;
         gb203.facts = Some(GpuFacts::new(0x1b30_00a1, 0x2c05_10de, 0x5310_1462, 0xa1));
-        check_gtt_spill(gb203);
+        check_gtt_spill(gb203, 1);
     }
 
-    fn check_gtt_spill(mut g: Gpu) {
+    /// `kind`: of the request that spills, an image (0) or a depth buffer (1).
+    fn check_gtt_spill(mut g: Gpu, kind: u32) {
         let mut node = Box::new(Node::new());
         g.facts.as_mut().unwrap().video = Some(VideoRegion {
             base: 0x1000_0000,
@@ -25610,7 +25796,7 @@ mod pr10_tests {
             (true, 0, 0, 1 << 12, 0, status::NO_MEMORY),
             (true, 0, 0, 0, 1 << 16, status::NO_MEMORY),
             (true, 0, 0, 0, 1 << 18, status::NO_MEMORY),
-            (true, 0, 0, 0, 0, status::OK),
+            (true, kind, 0, 0, 0, status::OK),
         ] {
             os.gtt = enabled;
             let mut p = [0u8; memory::PARAMS];
@@ -25657,7 +25843,8 @@ mod pr10_tests {
             }
         ));
         assert_eq!(obj.size, 0x2_0000);
-        check_gtt_access(node, os, eng, dev, obj, 6);
+        // The request names no depth format: Z24S8, page kind 5.
+        check_gtt_access(node, os, eng, dev, obj, if kind == 1 { 5 } else { 6 });
     }
 
     fn check_gtt_access(

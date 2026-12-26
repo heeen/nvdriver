@@ -1461,7 +1461,7 @@ Existing entries keep their original numbers.
 
 ## GSP
 
-### SD-243: mapped CUDA memory moves to system memory when another program needs room
+### SD-243: mapped memory of idle programs moves to system memory when another program needs room
 
 - **Stock**: UVM never moves an external mapping (580.178.04 `uvm_migrate.c`, `uvm_va_block.c`, `uvm_pmm_gpu.c` and
   `uvm_suspend.c` do not handle external ranges): `cuMemAlloc` memory stays in video memory until freed, and a request
@@ -1489,8 +1489,14 @@ Existing entries keep their original numbers.
   those with a handle up to the client's highest when it ended its context creation
   (`NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`); nothing of a client moves before that. A later context, also one on
   another GPU, makes all memory that the program had by then stay too. The rule relies on libcuda counting its handles
-  up. If it is not certain which copy the entries point to, the channels stay stopped and both copies stay allocated
-  until the module is unloaded, and the GPU VA space takes no new mappings. When the
+  up. Memory that a program without a CUDA context mapped through the RM API alone (`NVOS46`: Vulkan and OpenGL) moves
+  under the same rules when every mapping can be written again: all in one VA space, whose other holders are idle
+  programs too, made with a known page kind, and without a CPU mapping, export or ContextDma. Up to 2 MiB it stays: so
+  large are the libraries' own buffers. Depth buffers move only with the generic page kind (32-bit float depth), not
+  with a combined depth and stencil format. A mapping made while the memory is away keeps it in system memory. If it is not
+  certain which copy the entries point to, the channels stay stopped and both copies stay allocated
+  until the module is unloaded, nothing else in the space moves, and UVM maps nothing new in it. The driver does not keep
+  the program itself from starting its channels again. When the
   firmware refuses to start them (kernel log: `could not stop or start the channels of a VA space`), the start is tried
   again after 1, 2, 4 to 64 s and then every 64 s, and their memory does not move meanwhile.
   Memory that a memory mapper (class `0xfe`, sparse Vulkan resources) has mapped stays where it is until it is freed,
@@ -1502,7 +1508,7 @@ Existing entries keep their original numbers.
   the UVM lock is busy, the copy engine is not ready or kernel memory is short. It is a sum: a request above
   `MoveMaxRequest` moves nothing. A smaller one moves whole objects, at most 64, until it is covered, so the last one
   can take the total above the request. It helps only when the freed pieces are contiguous or the request can use
-  scattered pages. Memory that UVM has not mapped is not in it. GPUs without GSP firmware show `# unavailable`.
+  scattered pages. Memory that nothing has mapped is not in it. GPUs without GSP firmware show `# unavailable`.
   `HEAP_FREE`, and so `cuMemGetInfo`, does not count movable memory.
 - **Why**: more than one program can use more video memory than the card has, as on Windows.
 - **Stock's likely reason**: guess: such memory may have been handed to a peer device by its physical address, so stock
@@ -1511,17 +1517,21 @@ Existing entries keep their original numbers.
   program hangs right after another one allocated (channels that were not started again); a page fault in a program
   whose memory was moved; short stalls once a second in a program that works again after a pause.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped`, `return_mapped`, comment `Stock divergence SD-243`),
-  `src/nvidia/kernel/rmapi_node.rs` (`with_mapped_eviction`, `nv_rs_rmapi_memory_report`), `src/nvidia/src/rmapi/gpu.rs`
+  `src/nvidia/kernel/rmapi_node.rs` (`with_mapped_eviction`, `rewrite_rm_mapped`, `nv_rs_rmapi_memory_report`), `src/nvidia/kernel/gsp_route.rs`
+  (`rewrite_dma_maps`), `src/nvidia/src/rmapi/gpu.rs`
   (`move_mapped`, `return_mapped`, `movable_bytes`), `src/nvidia/src/gpu/channel_idle.rs`.
 - **Status**: Open. Run on an RTX 2080 with 580.178.04 firmware (2026-12-23): two CUDA programs with 11 GiB on the 8 GiB
   card, 15 blocks of 256 MiB moved from the computing one, all data correct, and neither program stands still. A round
   over a moved block takes 24 instead of 1.4 ms. The failure paths ran in host tests only. That run was before the idle
   rule. With it, 14 + 20 blocks: 5 blocks moved from an idle program, none from one in a kernel of 11 s or from one with
   a short kernel every 0.5 s; there the request spilled. One request of 1 GiB moved four blocks of an idle program in
-  0.2 s. Graphics programs were not tried. The return (2026-12-25): after the second program had freed its memory, all 5
+  0.2 s. The return (2026-12-25): after the second program had freed its memory, all 5
   blocks came back within 5.6 s of the first one's next kernel, and all 8 after requests of 1 GiB within 8.6 s; a round
   then took 1.4 ms again. With 620.73.04 firmware (2026-12-25, build with #1818): 5 of 14 blocks that moved while unmapped
   came back within 5.2 s after the other program had freed its memory; before the fix they stayed.
+  Same firmware and #1818 (2026-12-26), one run each: 5 to 6 blocks of 512 MiB of an idle CUDA, Vulkan or OpenGL program
+  moved for a second one, with a color image, a texture, a render target and 32-bit float depth buffers, and all came
+  back after use, all data correct. Games and the desktop were not tried.
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
 

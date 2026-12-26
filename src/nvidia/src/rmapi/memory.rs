@@ -1997,8 +1997,9 @@ impl Params {
             | FLAG_KERNEL_PRIVILEGED;
         self.flags & excluded == 0
             && self.physicality() != 2
-            // Only ordinary images, textures, fonts and shader programs.
-            && matches!(self.kind, 0 | 2 | 4 | 11)
+            // Only ordinary images, textures, fonts and shader programs; depth buffers (1) from Turing on, where
+            // system memory can have their page kinds too.
+            && (matches!(self.kind, 0 | 2 | 4 | 11) || (turing_plus && self.kind == 1))
             // Pre-Turing default sysmem mappings force pitch, losing the block-linear kind.
             && (turing_plus || self.attr & 0x2_0000 == 0)
             && self.attr2 & 0x5_0000 == 0 // ISO or NISO_DISPLAY
@@ -5008,12 +5009,14 @@ impl<A: RmAlloc> Table<A> {
             || !matches!(source.backing, Backing::System { pages, .. } if pages == token)
             || source.duped
             || source.p2p != 0
-            // Memory that UVM has mapped only returns with its page table entries (`select_return`).
+            // Mapped memory only returns with its page table entries (`select_return`).
+            || self.dma_refs_disabled
+            || self.dma_refs[slot] != 0
             || self.objects.iter().flatten().filter(shares).count() != 1
         {
             return None;
         }
-        self.free_place(engine, source.gpu, slot, target, heap)
+        self.free_place(engine, source.gpu, target, heap)
     }
 
     /// Whether any memory could return to video memory, now or later.
@@ -5047,9 +5050,9 @@ impl<A: RmAlloc> Table<A> {
                 backing: target,
                 ..source
             };
-            if !pins.is_empty()
+            if self.mapped_one_way(slot, gpu, source.backing, pins.as_slice())
                 && !exclude(&returned, pins.as_slice())
-                && let Some(target) = self.free_place(engine, gpu, slot, target, heap)
+                && let Some(target) = self.free_place(engine, gpu, target, heap)
             {
                 return Ok(Some((source, target)));
             }
@@ -5062,7 +5065,6 @@ impl<A: RmAlloc> Table<A> {
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
-        slot: usize,
         target: Backing,
         heap: VideoRegion,
     ) -> Option<Backing> {
@@ -5071,7 +5073,6 @@ impl<A: RmAlloc> Table<A> {
         };
         let last = offset.checked_add(bytes.checked_sub(1)?)?;
         if self.dma_refs_disabled
-            || self.dma_refs[slot] != 0
             || offset < heap.base
             || last > heap.last
             || self.video_held(gpu)
@@ -5201,6 +5202,17 @@ impl<A: RmAlloc> Table<A> {
         Ok(victim)
     }
 
+    /// Whether the memory `backing` of the object in `slot` has mappings, and either all made by UVM (`pins`) or all by
+    /// the RM API. Each of the latter holds one export pin: any other holder of one shows in the count.
+    fn mapped_one_way(&self, slot: usize, gpu: u32, backing: Backing, pins: &[u32]) -> bool {
+        let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
+        if rm_maps == 0 || !pins.is_empty() {
+            return rm_maps == 0 && !pins.is_empty();
+        }
+        let holds = |&&(g, b): &&(u32, Backing)| backing_shares_resource(g, b, gpu, backing);
+        self.export_pins.iter().flatten().filter(holds).count() == rm_maps as usize
+    }
+
     /// The kernel's own objects on the memory of `source`.
     fn collect_pins(&self, source: &Object, pins: &mut DynVec<u32, A>) -> Result<(), NvStatus> {
         let Some((k0, k1)) = backing_index_key(source.gpu, source.backing) else {
@@ -5256,7 +5268,8 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Calls `take` with each object that can move and its time of last use. Objects not older than what `take` last
-    /// answered are left out. With `pins`: memory that UVM has mapped, else memory without any other user.
+    /// answered are left out. With `pins`: memory that UVM or the RM API has mapped (then `pins` is empty), else memory
+    /// without any other user.
     #[inline(never)]
     fn each_victim(
         &mut self,
@@ -5308,7 +5321,8 @@ impl<A: RmAlloc> Table<A> {
         let spans = &self.scratch.as_slice()[..count];
         let mut before = u64::MAX;
         for (slot, &stamp) in self.video_use.as_slice().iter().enumerate() {
-            if stamp == 0 || stamp >= before || self.dma_refs[slot] != 0 {
+            let rm_maps = self.dma_refs[slot];
+            if stamp == 0 || stamp >= before || (rm_maps != 0 && pins.is_none()) {
                 continue;
             }
             let Some(obj) = self.objects[slot] else {
@@ -5343,14 +5357,15 @@ impl<A: RmAlloc> Table<A> {
                 Some(pins) => {
                     pins.clear();
                     self.collect_pins(&obj, pins)?;
-                    if pins.is_empty() {
+                    if !self.mapped_one_way(slot, gpu, obj.backing, pins.as_slice()) {
                         continue;
                     }
                     pins.as_slice()
                 }
                 None => &[],
             };
-            if users != held.len() + 1 || exclude(&obj, held) {
+            // The object, UVM's pins, and the export pin of each RM API mapping.
+            if users != 1 + held.len() + rm_maps as usize || exclude(&obj, held) {
                 continue;
             }
             before = take(&obj, stamp);

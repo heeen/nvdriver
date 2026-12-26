@@ -7539,6 +7539,26 @@ pub struct DmaMapRecord {
     /// True when `dma` is a `FLAG_SPARSE` virtual allocation (so freeing backing memory while
     /// `dma` remains live restores sparse PTEs).
     pub dma_sparse: bool,
+    /// How to write its page table entries again; `None`: only the call that made the mapping knew. Few bytes: past 128
+    /// for the whole record, copies of it become calls to `memcpy`.
+    pub made: Option<DmaMapMade>,
+}
+
+/// What a mapping's page table entries were made from, next to the backing ([`DmaMapRecord::made`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaMapMade {
+    /// The first 4 KiB page of the backing.
+    pub page: u32,
+    /// `NVOS46_FLAGS`, without `PTE_KIND_OVERRIDE`.
+    pub flags: u32,
+}
+
+impl DmaMapMade {
+    /// `None` for a mapping with a kind of its own (`NVOS46_FLAGS_PTE_KIND_OVERRIDE`), which is not kept.
+    pub(super) fn new(offset: u64, flags: u32) -> Option<Self> {
+        let page = u32::try_from(offset >> 12).ok()?;
+        (flags & 0x0008_0000 == 0).then_some(Self { page, flags })
+    }
 }
 
 /// The DMA-map records a new map is checked against ([`GpuClasses::dma_maps_meeting`]).
@@ -7997,12 +8017,50 @@ fn held_elsewhere<A: RmAlloc>(
             .is_ok()
 }
 
-/// Whether [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] leaves `source`, which UVM has mapped, where it
-/// is. `source` has its video memory backing: the one it leaves or the one it returns to.
+impl DmaMapRecord {
+    /// Whether the driver can write the page table entries of this live mapping again, for another backing.
+    fn rewritable(&self) -> bool {
+        self.made.is_some()
+            && self.hw_mapped
+            && !self.pending_cleanup
+            && !self.mem_mapper_cleanup
+            && self.size != 0
+            && self.space_id != 0
+            && self.space_pdb != 0
+            && self.gpu == self.phys_gpu
+            && self.memory == self.resolved_mem
+    }
+
+    fn maps(&self, object: &memory::Object) -> bool {
+        (self.client, self.resolved_mem) == (object.client, object.handle)
+    }
+}
+
+/// The RM VA space with all mappings of `source`, or `None` to leave the memory. `locate` judges the program, and knows
+/// the space of UVM's mappings, `pins`. Without `pins` the RM API made the mappings, and `dma_maps` tells the space.
+fn space_of_mappings<A: RmAlloc>(
+    dma_maps: &Slab<DmaMapRecord, 0, A>,
+    locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
+    source: &memory::Object,
+    pins: &[u32],
+) -> Option<u64> {
+    let of_uvm = locate(source, pins)?;
+    if !pins.is_empty() {
+        return Some(of_uvm);
+    }
+    let mut maps = dma_maps.iter().flatten().filter(|rec| rec.maps(source));
+    let first = maps.next().filter(|rec| rec.rewritable())?;
+    maps.all(|rec| rec.rewritable() && rec.space_id == first.space_id)
+        .then_some(first.space_id)
+}
+
+/// Whether [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] leaves the mapped `source` where it is.
+/// `source` has its video memory backing: the one it leaves or the one it returns to.
 fn stays<const N: usize, A: RmAlloc>(
     others: &super::slab::DynVec<(u32, u32), A>,
     stopped: &Slab<(u32, u64, u32), 0, A>,
     (entries, spaces): (&Slab<Entry, N, A>, &Slab<SpaceEntry, 0, A>),
+    dma_maps: &Slab<DmaMapRecord, 0, A>,
     engine: &dyn EvictionEngine,
     locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
     source: &memory::Object,
@@ -8015,18 +8073,25 @@ fn stays<const N: usize, A: RmAlloc>(
             .flatten()
             .any(|&(g, s, _)| (g, s) == (source.gpu, space))
     };
-    // A move stops every channel in the space, and `locate` has judged only the program that owns the memory.
+    // A move stops every channel in the space, and `locate` has judged only the program that owns the memory. Vulkan and
+    // OpenGL hold their space in several clients: without UVM's `pins` it judges the program of each.
+    let judged =
+        |client| pins.is_empty() && locate(&memory::Object { client, ..*source }, pins).is_some();
     let shared = |space| {
         let handles = spaces.iter().flatten().map(|e| (e.client, e.space_id));
         // A device made with `hClientShare` has no handle to the default space that it shares.
         let devices = entries.iter().flatten();
         let mut holders = handles.chain(devices.map(|e| (e.client, e.default_space_id)));
-        holders.any(|(client, id)| id == space && client != source.client)
+        holders.any(|(client, id)| id == space && client != source.client && !judged(client))
     };
     held_elsewhere(others, source)
         || engine.hardware_pinned(source)
-        || locate(source, pins).is_none_or(|space| start_owed(space) || shared(space))
+        || space_of_mappings(dma_maps, locate, source, pins)
+            .is_none_or(|space| start_owed(space) || shared(space))
 }
+
+/// In [`GpuClasses::stopped_spaces`] for the seconds: [`GpuClasses::keep_space_stopped`].
+const NEVER_START: u32 = u32::MAX;
 
 /// A video memory request that found no room.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8433,8 +8498,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.migrate(os, engine, slot, source, target, path, None)
     }
 
-    /// Copies the oldest memory that only UVM has mapped to system pages and gives its handle and `pins` these pages.
-    /// `locate` answers the RM VA space with all the mappings, or `None` to leave the memory.
+    /// Copies the oldest memory that only UVM or only the RM API has mapped to system pages and gives its handle, its
+    /// mappings' records and `pins` (UVM's mappings) these pages. `locate` answers the RM VA space with all of UVM's
+    /// mappings, or `None` to leave the memory; without `pins` only whether it answers counts.
     ///
     /// After `Some` the channels of that space are stopped and both backings are held: the caller writes the page table
     /// entries again, then calls [`Self::finish_mapped`].
@@ -8448,7 +8514,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         locate: &dyn Fn(&memory::Object, &[u32]) -> Option<u64>,
     ) -> Result<Option<MappedMove>, NvStatus> {
         self.ready_to_copy(os, engine, gpu)?;
-        let others = self.memory_in_other_use()?;
+        let others = self.memory_in_other_use(false)?;
         let Some(source) =
             self.memory
                 .select_mapped_victim(engine, gpu, pins, |source, pins| {
@@ -8456,6 +8522,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         &others,
                         &self.stopped_spaces,
                         (&self.entries, &self.spaces),
+                        &self.dma_maps,
                         engine,
                         locate,
                         source,
@@ -8470,7 +8537,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 offset, pte_kind, ..
             },
             Some(space),
-        ) = (source.backing, locate(&source, pins.as_slice()))
+        ) = (
+            source.backing,
+            space_of_mappings(&self.dma_maps, locate, &source, pins.as_slice()),
+        )
         else {
             return Err(status::INVALID_STATE);
         };
@@ -8512,7 +8582,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if !channel::collect_ended_scrubs(&mut self.memory, engine, gpu) {
             return Ok(None);
         }
-        let others = self.memory_in_other_use()?;
+        let others = self.memory_in_other_use(false)?;
         let Some((source, target)) =
             self.memory
                 .select_return(engine, gpu, heap, pins, |source, pins| {
@@ -8520,6 +8590,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         &others,
                         &self.stopped_spaces,
                         (&self.entries, &self.spaces),
+                        &self.dma_maps,
                         engine,
                         locate,
                         source,
@@ -8529,9 +8600,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         else {
             return Ok(None);
         };
-        let (Backing::System { pages, .. }, Backing::Video { offset, .. }, Some(space)) =
-            (source.backing, target, locate(&source, pins.as_slice()))
-        else {
+        let (Backing::System { pages, .. }, Backing::Video { offset, .. }, Some(space)) = (
+            source.backing,
+            target,
+            space_of_mappings(&self.dma_maps, locate, &source, pins.as_slice()),
+        ) else {
             return Err(status::INVALID_STATE);
         };
         let ready = self
@@ -8577,13 +8650,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if self.pending_eviction(gpu).is_some() {
             return Err(status::BUSY_RETRY);
         }
-        let others = self.memory_in_other_use()?;
+        let others = self.memory_in_other_use(false)?;
         self.memory
             .mapped_victim_bytes(engine, gpu, |source, pins| {
                 stays(
                     &others,
                     &self.stopped_spaces,
                     (&self.entries, &self.spaces),
+                    &self.dma_maps,
                     engine,
                     locate,
                     source,
@@ -8613,10 +8687,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// The channels on `gpu` have ended with its session: none is left to start.
+    /// Instead of [`Self::finish_mapped`], when an entry may still point to either backing: the channels of the space stay
+    /// stopped, and no later move in it starts them. `migrate` made room for the note.
+    pub fn keep_space_stopped(&mut self, moved: &MappedMove) {
+        if let Some(slot) = self.stopped_spaces.alloc_slot_in_place() {
+            self.stopped_spaces[slot] = Some((moved.source.gpu, moved.space, NEVER_START));
+        }
+    }
+
+    /// The channels on `gpu` have ended with its session: none is left to start. What [`Self::keep_space_stopped`] noted
+    /// stays: the entries of such a space do not get better.
     pub fn forget_stopped_spaces(&mut self, gpu: u32) {
         for slot in 0..self.stopped_spaces.len() {
-            if self.stopped_spaces[slot].is_some_and(|(on, ..)| on == gpu) {
+            if self.stopped_spaces[slot]
+                .is_some_and(|(on, _, seconds)| on == gpu && seconds != NEVER_START)
+            {
                 self.stopped_spaces.clear_slot(slot);
             }
         }
@@ -8629,10 +8714,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let Some((on, space, seconds)) = self.stopped_spaces[slot] else {
                 continue;
             };
-            if on != gpu {
+            if on != gpu || seconds == NEVER_START {
                 continue;
             }
-            let seconds = seconds.wrapping_add(1);
+            let seconds = seconds.saturating_add(1).min(NEVER_START - 1);
             self.stopped_spaces[slot] = Some((on, space, seconds));
             let due = seconds.is_power_of_two() || seconds % 64 == 0;
             if due && self.set_space_running(engine, gpu, space, true) {
@@ -8647,12 +8732,56 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             backing: moved.target,
             ..moved.source
         };
-        self.memory
-            .retarget_mapped(source, moved.source.backing, pins)?;
+        self.retarget_mapped(source, moved.source.backing, pins)?;
         // As after a failed copy: not the first choice again, and no second try to return.
         self.memory
             .touch_object(moved.source.client, moved.source.handle);
         Ok(())
+    }
+
+    /// [`memory::Table::retarget_mapped`], also for the RM API's mappings of the memory and the export pin that each of
+    /// them holds. Changes nothing after an error.
+    #[inline(never)]
+    fn retarget_mapped(
+        &mut self,
+        source: memory::Object,
+        target: Backing,
+        pins: &[u32],
+    ) -> Result<(), NvStatus> {
+        let of_source = |rec: &Option<DmaMapRecord>| rec.is_some_and(|rec| rec.maps(&source));
+        let maps = self.dma_maps.iter().filter(|rec| of_source(rec)).count();
+        // First the pins: they end a note of the way back, which the table then makes.
+        let pinned = (0..maps)
+            .take_while(|_| self.memory.pin_export(source.gpu, target))
+            .count();
+        let result = if pinned == maps {
+            self.memory.retarget_mapped(source, target, pins)
+        } else {
+            Err(status::INSUFFICIENT_RESOURCES)
+        };
+        let unpin = if result.is_ok() {
+            source.backing
+        } else {
+            target
+        };
+        for _ in 0..pinned {
+            self.memory.unpin_export(source.gpu, unpin);
+        }
+        if result.is_ok() {
+            for idx in 0..self.dma_maps.len() {
+                if let Some(rec) = self.dma_maps[idx].as_mut().filter(|rec| rec.maps(&source)) {
+                    rec.phys_backing = Some(target);
+                }
+            }
+        }
+        result
+    }
+
+    /// The mappings that the RM API made of `object`.
+    pub fn dma_maps_of(&self, object: &memory::Object) -> impl Iterator<Item = &DmaMapRecord> {
+        let object = *object;
+        let maps = self.dma_maps.iter().flatten();
+        maps.filter(move |rec| rec.maps(&object))
     }
 
     /// The page table entries point to the memory's current backing: lets the channels run and frees the other one.
@@ -8757,7 +8886,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let result = match outcome {
             ScrubCeOutcome::Done => match mapped {
                 None => self.memory.commit_eviction(source, target),
-                Some((_, pins)) => self.memory.retarget_mapped(source, target, pins),
+                Some((_, pins)) => self.retarget_mapped(source, target, pins),
             }
             .map(|()| true),
             ScrubCeOutcome::Unavailable => Err(status::NOT_SUPPORTED),
@@ -8788,14 +8917,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu: u32,
         hardware_pinned: impl Fn(&memory::Object) -> bool,
     ) -> Result<Option<memory::Object>, NvStatus> {
-        let others = self.memory_in_other_use()?;
+        let others = self.memory_in_other_use(true)?;
         self.memory.select_eviction_victim(engine, gpu, |source| {
             held_elsewhere(&others, source) || hardware_pinned(source)
         })
     }
 
-    /// The memory objects that something other than the memory table refers to, sorted.
-    fn memory_in_other_use(&self) -> Result<super::slab::DynVec<(u32, u32), A>, NvStatus> {
+    /// The memory objects that something other than the memory table refers to, sorted. The mappings that a move can
+    /// write again count only with `mappings`.
+    fn memory_in_other_use(
+        &self,
+        mappings: bool,
+    ) -> Result<super::slab::DynVec<(u32, u32), A>, NvStatus> {
         let mut pins = super::slab::DynVec::<(u32, u32), A>::new();
         let mut pin = |client, handle| {
             if handle != 0 && !pins.try_push((client, handle)) {
@@ -8819,8 +8952,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         for rec in self.dma_maps.iter().flatten() {
             pin(rec.client, rec.dma)?;
-            pin(rec.client, rec.memory)?;
-            pin(rec.client, rec.resolved_mem)?;
+            if mappings || !rec.rewritable() {
+                pin(rec.client, rec.memory)?;
+                pin(rec.client, rec.resolved_mem)?;
+            }
         }
         memory::heapsort_by_key(pins.as_mut_slice(), |&key| key);
         Ok(pins)
@@ -11377,6 +11512,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 hw_mapped: false,
                 mem_mapper_cleanup: false,
                 dma_sparse: false,
+                made: None,
             })
             .is_none()
         {
@@ -11872,6 +12008,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 DmaMapRecord {
                     va: rec.va.saturating_add(size),
                     size: rec.size.saturating_sub(size),
+                    made: rec.made.and_then(|made| {
+                        DmaMapMade::new((u64::from(made.page) << 12).checked_add(size)?, made.flags)
+                    }),
                     ..rec
                 },
             );
@@ -15490,6 +15629,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             hw_mapped: true,
                             mem_mapper_cleanup: false,
                             dma_sparse: false,
+                            made: None,
                         })
                         .is_err()
                 {
@@ -19160,6 +19300,7 @@ mod waiter_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            made: None,
         };
         assert!(classes.dma_map_push(rec).is_some());
         let (va_split, _) = classes
@@ -19452,6 +19593,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            made: None,
         };
         assert_eq!(classes.record_dma_map(rec), Ok(None));
         // another space, which holds no map: only the handle's own map in the first space meets the range
@@ -19527,6 +19669,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            made: None,
         };
         let vas_of = |classes: &GpuClasses<0>, client: u32, handle: u32| {
             let mut vas = std::vec::Vec::new();
@@ -19590,6 +19733,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            made: None,
         };
         assert!(classes.record_dma_map(rec).unwrap().is_none());
         assert_eq!(classes.dma_maps_live, 1);
@@ -19655,6 +19799,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            made: None,
         };
         assert!(classes.record_dma_map(zero_dma_rec).unwrap().is_none());
         assert!(classes.dma_maps_active_may_ref(1, 0));
@@ -19775,6 +19920,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: false,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            made: None,
         };
         assert!(classes.dma_map_push(rec).is_some());
         assert!(classes.dma_maps_by_dma.is_active());

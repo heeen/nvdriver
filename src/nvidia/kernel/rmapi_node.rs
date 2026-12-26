@@ -16171,7 +16171,7 @@ pub(crate) unsafe fn return_mapped(
     let locate = |source: &nv_rs_core::rmapi::memory::Object, pins: &[u32]| {
         let owner = server.client_pid(source.client)?;
         let g = crate::ga10x::get(gpu)?;
-        crate::ga10x_objects::program_in_use(g, source.client, owner).then(|| locate(pins)).flatten()
+        crate::ga10x_objects::program_in_use(g, source.client, owner).then(|| space_or_rm_mapped(locate, pins)).flatten()
     };
     node.classes.return_mapped(&mut KernelOs, engine, gpu, heap, pins, &locate).ok()?
 }
@@ -16190,11 +16190,27 @@ fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::R
         let movable = source.size <= MAPPED_MOVE_MAX
             && Some(owner) != requester
             // In system memory, libcuda's shader local memory stops its program while another one computes.
-            && server.is_program_memory(source.client, source.handle)
+            && if pins.is_empty() {
+                source.size > GRAPHICS_OWN_MAX && !server.has_cuda_context(source.client)
+            } else {
+                server.is_program_memory(source.client, source.handle)
+            }
             && crate::ga10x_objects::program_idle(g, source.client, owner);
-        movable.then(|| locate(pins)).flatten()
+        movable.then(|| space_or_rm_mapped(locate, pins)).flatten()
     }
 }
+
+/// `locate(pins)`. Without `pins` the RM API made the mappings and the caller finds their space itself.
+#[cfg(not(nv_rs_edu_guest))]
+fn space_or_rm_mapped(locate: &dyn Fn(&[u32]) -> Option<u64>, pins: &[u32]) -> Option<u64> {
+    if pins.is_empty() { Some(0) } else { locate(pins) }
+}
+
+/// The Vulkan and OpenGL libraries' own buffers, which they make with a device or context, are up to this size (measured
+/// with 620.73.04 on a TU104) and stay.
+/// shortcut: shader local memory that a program makes them grow is larger and moves; keep it when a stall shows.
+#[cfg(not(nv_rs_edu_guest))]
+const GRAPHICS_OWN_MAX: u64 = 2 << 20;
 
 /// What `/proc/driver/nvidia/gpus/<address>/memory` shows, in bytes. The C side has the same struct.
 #[repr(C)]
@@ -16260,6 +16276,27 @@ pub unsafe extern "C" fn nv_rs_rmapi_memory_report(_gpu_id: u32, _pid: u32, _out
 pub(crate) unsafe fn undo_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove, pins: &MappedPins) -> bool {
     unsafe { RMAPI_NODE_PTR.as_mut() }
         .is_some_and(|node| node.classes.undo_mapped(moved, pins.as_slice()).is_ok())
+}
+
+/// Writes the entries of memory that the RM API has mapped after its move, or takes the move back. Done; the entries point
+/// to the current backing. The caller holds the RM API node's lock; the channels are stopped.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rewrite_rm_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove, pins: &MappedPins) -> (bool, bool) {
+    let source = &moved.source;
+    let rewrite = || {
+        let node = unsafe { RMAPI_NODE_PTR.as_ref() };
+        node.is_some_and(|node| crate::gsp_route::rewrite_dma_maps(node, source.gpu, source.client, source.handle))
+    };
+    let done = rewrite();
+    (done, done || (unsafe { undo_mapped(moved, pins) } && rewrite()))
+}
+
+/// `GpuClasses::keep_space_stopped`. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn keep_space_stopped(moved: &nv_rs_core::rmapi::gpu::MappedMove) {
+    if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() } {
+        node.classes.keep_space_stopped(moved);
+    }
 }
 
 /// `GpuClasses::finish_mapped`. The caller holds the RM API node's lock.

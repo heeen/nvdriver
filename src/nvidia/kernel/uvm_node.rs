@@ -9399,32 +9399,20 @@ unsafe fn move_mapped_one(
         &dyn Fn(&[u32]) -> Option<u64>,
     ) -> Option<nv_rs_core::rmapi::gpu::MappedMove>,
 ) -> Option<u64> {
-    use nv_rs_core::uvm::va_space::Remap;
     unsafe {
         let mut pins = rmapi_node::MappedPins::default();
         let locate = |pins: &[u32]| space_of_pins(gpu, pins).map(|(_, space)| space);
         let moved = step(&mut pins, &locate)?;
         // The channels are stopped. Every path to `finish_mapped` has the entries point to the current backing.
-        let file = space_of_pins(gpu, pins.as_slice()).map_or(ptr::null_mut(), |(file, _)| file);
-        let mut backend = KernelUvmBackend::default();
-        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
-        let mut remap = |first| match file.as_mut() {
-            Some(file) => file.remap_pinned(&mut backend, pins.as_slice(), first),
-            None => Ok(Remap::Unconfirmed(status::INVALID_STATE)),
+        let (done, settled) = if pins.as_slice().is_empty() {
+            rmapi_node::rewrite_rm_mapped(&moved, &pins)
+        } else {
+            remap_uvm_mapped(gpu, &moved, &pins)
         };
-        let result = remap(usize::MAX);
-        let settled = match result {
-            Ok(Remap::Done) => true,
-            Ok(Remap::Unchanged(_)) => rmapi_node::undo_mapped(&moved, &pins),
-            Ok(Remap::Failed(_, changed)) => {
-                rmapi_node::undo_mapped(&moved, &pins) && matches!(remap(changed), Ok(Remap::Done))
-            }
-            _ => false,
-        };
-        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         if settled {
             rmapi_node::finish_mapped(&moved);
         } else {
+            rmapi_node::keep_space_stopped(&moved);
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             for tree in trees.iter_mut().filter(|t| t.active && t.gpu_id == gpu && t.rm_space_id == moved.space) {
                 tree.move_uncertain = true;
@@ -9438,7 +9426,37 @@ unsafe fn move_mapped_one(
                 0,
             );
         }
-        matches!(result, Ok(Remap::Done)).then_some(moved.source.size)
+        done.then_some(moved.source.size)
+    }
+}
+
+/// Writes the entries of memory that UVM has mapped after its move. Done; the entries point to the current backing.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn remap_uvm_mapped(
+    gpu: u32,
+    moved: &nv_rs_core::rmapi::gpu::MappedMove,
+    pins: &rmapi_node::MappedPins,
+) -> (bool, bool) {
+    use nv_rs_core::uvm::va_space::Remap;
+    unsafe {
+        let file = space_of_pins(gpu, pins.as_slice()).map_or(ptr::null_mut(), |(file, _)| file);
+        let mut backend = KernelUvmBackend::default();
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let mut remap = |first| match file.as_mut() {
+            Some(file) => file.remap_pinned(&mut backend, pins.as_slice(), first),
+            None => Ok(Remap::Unconfirmed(status::INVALID_STATE)),
+        };
+        let result = remap(usize::MAX);
+        let settled = match result {
+            Ok(Remap::Done) => true,
+            Ok(Remap::Unchanged(_)) => rmapi_node::undo_mapped(moved, pins),
+            Ok(Remap::Failed(_, changed)) => {
+                rmapi_node::undo_mapped(moved, pins) && matches!(remap(changed), Ok(Remap::Done))
+            }
+            _ => false,
+        };
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        (matches!(result, Ok(Remap::Done)), settled)
     }
 }
 
