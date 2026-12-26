@@ -5314,6 +5314,7 @@ impl<A: RmAlloc> Table<A> {
     /// Calls `take` with each object that can move and its time of last use. Objects not older than what `take` last
     /// answered are left out. With `pins`: memory that UVM or the RM API has mapped (then `pins` is empty), else memory
     /// without any other user. With `all` also the video memory that stays, each with its reason.
+    #[inline(never)]
     fn each_victim(
         &mut self,
         engine: &dyn super::channel::Engine,
