@@ -9319,8 +9319,8 @@ pub(crate) unsafe fn evict_mapped_one(short: nv_rs_core::rmapi::gpu::Shortfall) 
 #[cfg(not(nv_rs_edu_guest))]
 const MAPPED_RETURN_MAX: u64 = 256 << 20;
 
-/// Moves mapped memory of programs in use that [`evict_mapped_one`] took, or `gtt_evict` before it was mapped, back to its
-/// old place in video memory, where that is free. Nothing else moves for it, and only idle programs lose memory: two
+/// Moves mapped memory of programs in use that [`evict_mapped_one`] took, or `gtt_evict` before it was mapped, back to
+/// video memory where some is free. Nothing else moves for it, and only idle programs lose memory: two
 /// programs in use take none from each other.
 /// Stock divergence SD-243.
 ///

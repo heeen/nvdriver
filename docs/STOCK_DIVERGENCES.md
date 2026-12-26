@@ -1487,8 +1487,9 @@ Existing entries keep their original numbers.
   space. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
   64 objects. Only what the free memory lacks moves, and nothing when all that can move is not enough. A copy holds up
   every driver call: 0.4 s for a block of 4.35 GiB, 0.6 s for its return. The system pages for it take another 0.8 s,
-  got before the copy while others can call the driver; what moves is chosen again after that. Memory in several pieces moves too, one copy
-  for each. A request that could not use system memory
+  got before the copy while others can make most driver calls (the DMA mapping of the pages holds up those that need
+  system memory); what moves is chosen again after that. Memory in several pieces moves too, one copy for each. If it
+  moved while nothing mapped it, only one free range at the place of its first piece takes it back. A request that could not use system memory
   instead moves nothing. libcuda's own buffers stay:
   those with a handle up to the client's highest when it ended its context creation
   (`NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`); nothing of a client moves before that. A later context, also one on

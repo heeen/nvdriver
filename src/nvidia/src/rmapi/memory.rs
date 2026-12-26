@@ -281,6 +281,15 @@ pub enum Space {
     Virtual,
 }
 
+/// `NVOS32_ATTR_PAGE_SIZE` for `page`.
+fn page_attr(page: u64) -> u32 {
+    match page {
+        PAGE_4K => 1 << 23,
+        PAGE_2M => 3 << 23,
+        _ => 2 << 23,
+    }
+}
+
 /// `memmgrDeterminePageSize` for an RM API client using the chip's [`PageGeometry`], with
 /// its write-back into the attributes. 0 means no usable page size.
 pub fn page_size_for(
@@ -311,12 +320,7 @@ pub fn page_size_for(
             _ => big,
         },
     };
-    let field = match page {
-        PAGE_4K => 1,
-        PAGE_2M => 3,
-        _ => 2,
-    };
-    *attr = *attr & !(3 << 23) | field << 23;
+    *attr = *attr & !(3 << 23) | page_attr(page);
     if page == PAGE_2M {
         *attr2 = *attr2 & !(3 << 20) | 1 << 20;
     }
@@ -1991,14 +1995,9 @@ pub(super) fn request_like(old: Backing) -> Option<[u8; PARAMS]> {
         return None;
     };
     let mut block = [0; PARAMS];
-    let page = match page {
-        PAGE_4K => 1,
-        PAGE_2M => 3,
-        _ => 2,
-    };
     // The driver asks for a client that has the memory already; 0 would be no owner at all.
     put(&mut block, 0, 1);
-    put(&mut block, 24, page << 23 | 3 << 27);
+    put(&mut block, 24, page_attr(page) | 3 << 27);
     put_quad(&mut block, 64, bytes);
     Some(block)
 }
@@ -2511,17 +2510,19 @@ impl<A: RmAlloc> MovePages<A> {
         if size == 0 || !size.is_multiple_of(request.page) {
             return Err(status::INVALID_ARGUMENT);
         }
-        let count = size / request.page;
-        let pages = os.alloc_gtt_pages(gpu, count)?;
-        match System::migration_dma(os, gpu, pages, size) {
-            Ok(dma) => Ok(Self {
-                gpu,
-                size,
-                pages,
-                dma,
-            }),
+        let mut got = Self {
+            gpu,
+            size,
+            pages: os.alloc_gtt_pages(gpu, size / request.page)?,
+            dma: DynVec::new(),
+        };
+        match System::migration_dma(os, gpu, got.pages, size) {
+            Ok(dma) => {
+                got.dma = dma;
+                Ok(got)
+            }
             Err(st) => {
-                os.free_pages(gpu, pages, count, request.contiguous, request.cache);
+                got.free(os);
                 Err(st)
             }
         }
@@ -5138,7 +5139,8 @@ impl<A: RmAlloc> Table<A> {
     /// The first mapped object from note `next` on that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before
     /// it was mapped, took from video memory: the object, its old place, and in `pins` its mappings' pins. Any other user
     /// it got since then has ended its note. `exclude` sees the object as it was there and refuses pins that are not of
-    /// mappings. `next` is then the note after it.
+    /// mappings. `next` is then the note after it. None while the number of mappings is not known: one more would keep
+    /// pointing to the system pages.
     pub(super) fn select_return(
         &self,
         next: &mut usize,
@@ -5146,6 +5148,9 @@ impl<A: RmAlloc> Table<A> {
         pins: &mut DynVec<u32, A>,
         exclude: impl Fn(&Object, &[u32]) -> Option<Stay>,
     ) -> Result<Option<(Object, Backing)>, NvStatus> {
+        if self.dma_refs_disabled || self.video_held(gpu) {
+            return Ok(None);
+        }
         while let Some(&(slot, token, target)) = self.promotions.as_slice().get(*next) {
             *next += 1;
             let noted = |o: &Object| {
@@ -5198,6 +5203,12 @@ impl<A: RmAlloc> Table<A> {
             .iter()
             .any(|s| s.base <= last && offset <= s.last))
         .then_some(target)
+    }
+
+    /// As after a record of a mapping that found no kernel memory.
+    #[cfg(test)]
+    pub(super) fn lose_dma_refs(&mut self) {
+        self.dma_refs_disabled = true;
     }
 
     pub fn enable_eviction_tracking(&mut self) {

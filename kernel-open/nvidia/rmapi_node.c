@@ -1018,7 +1018,8 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
 
 /* System memory of the RM API (class 0x3e): the operating-system side the Rust provider
  * src/nvidia/kernel/rmapi_memory.rs calls. Every function below runs under
- * nv_rs_rmapi_lock, from an ioctl or a release of one of this driver's RM API nodes; none
+ * nv_rs_rmapi_lock, from an ioctl or a release of one of this driver's RM API nodes (all but the
+ * ones that MovePages::get calls, which take nv_rs_rmapi_alloc_lock themselves); none
  * touches a device. The pages are ordinary kernel pages. On x86 an uncached (cache == 1)
  * allocation gets a UC- direct map (`set_pages_array_uc`), UC vmap, and UC- user mappings; a
  * write-combined (cache == 2) allocation gets a WC direct map (`set_pages_array_wc`), WC vmap,

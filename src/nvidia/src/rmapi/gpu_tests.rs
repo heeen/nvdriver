@@ -25352,6 +25352,30 @@ mod pr10_tests {
     }
 
     #[test]
+    fn nothing_returns_while_the_number_of_mappings_is_not_known() {
+        for known in [true, false] {
+            let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            moved_away(&mut node, &mut os, &mut eng, &source);
+            let (classes, gpu) = (&mut node.classes, source.gpu);
+            if !known {
+                classes.memory.lose_dma_refs();
+            }
+            // The old place is outside, so it has to be another one.
+            let Backing::Video { offset, bytes, .. } = source.backing else {
+                panic!("the fixture is in video memory")
+            };
+            let heap = memory::VideoRegion {
+                base: offset + bytes,
+                last: offset + 3 * bytes - 1,
+            };
+            let mut pins = crate::rmapi::slab::DynVec::new();
+            let locate = |_: &memory::Object, _: &[u32]| Ok(SPACE);
+            let back = classes.return_mapped(&mut os, &mut eng, gpu, heap, &mut pins, &locate);
+            assert_eq!(back.unwrap().is_some(), known);
+        }
+    }
+
+    #[test]
     fn depth_and_stencil_memory_moves_with_its_page_kind() {
         // The attributes of NVOS32: depth 2:0, a float format 18, the packing 21:19.
         for (attr, kind) in [

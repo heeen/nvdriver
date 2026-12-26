@@ -8057,9 +8057,12 @@ fn space_of_mappings<A: RmAlloc>(
 }
 
 /// Whether [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] leaves the mapped `source` where it is.
-/// Whether the hardware uses the video memory is the caller's question.
+/// `engine`: for memory that is in video memory now, says whether the hardware uses it.
 fn stays<const N: usize, A: RmAlloc>(
-    others: &super::slab::DynVec<(u32, u32), A>,
+    (engine, others): (
+        Option<&dyn EvictionEngine>,
+        &super::slab::DynVec<(u32, u32), A>,
+    ),
     stopped: &Slab<(u32, u64, u32), 0, A>,
     (entries, spaces): (&Slab<Entry, N, A>, &Slab<SpaceEntry, 0, A>),
     dma_maps: &Slab<DmaMapRecord, 0, A>,
@@ -8067,6 +8070,9 @@ fn stays<const N: usize, A: RmAlloc>(
     source: &memory::Object,
     pins: &[u32],
 ) -> Option<Stay> {
+    if engine.is_some_and(|engine| engine.hardware_pinned(source)) {
+        return Some(Stay::Driver);
+    }
     // Not while a start is owed: it would come even if this move ended with uncertain entries.
     let start_owed = |space| {
         stopped
@@ -8533,18 +8539,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let others = self.memory_in_other_use(false)?;
         self.memory
             .select_mapped_victim(engine, gpu, pins, |source, pins| {
-                let pinned = engine.hardware_pinned(source).then_some(Stay::Driver);
-                pinned.or_else(|| {
-                    stays(
-                        &others,
-                        &self.stopped_spaces,
-                        (&self.entries, &self.spaces),
-                        &self.dma_maps,
-                        locate,
-                        source,
-                        pins,
-                    )
-                })
+                stays(
+                    (Some(engine), &others),
+                    &self.stopped_spaces,
+                    (&self.entries, &self.spaces),
+                    &self.dma_maps,
+                    locate,
+                    source,
+                    pins,
+                )
             })
     }
 
@@ -8616,12 +8619,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         let others = self.memory_in_other_use(false)?;
         let mut next = 0;
+        // The smallest memory that found no place in this call: more is tried only at its old place.
+        let mut full = u64::MAX;
         let (source, target) = loop {
             let found = self
                 .memory
                 .select_return(&mut next, gpu, pins, |source, pins| {
                     stays(
-                        &others,
+                        (None, &others),
                         &self.stopped_spaces,
                         (&self.entries, &self.spaces),
                         &self.dma_maps,
@@ -8633,9 +8638,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let Some((source, old)) = found else {
                 return Ok(None);
             };
-            if let Some(target) = self.place_return(engine, source, old, heap) {
+            let anywhere = source.size < full;
+            if let Some(target) = self.place_return(engine, source, old, heap, anywhere) {
                 break (source, target);
             }
+            full = full.min(source.size);
         };
         let ready = self
             .pending_evictions
@@ -8672,7 +8679,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }))
     }
 
-    /// Free video memory for `source`, which had `old` before: that place, or any other with the same page size. Nothing
+    /// Free video memory for `source`, which had `old` before: that place, or `anywhere` with the same page size. Nothing
     /// holds it yet; the caller gives the pieces of one that it does not use back.
     #[inline(never)]
     fn place_return(
@@ -8681,6 +8688,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         source: memory::Object,
         old: Backing,
         heap: memory::VideoRegion,
+        anywhere: bool,
     ) -> Option<Backing> {
         let gpu = source.gpu;
         let there = |backing| memory::Object { backing, ..source };
@@ -8688,7 +8696,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if let Some(place) = same.filter(|&place| !engine.hardware_pinned(&there(place))) {
             return Some(place);
         }
+        if !anywhere {
+            return None;
+        }
         let mut request = memory::request_like(old)?;
+        // Turing: on no other GPU does the driver see that a program works.
         let geom = memory::PageGeometry::V2_DEFAULT;
         // Nobody waits for a scrub here: the next call finds its memory free.
         let wait = &mut ScrubWait::Outside;
@@ -8724,18 +8736,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             engine,
             gpu,
             |source, pins| {
-                let pinned = engine.hardware_pinned(source).then_some(Stay::Driver);
-                pinned.or_else(|| {
-                    stays(
-                        &others,
-                        &self.stopped_spaces,
-                        (&self.entries, &self.spaces),
-                        &self.dma_maps,
-                        locate,
-                        source,
-                        pins,
-                    )
-                })
+                stays(
+                    (Some(engine), &others),
+                    &self.stopped_spaces,
+                    (&self.entries, &self.spaces),
+                    &self.dma_maps,
+                    locate,
+                    source,
+                    pins,
+                )
             },
             out,
         )
