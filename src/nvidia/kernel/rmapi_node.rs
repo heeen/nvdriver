@@ -15923,7 +15923,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
 
 /// Runs the escape and returns the ioctl result. `writes` receives up to three buffers to
 /// copy to user memory and `write_count` their number. An RM_ALLOC may give the node mutex to
-/// others while it waits ([`with_unlocked_scrub_wait`]); it returns with the mutex held.
+/// others while it waits ([`with_unlocked_scrub_wait`]), and so may a video heap request ([`evict_mapped`]); it returns
+/// with the mutex held.
 ///
 /// # Safety
 /// As for `nv_rs_rmapi_prepare`; `params` holds the `params_length` bytes that call asked
@@ -16113,18 +16114,27 @@ unsafe fn with_mapped_eviction(
 /// Moves mapped memory of other programs to system pages, the oldest first, until `short.bytes` are free, nothing is left
 /// to move, or after `most` objects. The objects and bytes moved (stock divergence SD-243).
 ///
-/// The system pages for each object are got without the locks. What moves is chosen again after that.
+/// The system pages for each object are got without the locks. What moves is chosen again after that. One call at a time
+/// does this: two would get pages for the same object.
 ///
 /// # Safety
 /// The caller holds `nv_rs_rmapi_node_lock` once, no other lock and no reference into the node.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: u32) -> (u32, u64) {
+    /// Under the node's lock.
+    static mut MOVING: bool = false;
     let (mut moves, mut freed, mut goal) = (0, 0u64, None);
     if short.bytes > MAPPED_MOVE_MAX {
         return (0, 0);
     }
     unsafe {
+        while MOVING {
+            nv_rs_rmapi_node_unlock();
+            crate::ga10x_gsp::sleep_us(500);
+            nv_rs_rmapi_node_lock();
+        }
+        MOVING = true;
         while moves < most && goal.is_none_or(|goal| freed < goal) {
             let next = with_uvm_lock(|| crate::uvm_node::with_space_of_pins(short.gpu, |locate| next_to_move(short, locate)));
             let Some((missing, size)) = next else {
@@ -16148,6 +16158,7 @@ unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: u32) -> (
             freed = freed.saturating_add(bytes);
             moves += 1;
         }
+        MOVING = false;
     }
     (moves, freed)
 }
@@ -20144,7 +20155,8 @@ mod version_lock_tests {
     #[test]
     fn a_request_without_room_runs_again_with_its_original_arguments() {
         use nv_rs_core::rmapi::gpu::Shortfall;
-        for short in [false, true] {
+        // The free memory is enough; memory moves for it; nothing can move.
+        for (short, moved) in [(false, 0), (true, 1), (true, 0)] {
             let rm = test_rmapi_node();
             let node = rm.node;
             let (mut top, mut params) = ([7u8; 48], [9u8; 128]);
@@ -20156,7 +20168,8 @@ mod version_lock_tests {
                 assert!(top.iter().all(|&b| b == 7) && params.iter().all(|&b| b == 9));
                 top[40] = runs.get();
                 params[64] = runs.get();
-                assert!((*node).classes.hold_spill, "only a run after which nothing moved may spill");
+                let last = short && moved == 0 && runs.get() == 2;
+                assert_eq!((*node).classes.hold_spill, !last, "only the run after nothing moved may spill");
                 if short && runs.get() == 1 {
                     (*node).classes.shortfall = Some(Shortfall { gpu: 1, client: 2, bytes: 4096 });
                 }
@@ -20169,7 +20182,7 @@ mod version_lock_tests {
                 let (mut top, mut params) = ([1u8; 48], [2u8; 128]);
                 let (top, params) = ((top.as_mut_ptr(), 48), (params.as_mut_ptr(), 128));
                 assert_eq!(unsafe { with_mapped_eviction(node, top, params, || 0, |_, _| (0, 0)) }, 0);
-                (1, 4096)
+                (moved, u64::from(moved) * 4096)
             };
             let result = unsafe { with_mapped_eviction(node, (top_at, 48), (params_at, 128), run, evict) };
             assert_eq!(evicts, i32::from(short));
