@@ -102,6 +102,16 @@ class ReleaseForms(unittest.TestCase):
         self.assertIn("\tinsmod part_gpt\n", generic.stdout)
         self.assertIn("\tinitrd\t/boot/initramfs-7.4.0-x.img\n", generic.stdout)
 
+    def test_display_manager_under_systemd(self):
+        for link, active, expected in (("/usr/lib/systemd/system/sddm.service", "", "sddm"),
+                                       ("/etc/systemd/system/display-manager.service", "", "gdm3"),
+                                       ("/dev/null", "sddm", "sddm"), ("/dev/null", "", "gdm3")):
+            r = subprocess.run(
+                ["bash", "-c", 'set -e; . "$1"; link=$2 active=$3; readlink() { echo "$link"; }; '
+                 'systemctl() { [ "$1" = is-active ] && [ "$3" = "$active" ]; }; nv_rs_dm_service systemd',
+                 "x", str(LIB), link, active], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, expected), r.stderr)
+
     def test_unknown_release_refused(self):
         out = run("595.1.2", "true")
         self.assertNotEqual(out.returncode, 0)

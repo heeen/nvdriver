@@ -897,7 +897,8 @@ nv_rs_init_system() { # prints systemd or runit
     fi
 }
 
-# The display manager service: under systemd the unit display-manager.service links to (gdm3 when none); under runit
+# The display manager service: under systemd the unit display-manager.service links to (the running one when that is
+# masked, gdm3 when none); under runit
 # the first enabled one in /var/service.
 nv_rs_dm_service() { # nv_rs_dm_service INIT
     local dm
@@ -905,7 +906,14 @@ nv_rs_dm_service() { # nv_rs_dm_service INIT
         systemd)
             # the unit display-manager.service links to (sddm on Kubuntu), else Ubuntu's gdm3
             dm="$(basename -- "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" .service)"
-            case "${dm}" in "" | display-manager) dm=gdm3 ;; esac
+            case "${dm}" in
+                "" | display-manager) dm=gdm3 ;;
+                null) # the link is masked: the one that runs, which holds the GPU open
+                    for dm in gdm3 gdm sddm lightdm lxdm greetd ly gdm3; do
+                        if nv_rs_dm systemd is-active "${dm}"; then break; fi
+                    done
+                    ;;
+            esac
             echo "${dm}"
             ;;
         runit)

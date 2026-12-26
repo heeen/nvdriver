@@ -13,6 +13,7 @@
 # modifier KWin uses on Turing; pass "none" to test the linear path.
 #
 # Usage: sh tools/kms_fps_smoke.sh [device] [frames] [min_fps] [modifier|none]
+# frames and min_fps are whole numbers from 1.
 # Exit: 0 pass, 1 too slow, kmscube failed, or the run was interrupted, 2 timed out (treat as a stop signal,
 # AGENTS.md §2).
 set -u
@@ -20,6 +21,9 @@ DEV=${1:-/dev/dri/card0}
 FRAMES=${2:-300}
 MIN_FPS=${3:-30}
 MODIFIER=${4:-0x0300000000606014}
+for n in "$FRAMES" "$MIN_FPS"; do
+    case $n in '' | 0* | *[!0-9]*) echo "FAIL: frames and min_fps must be whole numbers from 1, not '$n'"; exit 1 ;; esac
+done
 # Even at MIN_FPS the run fits with 10 s to spare for EGL start-up.
 LIMIT=$((FRAMES / MIN_FPS + 10))
 # After LIMIT, timeout sends SIGTERM; KILL_AFTER seconds later SIGKILL. Output goes to a file so a child that
@@ -32,10 +36,14 @@ if [ "$MODIFIER" = none ]; then
 else
     set -- -A -D "$DEV" -c "$FRAMES" -m "$MODIFIER"
 fi
-OUT=$(mktemp "${TMPDIR:-/tmp}/kms-fps-smoke.XXXXXX")
-trap 'rm -f "$OUT"' EXIT
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/kms-fps-smoke.XXXXXX") || exit 1
+trap 'rm -rf "$TMP"' EXIT
+OUT=$TMP/out
+# kmscube stops at the first frame when poll() finds its stdin readable, which /dev/null and a closed pipe always are.
+# A FIFO opened for reading and writing stays open and empty.
+mkfifo "$TMP/stdin" || exit 1
 rc=0
-timeout -k "$KILL_AFTER" "$LIMIT" kmscube "$@" >"$OUT" 2>&1 </dev/null || rc=$?
+timeout -k "$KILL_AFTER" "$LIMIT" kmscube "$@" >"$OUT" 2>&1 0<>"$TMP/stdin" || rc=$?
 if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "FAIL: kmscube did not render $FRAMES frames within ${LIMIT}s (below $((FRAMES / LIMIT)) fps)"
     exit 2
@@ -52,7 +60,8 @@ if [ "$rc" -ne 0 ] || [ -z "$line" ]; then
     echo "FAIL: kmscube exit $rc, no frame report"
     exit 1
 fi
-fps=$(printf '%s\n' "$line" | sed -E 's/.*\(([0-9.]+) fps\).*/\1/')
+fps=$(printf '%s\n' "$line" | sed -nE 's/.*\(([0-9]+(\.[0-9]+)?) fps\).*/\1/p')
+[ -n "$fps" ] || { echo "FAIL: no frame rate in: $line"; exit 1; }
 if awk -v f="$fps" -v m="$MIN_FPS" 'BEGIN { exit !(f >= m) }'; then
     echo "PASS: $line (min $MIN_FPS fps)"
     exit 0

@@ -39,6 +39,27 @@ class KmsFpsSmokeTests(unittest.TestCase):
         self.assertIn("user input", result.stdout)
         self.assertNotIn("PASS:", result.stdout)
 
+    def test_stdin_is_open_and_never_readable(self):
+        # kmscube polls its stdin before the first commit and stops when it is readable
+        result = run_smoke(
+            "#!/bin/sh\npython3 -c 'import select, sys; sys.exit(bool(select.select([0], [], [], 0.2)[0]))' ||"
+            " { echo 'user interrupted!'; exit 0; }\n"
+            "echo 'Rendered 2 frames in 0.010000 sec (200.000000 fps)'\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_rate_that_is_no_number_fails(self):
+        for rate in ("inf", "nan", "-nan"):
+            result = run_smoke(f"#!/bin/sh\necho 'Rendered 2 frames in 0.000000 sec ({rate} fps)'\n")
+            self.assertEqual(result.returncode, 1, rate + result.stdout + result.stderr)
+            self.assertIn("no frame rate", result.stdout)
+
+    def test_bad_numbers_are_refused_before_kmscube_runs(self):
+        for frames, min_fps in (("300", "29.5"), ("300", "0"), ("x", "30")):
+            result = run_smoke("#!/bin/sh\necho started\n", frames=frames, min_fps=min_fps)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("whole numbers", result.stdout)
+            self.assertNotIn("started", result.stdout)
+
     def test_timeout_exits_2(self):
         result = run_smoke("#!/bin/sh\ntrap '' TERM\nsleep 30\n", frames="1", min_fps="1")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
