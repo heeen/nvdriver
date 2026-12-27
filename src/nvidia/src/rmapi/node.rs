@@ -3192,7 +3192,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
         } else {
             if outcome.is_ok() {
-                // Neither a pin nor a record tells eviction of these entries.
+                // Neither a pin nor a record tells eviction of these entries (stock divergence SD-243).
                 let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
                 self.classes.memory.keep_in_place(gpu, backing);
             }
