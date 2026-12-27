@@ -117,8 +117,8 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
     0x2_14f8, // fuse id 0xff00001e (NVS)
     0x2_2400, // bit 16: Quadro (`_nv031116rm`)
     0x2_1ed4, // Titan fuse of GV100 (`_nv031107rm`)
-    0x2_1610, // fuse id 0xff000026 of GV100 (`_nv046437rm`, NVENC capabilities)
-    0x2_2408, // NVENC strap bits of GV100 (`_nv031121rm`)
+    0x2_1610, // fuse id 0xff000026 (`_nv046437rm`, NVENC capabilities on Maxwell/Pascal/GV100)
+    0x2_2408, // NVENC strap bits (`_nv031120rm` Pascal / `_nv031121rm` GV100)
 ];
 
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
@@ -126,8 +126,9 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
 pub const ATTACH_TEMPERATURE: usize = 29;
 /// The first of the `FbGeometry::REGISTERS`, which end before [`ATTACH_VGX_FUSE`].
 pub const ATTACH_FB: usize = 30;
-/// Optional VGX branding fuse, the first of the four branding registers. Only Maxwell, Pascal and GV100 read them, and
-/// only GV100 the last one and the two words from [`ATTACH_NVENC`] on.
+/// Optional VGX branding fuse, the first of the four branding registers. Maxwell, Pascal and GV100 read the first
+/// three, GV100 also reads the Titan fuse (`44`), pre-GSP NVENC chips read [`ATTACH_NVENC`] (`0x21610`), and
+/// Pascal/GV100 also read `0x22408`.
 pub const ATTACH_VGX_FUSE: usize = 41;
 pub const ATTACH_NVENC: usize = 45;
 
@@ -1519,6 +1520,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine: &mut engine,
             nested: &mut [],
@@ -1543,6 +1545,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os: &mut os,
             engine: &mut engine,
             nested: &mut [],
@@ -1638,6 +1641,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut os,
                 engine: &mut engine,
                 nested: &mut [],
@@ -1719,6 +1723,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -1807,6 +1812,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if copy.client != client || !same_device {
             return status::NOT_SUPPORTED;
         }
+        // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
+        // makes its own shares with an id that a share of the client took.
+        if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
+            return status::OBJECT_NOT_FOUND;
+        }
         let mut children = [0; 2];
         let classes = [
             channel::CLASS_GROUP_CONTEXT,
@@ -1818,17 +1828,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return st;
             }
         }
+        let key = source.copy_of.unwrap_or(handle);
         let group = channel::Group {
             handle: copy.handle,
-            copy_of: source.copy_of.or(Some(handle)),
+            copy_of: Some(key),
             error_notifier: 0,
             context: children[0],
             graphics_context: children[1],
+            legacy_shares: None,
             ..source
         };
         if self.classes.channels.groups.insert(group).is_none() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        self.classes.channels.update_ids(client, key);
         status::OK
     }
 
@@ -2883,6 +2896,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = crate::rmapi::gpu::Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -3314,6 +3328,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine: if hardware_quiesced {
                 &mut inactive
@@ -4225,6 +4240,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4289,6 +4305,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4413,6 +4430,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4470,6 +4488,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4501,6 +4520,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4590,6 +4610,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4614,6 +4635,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4628,6 +4650,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let mut bound = Bound {
                         classes: &mut self.classes,
                         gpus: &mut self.gpus,
+                        nice: &mut self.gpu_nice,
                         os,
                         engine,
                         nested: &mut [],
@@ -4658,6 +4681,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -4674,6 +4698,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4700,6 +4725,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested: &mut [],
@@ -4750,6 +4776,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4864,6 +4891,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -4939,6 +4967,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -5033,6 +5062,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut *os,
                 engine,
                 nested: &mut [],
@@ -5305,6 +5335,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5328,6 +5359,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5350,11 +5382,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         self.gpu_nice
                             .prune_client_tsgs(client_h, |h| server.object(client_h, h).is_some());
                     }
-                }
-                // A freed client's OS events are purged (`_nv054153rm`).
-                if freed.client && freed.status == status::OK {
-                    self.gpu_nice.remove_client(client_h);
-                    self.classes.events.purge_client(client_h);
                 }
                 freed.status
             }
@@ -5433,6 +5460,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5472,6 +5500,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
@@ -5735,6 +5764,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os,
                 engine,
                 nested,
@@ -6382,7 +6412,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         client: u32,
         object: u32,
     ) {
-        self.gpu_nice.remove_object(client, object);
         if self.server.resource_meta(client, object).is_some() {
             if let Some(owner) = self.server.client_owner(client) {
                 let caller = Caller {
@@ -6395,14 +6424,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os,
                     engine,
                     nested: &mut [],
                 };
                 let _ = self.server.free(&caller, client, object, &mut bound);
+                // Not before: a group that goes on under another handle takes its record along.
+                self.gpu_nice.remove_object(client, object);
                 return;
             }
         }
+        self.gpu_nice.remove_object(client, object);
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {
             self.classes.release_backing_if_unreferenced(
@@ -6786,6 +6819,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut no_os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -6816,6 +6850,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
+                    nice: &mut self.gpu_nice,
                     os: &mut no_os,
                     engine: &mut no_eng,
                     nested: &mut [],
@@ -6838,6 +6873,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut no_os,
                 engine: &mut no_eng,
                 nested: &mut [],
@@ -7210,6 +7246,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -7236,6 +7273,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
@@ -7385,7 +7423,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             })
     }
 
-    /// Reads the NVENC flags of the VBIOS again for a GV100 whose earlier PROM read failed.
+    /// Reads the NVENC flags of the VBIOS again for a pre-GSP GPU whose earlier PROM read failed.
     /// `rd32` reads one BAR0 word of the GPU behind `minor`.
     pub fn gpu_attach_prom(&mut self, minor: u32, rd32: impl FnMut(u64) -> Option<u32>) {
         if let Some(facts) = self
@@ -7437,8 +7475,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 && vgx_fuse & 1 != 0;
         }
         let nvenc = [values[ATTACH_NVENC], values[ATTACH_NVENC + 1]];
-        if facts.is_gv100() && !failed(nvenc[0]) && !failed(nvenc[1]) {
-            facts.nvenc_caps_words = Some(nvenc);
+        if facts.has_nvenc_engine()
+            && !failed(nvenc[0])
+            && (!facts.has_nvenc_strap_bits() || !failed(nvenc[1]))
+        {
+            let strap = if facts.has_nvenc_strap_bits() {
+                nvenc[1]
+            } else {
+                0
+            };
+            facts.nvenc_caps_words = Some([nvenc[0], strap]);
         }
         // A failed word only takes brand bits away, so what an earlier read gave stays.
         facts.brand_caps |= if facts.maxwell_pascal_chip().is_some() || facts.is_gv100() {
@@ -7705,6 +7751,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
+                nice: &mut self.gpu_nice,
                 os: &mut *os,
                 engine: &mut *engine,
                 nested: &mut [],
@@ -7730,6 +7777,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut bound = Bound {
             classes: &mut self.classes,
             gpus: &mut self.gpus,
+            nice: &mut self.gpu_nice,
             os,
             engine,
             nested: &mut [],
