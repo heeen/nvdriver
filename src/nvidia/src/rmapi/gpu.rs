@@ -3988,7 +3988,7 @@ impl GpuFacts {
         (!physical || (on && self.vbios_ecc_capable != Some(false))).then_some(on)
     }
     /// Neither a virtual nor a simulated GPU.
-    fn is_physical(&self) -> bool {
+    pub fn is_physical(&self) -> bool {
         !self.props.is_virtual && !self.props.simulation[3] && !self.props.simulation[4]
     }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
@@ -13710,6 +13710,102 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
+    /// `memCtrlCmdGetSurfacePhysAttrLvm_IMPL` -> `memdescFillMemdescForPhysAttr` (620.85.02 `mem_ctrl.c:278`,
+    /// `mem_desc.c`): `memOffset` (+0) in, the GPU's (`AT_GPU`) address of that byte out: a video memory offset, or
+    /// the DMA address the GPU uses for system memory. Then the PTE kind (+8), compression offset and format (+12,
+    /// +16; no comptags here: 0), aperture (+20), GPU and P2P cache attributes (+24, +28) and the bytes contiguous
+    /// from `memOffset` (+40), which stock caps at the end of the 4 KiB page for a discontiguous descriptor.
+    /// `mmuContext` (+32) is not read, as in stock.
+    fn surface_phys_attr(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
+        let Some(mem) = self.classes.memory.find(object.client, object.handle) else {
+            return status::NOT_SUPPORTED;
+        };
+        let offset = quad(params, 0);
+        // stock divergence SD-287: stock reads past the descriptor for such an offset.
+        if offset >= mem.size {
+            return status::INVALID_OFFSET;
+        }
+        // (base, address, aperture, kind, GPU cache attribute, contiguous)
+        let (base, address, aperture, kind, cache, contiguous) = match mem.backing {
+            // vidmem is always GPU-cached (`vidmemConstruct_IMPL`)
+            Backing::Video {
+                pte_kind,
+                scatter_id,
+                ..
+            } => {
+                let (Some((base, _)), Some((address, _))) = (
+                    self.classes.memory.video_phys_at(&mem, 0),
+                    self.classes.memory.video_phys_at(&mem, offset),
+                ) else {
+                    return status::INVALID_OFFSET;
+                };
+                (base, address, 0, u32::from(pte_kind), 1, scatter_id == 0)
+            }
+            Backing::System {
+                pages,
+                contiguous,
+                gpu_cacheable,
+                pte_kind,
+                ..
+            } => match self.system_page_dma_at(mem.gpu, pages, offset) {
+                Ok((base, address)) => (
+                    base,
+                    address,
+                    1,
+                    u32::from(pte_kind),
+                    if gpu_cacheable { 1 } else { 2 },
+                    contiguous,
+                ),
+                Err(error) => return error,
+            },
+            Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } => match self.system_page_dma_at(mem.gpu, pages, offset) {
+                Ok((base, address)) => (
+                    base,
+                    address,
+                    1,
+                    0,
+                    if gpu_cacheable { 1 } else { 2 },
+                    false,
+                ),
+                Err(error) => return error,
+            },
+            Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. } => {
+                return status::NOT_SUPPORTED;
+            }
+            _ => return status::GENERIC,
+        };
+        let mut segment = mem.size - offset;
+        if !contiguous {
+            segment = segment.min(0x1000 - (base.wrapping_add(offset) & 0xfff));
+        }
+        crate::le::idx::put_u64(params, 0, address);
+        put(params, 8, kind);
+        put(params, 12, 0);
+        put(params, 16, 0);
+        put(params, 20, aperture);
+        put(params, 24, cache);
+        // `_gpuP2PCacheAttrib` stays NV_MEMORY_UNCACHED from `memdescCreate`
+        put(params, 28, 2);
+        crate::le::idx::put_u64(params, 40, segment);
+        status::OK
+    }
+
+    /// The GPU's DMA addresses of byte 0 and of byte `offset` of system memory `pages`.
+    fn system_page_dma_at(
+        &mut self,
+        gpu: u32,
+        pages: memory::OsToken,
+        offset: u64,
+    ) -> Result<(u64, u64), NvStatus> {
+        let base = self.os.page_dma(gpu, pages, 0)?;
+        let page = self.os.page_dma(gpu, pages, offset >> 12)?;
+        Ok((base, page.wrapping_add(offset & 0xfff)))
+    }
+
     /// 0x503c0104 and 0x503c0105 on a ThirdPartyP2P object: the registration of a video
     /// memory object. Only the workload's form is established: a video memory object of
     /// the client, registered once, then unregistered.
@@ -16149,6 +16245,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         ) {
             return self.surface_phys_pages(object, method.id, params);
         }
+        if method.id == memory::CMD_MEM_SURFACE_PHYS_ATTR {
+            return self.surface_phys_attr(object, params);
+        }
         if method.id == ctrl_ext6::CMD_NVLINK_3088 {
             return self.nvlink_local_device_info(entry.gpu_id, params);
         }
@@ -16491,9 +16590,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                 }
             }
-            ctrl_ext4::CMD_PMGR_A60B if gpu.is_gv100() && gpu.is_physical() => {
+            ctrl_ext4::CMD_PMGR_A60B if gpu.is_physical() => {
+                // stock divergence SD-282: legacy non-GV100 physical boards return NOT_SUPPORTED
+                // until the runtime tick records a valid board-power sample (stock returns an
+                // empty OK reply on boards whose PMGR power policy is initialized).
+                let is_gv100 = gpu.is_gv100();
                 match self.gpus.power_log(entry.gpu_id) {
-                    Some(log) => log.reply(params),
+                    Some(log) if is_gv100 || !log.is_empty() => log.reply(params),
+                    Some(_) => status::NOT_SUPPORTED,
                     None => status::INVALID_STATE,
                 }
             }

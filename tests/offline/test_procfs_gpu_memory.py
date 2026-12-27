@@ -92,8 +92,14 @@ class GpuMemoryReport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             c, exe = Path(tmp, "t.c"), Path(tmp, "t")
             c.write_text(text, encoding="utf-8")
-            subprocess.run([os.environ.get("CC", "cc"), "-Wall", "-Werror", "-Wno-format", c, "-o", exe], check=True)
-            run = lambda case: subprocess.run([exe, case], check=True, capture_output=True, text=True).stdout
+            subprocess.run(
+                [os.environ.get("CC", "cc"), "-Wall", "-Werror", "-Wno-format", c, "-o", exe],
+                check=True,
+                timeout=60,
+            )
+            run = lambda case: subprocess.run(
+                [exe, case], check=True, capture_output=True, text=True, timeout=60
+            ).stdout
             full = REPORT.format(movable=5120)
             self.assertEqual(run("full"), full + REASONS)
             self.assertEqual(run("off"), full[:full.index("MoveMax")] + "MoveMaxRequest:           0 kB\n")
