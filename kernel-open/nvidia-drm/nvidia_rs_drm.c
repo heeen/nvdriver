@@ -4683,7 +4683,7 @@ static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv
 	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
 }
 
-/* Whether commit_head can program the framebuffer: from C97E on it refuses one without a DMA address (SD-68). */
+/* Whether commit_head can program the framebuffer: from C97E on it refuses one without a DMA address (SD-1963c). */
 static bool nv_rs_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 				       struct drm_plane_state *ps)
 {
@@ -4721,7 +4721,7 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		return 0;
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
-	/* Smaller LUTs are resampled to the published size (kms_lut_sample, stock divergence SD-17). */
+	/* Smaller LUTs are resampled to the published size (kms_lut_sample, stock divergence SD-1963b). */
 	if (crtc_state->color_mgmt_changed &&
 	    ((crtc_state->degamma_lut &&
 	      drm_color_lut_size(crtc_state->degamma_lut) > NV_RS_KMS_LUT_SIZE) ||
@@ -5401,7 +5401,7 @@ static const struct drm_mode_config_helper_funcs nv_rs_mode_config_helper_funcs 
 
 /* drm_mode_crtc_set_gamma_size fills the legacy ramp with `i << 8`, which is right for 256 entries and starts
  * over at every 256th of our 1024.  A client that reads the ramp and later writes it back would show that;
- * stock leaves it so (stock divergence SD-17). */
+ * stock leaves it so (stock divergence SD-1963b). */
 static void nv_rs_crtc_linear_gamma_store(struct drm_crtc *crtc)
 {
 	u32 n = crtc->gamma_size, i;

@@ -77,7 +77,7 @@ static inline u16 nv_rs_lut_unorm16_to_evo14(u16 v)
 /*
  * Stock nvidia-drm ctm_val_to_csc_val: DRM CTM S31.32 sign-magnitude to NVKMS S15.16 two's
  * complement, low 16 fraction bits dropped.  A value outside the window's `bits` wide signed
- * coefficient is clamped to it (stock divergence SD-17): stock drops the high bits (DRF_NUM in
+ * coefficient is clamped to it (stock divergence SD-1963b): stock drops the high bits (DRF_NUM in
  * SetCscMatrixC3 / SetCsc11MatrixC5), so 16.0 becomes 0 or changes sign.
  */
 static inline s32 nv_rs_lut_ctm_to_csc(u64 v, u32 bits)

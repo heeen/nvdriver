@@ -5559,7 +5559,7 @@ static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
  * window; a stale one would leave the window waiting for a core update that does not come.  The window mask
  * always names the window itself, as stock's does for a flip on its own (nvEvoUpdateC3 passes every channel of
  * the update that is not in noCoreInterlockMask).  Stock writes 0 for a window in that mask, that is, one whose
- * owner changes in the same update; here no such window flips (SD-16).
+ * owner changes in the same update; here no such window flips (SD-1963).
  * Every window UPDATE goes through here, as every core one through nvdisp_core_update. */
 static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, void __iomem *win_ctrl, bool win_off,
 				      bool core_interlocked)
@@ -8507,7 +8507,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	/* The core waits for the window it interlocks with, so a window update that the GPU refuses stops the
 	 * core channel for good.  A TU104 refuses a flip that shows system memory (INVALID_STATE, code 0x1d), as
 	 * the fbdev console and a buffer without a BAR1 window do; stock never sends one on a GPU with video
-	 * memory, whatever the class (stock divergence SD-68). */
+	 * memory, whatever the class (stock divergence SD-1963c). */
 	interlock = will_flip && scanout_vid;
 	/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0, nor at a bare offset.
 	 * Video memory offset 0 is a valid address.  Reject before any Core interlock so Core cannot wait on a
@@ -8734,7 +8734,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * is first used a window can have no owner, so the owner is armed by an update of its
 		 * own; the modeset's update below then changes no mapping and interlocks with the
 		 * window flip, so the window is checked against the armed OLUT (else INVALID_STATE 0x0f). */
-		if (!hs->hw_active) { /* stock divergence SD-16 */
+		if (!hs->hw_active) { /* stock divergence SD-1963 */
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, head & 0xfU);
 			nvdisp_core_update(dev, 0x1U, 0U);
@@ -8742,7 +8742,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, head & 0xfU);
 		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel.
-		 * Stock divergence SD-17: stock programs format usage bounds 0x7. */
+		 * Stock divergence SD-1963b: stock programs format usage bounds 0x7. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF +
 				win * 0x80U, is_c57d_plus ? 0x0eU : 0x0003ffffU);
@@ -12077,7 +12077,7 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 			rc = -ENODEV;
 		} else if (in_en != 0 || out_en != 0 || in_surf != 0 || out_surf != 0) {
 			/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success.
-			 * Stock divergence SD-17: stock SET_LUT programs client LUTs. */
+			 * Stock divergence SD-1963b: stock SET_LUT programs client LUTs. */
 			rc = -ENODEV;
 		} else {
 			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
@@ -14759,7 +14759,7 @@ static void kms_lut_fill_end(struct nv_rs_kms_device *dev, struct nv_rs_kms_memo
 
 /*
  * CPU-maps a LUT for one fill and returns with mem->bar1_lock held; kms_lut_fill_end undoes both.  Vidmem
- * is mapped afresh each time (stock divergence SD-17), so a BAR1 revocation between fills costs nothing.
+ * is mapped afresh each time (stock divergence SD-1963b), so a BAR1 revocation between fills costs nothing.
  *
  * Lock order: commit_lock (nv_rs_kms_open_lock at init) -> the RM locks, inside nv_rs_modeset_bar1_map and
  * _unmap; separately commit_lock -> nv_rs_kms_lock -> bar1_lock.  Neither of the last two may be held across
@@ -14820,7 +14820,7 @@ static u64 kms_lut_entry(u64 r, u64 g, u64 b)
 
 /* Entry `i` of the NV_RS_KMS_LUT_SIZE the hardware ramp has, from a DRM LUT of `len` entries.  The DRM
  * documentation has drivers publish the largest size and resample smaller LUTs; stock 580 refuses them
- * (stock divergence SD-17). */
+ * (stock divergence SD-1963b). */
 static struct drm_color_lut kms_lut_sample(const struct drm_color_lut *lut, u32 len, u32 i)
 {
 	u32 pos = i * (len - 1U), k = pos / (NV_RS_KMS_LUT_SIZE - 1U), rem = pos % (NV_RS_KMS_LUT_SIZE - 1U);
@@ -14931,7 +14931,7 @@ static const s32 kms_identity_csc[12] = {
  * - C37E: no header, both as UNORM14 (EvoFillLUTSurfaceC3 / ColorToLUTEntry, GammaToEvo), base[1024]
  *   left 0, output[1024] repeating output[1023].
  * A NULL LUT selects the default (C57E+) or no LUT (C37E), as stock's input.end == 0 /
- * output.enabled == FALSE do.  Stock divergence SD-17: no LUT notifier wait; the next buffer is
+ * output.enabled == FALSE do.  Stock divergence SD-1963b: no LUT notifier wait; the next buffer is
  * never the one scanned out or armed as long as commits on a head go out one per vblank, which
  * async flips do not keep.
  * The filled buffer is hs->lut_next; hs->lut_slot and lut_next publish only after the commit
@@ -15003,7 +15003,7 @@ static void kms_set_head_color(struct nv_rs_kms_device *dev, struct nv_rs_kms_he
 
 /* Wait until Core and this head's Window channel have retired the previous update, so a
  * reused LUT buffer is not rewritten while it is still scanned.  Stock waits on the LUT
- * notifier (nvEvoSetLut, nvkms-evo.c:8574-8581); SD-17 skips that notifier. */
+ * notifier (nvEvoSetLut, nvkms-evo.c:8574-8581); SD-1963b skips that notifier. */
 static bool kms_head_lut_retired(struct nv_rs_kms_device *dev, u32 head)
 {
 	void __iomem *win_ctrl;

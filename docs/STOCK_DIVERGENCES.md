@@ -2579,7 +2579,7 @@ Existing entries keep their original numbers.
   `kms_restore_disp_instmem`).
 - **Status:** open.
 
-### SD-16: no WINIM channels, and windows not owned before a head is used
+### SD-1963: no WINIM channels, and windows not owned before a head is used
 - **Stock:** 580/620 `nvRMSetupEvoChannels` allocates every window immediate channel (C57B) next to each window
   channel, and `EvoInitWindowMappingC3` assigns windows to heads (`win >> 1`) at init.
 - **nvdriver:** allocates window channels only, and gives a window an owner when its head is first modeset (in a
@@ -2594,7 +2594,7 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_init_rm_display_session`, `kms_hw_commit_head`).
 - **Status:** open.
 
-### SD-17: colour pipeline: no dither, wider format bounds, no LUT notifier wait, NVKMS SET_LUT refused, LUTs and CTM adjusted
+### SD-1963b: colour pipeline: no dither, wider format bounds, no LUT notifier wait, NVKMS SET_LUT refused, LUTs and CTM adjusted
 - **Stock:** sets `HEAD_SET_DITHER_CONTROL` (`EvoSetDitherC3`, 580.178.04 `nvkms-evo3.c:6847-6909`) and the core
   window format usage bounds (`SetFormatUsageBoundsOneWindow3`, `:2567-2635`). Read back from the display's register
   copy of the core state on a TU104 with one DP monitor under stock 620.73.04: dither 0x221 (on, to 10 bits, dynamic
@@ -2612,7 +2612,7 @@ Existing entries keep their original numbers.
   (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels not
   idle, no room in the core's ring) the flip or modeset goes out with the head's previous colours and the next flip
   from video memory tries the LUT again; a flip from system memory cannot, because it is not interlocked with the core
-  (SD-68). When the core's ring has no room for a modeset or a cursor change of the same commit either, the commit
+  (SD-1963c). When the core's ring has no room for a modeset or a cursor change of the same commit either, the commit
   returns `-EBUSY` without a flip.
   A DRM LUT with fewer than 1024 entries is resampled (580 `color_mgmt_config_copy_lut` refuses it with `-EINVAL`;
   620.85.02 reads 1024 entries without checking). A `CTM` value outside the window's coefficient (4.0 on C37E, 16.0 on
@@ -2634,7 +2634,7 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_set_head_color`, `kms_lut_fill_begin`, format usage bounds, `nv_rs_modeset_set_lut`).
 - **Status:** open.
 
-### SD-68: a framebuffer in system memory is flipped, not refused
+### SD-1963c: a framebuffer in system memory is flipped, not refused
 - **Stock:** on a GPU with video memory, nvidia-drm does not register a framebuffer in system memory with NVKMS
   (620.85.02 `nvidia-drm-fb.c:167-238`) and fails a commit that shows it with `-EINVAL`
   (`nvidia-drm-crtc.c:1241-1244`). NVKMS refuses such a surface from its own clients too (580.178.04
