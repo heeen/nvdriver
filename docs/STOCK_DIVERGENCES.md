@@ -1483,8 +1483,8 @@ Existing entries keep their original numbers.
   same way once CUDA has mapped it again, whatever its size, so a large object can hold up its program and every driver
   call for longer. On GV100 and on Ampere and later, where nobody can tell that a program works, it stays in system
   memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back, but
-  only to its old place. No memory returns after a failed try or after it got a user other than its mappings in one GPU VA
-  space. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
+  only to its old place. No memory returns after a failed copy or after it got a user other than its mappings in one GPU
+  VA space; one whose page table entries could not be written is tried again. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
   64 objects. Only what the free memory lacks moves, and nothing when all that can move is not enough. A copy holds up
   every driver call: 0.4 s for a block of 4.35 GiB, 0.6 s for its return. The system pages for it take another 0.8 s,
   got before the copy while others can make most driver calls (the DMA mapping of the pages holds up those that need
@@ -1507,8 +1507,9 @@ Existing entries keep their original numbers.
   Memory that a memory mapper (class `0xfe`, sparse Vulkan resources) has mapped stays where it is until it is freed,
   already with `gtt_evict=1`: nothing records those page table entries.
   `nv_rs_p2p_get_pages` and the raw BAR1 export are refused already with `gtt_evict=1`, since nothing would keep their
-  memory in place. `/proc/driver/nvidia/gpus/<address>/memory`, which stock does not have, shows the free memory and,
-  apart from it, the memory of idle processes other than the reader's that could move (`Movable`), by the
+  memory in place. A dma-buf export keeps its memory in place; one of memory that is away fails with
+  `NV_ERR_NOT_SUPPORTED` until it has returned.
+  `/proc/driver/nvidia/gpus/<address>/memory`, which stock does not have, shows the free memory and, apart from it, the memory of idle processes other than the reader's that could move (`Movable`), by the
   last sample. It is `unknown` while
   the UVM lock is busy, the copy engine is not ready or kernel memory is short. It is a sum: a request above
   `MoveMaxRequest` moves nothing. The lines `Stays...` show the rest of the programs' video memory by the reason why it
@@ -1538,7 +1539,9 @@ Existing entries keep their original numbers.
   moved for a second one, with a color image, a texture, a render target and 32-bit float depth buffers, and all came
   back after use, all data correct. llama.cpp with an 8B model (one block of 4.35 GiB): it left for a CUDA program and
   came back, and it started beside an idle one with 5 GiB, of which 6 blocks of 512 MiB left. Same answers, 75 tokens
-  per second; 2.7 from system memory. Games and the desktop were not tried.
+  per second; 2.7 from system memory. While an NVMe drive read into a block through a dma-buf (2026-12-27), a program
+  without GPU work and so idle, 4 other blocks moved and that one stayed; after the export had ended it moved too. Games
+  and the desktop were not tried.
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
 

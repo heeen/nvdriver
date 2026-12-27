@@ -25216,7 +25216,7 @@ mod pr10_tests {
     #[test]
     fn memory_that_the_rm_api_mapped_stays_when_a_mapping_cannot_be_written_again() {
         type Change = fn(&mut GpuClasses<64>, &memory::Object, DmaMapRecord);
-        let cases: [(&str, bool, Change); 6] = [
+        let cases: [(&str, bool, Change); 8] = [
             ("nothing else", true, |_, _, _| {}),
             ("not known how", false, |c, _, rec| {
                 c.record_dma_map(DmaMapRecord { made: None, ..rec })
@@ -25235,6 +25235,32 @@ mod pr10_tests {
             ("an export", false, |c, source, _| {
                 assert!(c.memory.pin_export(source.gpu, source.backing));
             }),
+            (
+                "an export beside a map of no bytes",
+                false,
+                |c, source, rec| {
+                    assert!(c.memory.pin_export(source.gpu, source.backing));
+                    let (cl, va) = (source.client, 0x80_0000);
+                    c.memory
+                        .record_dma_va_transactional(
+                            cl, 0, rec.dma, rec.memory, va, 0x1000, 0, true, None,
+                        )
+                        .unwrap();
+                },
+            ),
+            (
+                "an export beside a map of no bytes into it",
+                false,
+                |c, source, rec| {
+                    assert!(c.memory.pin_export(source.gpu, source.backing));
+                    let (cl, va) = (source.client, 0x80_0000);
+                    c.memory
+                        .record_dma_va_transactional(
+                            cl, 0, rec.memory, 0x5ff0, va, 0x1000, 0, true, None,
+                        )
+                        .unwrap();
+                },
+            ),
             ("a UVM mapping", false, |c, source, _| {
                 c.memory.pin_object(source.client, source.handle).unwrap();
             }),
@@ -25325,6 +25351,34 @@ mod pr10_tests {
                 back
             );
         }
+    }
+
+    #[test]
+    fn a_map_does_not_bring_memory_back_past_a_mapping_that_is_not_counted() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+        let gpu = source.gpu;
+        let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+        let classes = &mut node.classes;
+        let rec = rm_map(classes, &source, (0x5001, 0x20_0000), SPACE);
+        let mut pins = crate::rmapi::slab::DynVec::new();
+        let moved = classes
+            .move_mapped(&mut os, &mut eng, gpu, &mut pins, &|_, _| Ok(0))
+            .unwrap()
+            .unwrap();
+        classes.finish_mapped(&mut os, &mut eng, &moved);
+        // A map of no bytes of other memory at the same address ends the count of this mapping, not its entries.
+        let (cl, other) = (source.client, 0x5ff0);
+        classes
+            .memory
+            .record_dma_va_transactional(cl, 0, rec.dma, other, rec.va, 0x1000, 0, true, None)
+            .unwrap();
+        let host = classes.memory.find(cl, source.handle).unwrap();
+        eng.scrub_done = Some(u32::MAX >> 1);
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        assert_eq!(
+            classes.promote_before_map(&mut os, &mut eng, host, heap),
+            None
+        );
     }
 
     /// `source` in system memory with one UVM mapping: its pin.

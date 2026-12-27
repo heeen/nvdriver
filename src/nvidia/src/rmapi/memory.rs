@@ -2031,11 +2031,15 @@ pub(super) fn placed_like(old: Backing, grant: Video) -> Option<Backing> {
     })
 }
 
+/// The mappings of a memory object: the pins of UVM's, and how many the RM API made.
+pub type MapUsers<'a> = (&'a [u32], u32);
+
 /// Why a program's video memory stays where it is. The number is its place in [`StayBytes`]; 0 there is what can move.
 #[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stay {
     /// The request named a place, a protection, a display use, or contiguous memory; or it was made without `gtt_evict`.
+    /// Or a memory mapper has mapped it.
     Requested = 1,
     /// Compressed.
     PageKind,
@@ -5146,7 +5150,7 @@ impl<A: RmAlloc> Table<A> {
         next: &mut usize,
         gpu: u32,
         pins: &mut DynVec<u32, A>,
-        exclude: impl Fn(&Object, &[u32]) -> Option<Stay>,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<(Object, Backing)>, NvStatus> {
         if self.dma_refs_disabled || self.video_held(gpu) {
             return Ok(None);
@@ -5165,8 +5169,9 @@ impl<A: RmAlloc> Table<A> {
                 backing: target,
                 ..source
             };
+            let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
             if self.mapped_one_way(slot, gpu, source.backing, pins.as_slice())
-                && exclude(&returned, pins.as_slice()).is_none()
+                && exclude(&returned, (pins.as_slice(), rm_maps)).is_none()
             {
                 return Ok(Some((source, target)));
             }
@@ -5295,7 +5300,7 @@ impl<A: RmAlloc> Table<A> {
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
-        exclude: impl Fn(&Object, &[u32]) -> Option<Stay>,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
         out: &mut StayBytes,
     ) -> Result<(), NvStatus> {
         *out = [0; Stay::COUNT + 1];
@@ -5323,7 +5328,7 @@ impl<A: RmAlloc> Table<A> {
         engine: &dyn super::channel::Engine,
         gpu: u32,
         pins: &mut DynVec<u32, A>,
-        exclude: impl Fn(&Object, &[u32]) -> Option<Stay>,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<Object>, NvStatus> {
         let victim = self.oldest_video(engine, gpu, Some(&mut *pins), exclude)?;
         pins.clear();
@@ -5388,7 +5393,7 @@ impl<A: RmAlloc> Table<A> {
         engine: &dyn super::channel::Engine,
         gpu: u32,
         pins: Option<&mut DynVec<u32, A>>,
-        exclude: impl Fn(&Object, &[u32]) -> Option<Stay>,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<Object>, NvStatus> {
         let mut oldest = None;
         self.each_victim(engine, gpu, pins, false, exclude, |obj, stamp, _| {
@@ -5408,7 +5413,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         mut pins: Option<&mut DynVec<u32, A>>,
         all: bool,
-        exclude: impl Fn(&Object, &[u32]) -> Option<Stay>,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
         mut take: impl FnMut(&Object, u64, Option<Stay>) -> u64,
     ) -> Result<(), NvStatus> {
         if self.video_use.is_empty() || self.video_held(gpu) || self.dma_refs_disabled {
@@ -5488,7 +5493,7 @@ impl<A: RmAlloc> Table<A> {
         obj: &Object,
         spans: &[Extent],
         pins: Option<&mut DynVec<u32, A>>,
-        exclude: &impl Fn(&Object, &[u32]) -> Option<Stay>,
+        exclude: &impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<Stay>, NvStatus> {
         let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
         let Backing::Video {
@@ -5557,7 +5562,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut why = None;
         self.any_piece(obj, |piece| {
-            why = exclude(piece, held);
+            why = exclude(piece, (held, rm_maps));
             why.is_some()
         });
         Ok(why)
@@ -11125,10 +11130,15 @@ mod tests {
     fn mapped_victim(table: &mut Table) -> Option<(Object, std::vec::Vec<u32>)> {
         let mut pins = DynVec::new();
         table
-            .select_mapped_victim(&crate::rmapi::channel::NoEngine, 7, &mut pins, |_, held| {
-                assert!(!held.is_empty());
-                None
-            })
+            .select_mapped_victim(
+                &crate::rmapi::channel::NoEngine,
+                7,
+                &mut pins,
+                |_, (held, _)| {
+                    assert!(!held.is_empty());
+                    None
+                },
+            )
             .unwrap()
             .map(|victim| (victim, pins.as_slice().to_vec()))
     }

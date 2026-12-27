@@ -8068,7 +8068,7 @@ fn stays<const N: usize, A: RmAlloc>(
     dma_maps: &Slab<DmaMapRecord, 0, A>,
     locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
     source: &memory::Object,
-    pins: &[u32],
+    (pins, rm_maps): memory::MapUsers<'_>,
 ) -> Option<Stay> {
     if engine.is_some_and(|engine| engine.hardware_pinned(source)) {
         return Some(Stay::Driver);
@@ -8093,6 +8093,11 @@ fn stays<const N: usize, A: RmAlloc>(
     };
     if held_elsewhere(others, source) {
         return Some(Stay::Driver);
+    }
+    // A mapping without a record, such as one of no bytes, has no export pin: the pin of a dma-buf would pass for it.
+    let recorded = dma_maps.iter().flatten().filter(|rec| rec.maps(source));
+    if recorded.count() != rm_maps as usize {
+        return Some(Stay::Mapping);
     }
     match space_of_mappings(dma_maps, locate, source, pins) {
         Ok(space) => (start_owed(space) || shared(space)).then_some(Stay::SpaceShared),
@@ -8893,6 +8898,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let Backing::System { pages, .. } = source.backing else {
             return None;
         };
+        // The table's count can miss a mapping: a map of no bytes at its address takes its place there.
+        if self.dma_maps_of(&source).next().is_some() {
+            return None;
+        }
         self.ready_to_copy(os, engine, source.gpu).ok()?;
         if !channel::collect_ended_scrubs(&mut self.memory, engine, source.gpu) {
             return None;
