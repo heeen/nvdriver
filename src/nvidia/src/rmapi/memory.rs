@@ -5350,8 +5350,24 @@ impl<A: RmAlloc> Table<A> {
         if rm_maps == 0 || !pins.is_empty() {
             return rm_maps == 0 && !pins.is_empty();
         }
-        let holds = |&&(g, b): &&(u32, Backing)| backing_shares_resource(g, b, gpu, backing);
-        self.export_pins.iter().flatten().filter(holds).count() == rm_maps as usize
+        let holds = |&(g, b): &(u32, Backing)| backing_shares_resource(g, b, gpu, backing);
+        let count = match backing_index_key(gpu, backing) {
+            Some((k0, k1)) if self.export_pin_index.is_active() => {
+                let mut count = 0;
+                self.export_pin_index.find(k0, k1, |slot| {
+                    count += usize::from(self.export_pins[slot].as_ref().is_some_and(holds));
+                    false
+                });
+                count
+            }
+            _ => self
+                .export_pins
+                .iter()
+                .flatten()
+                .filter(|pin| holds(pin))
+                .count(),
+        };
+        count == rm_maps as usize
     }
 
     /// Whether `test` holds for any object, with its slot, that has the memory of `source`.

@@ -25311,6 +25311,102 @@ mod pr10_tests {
     }
 
     #[test]
+    fn the_index_and_the_scan_find_the_same_mappings() {
+        let (mut node, _, _, source, _) = eviction_fixture(ga106(0, 0x1073));
+        let classes = &mut node.classes;
+        let object = |client, handle| memory::Object {
+            client,
+            handle,
+            ..source
+        };
+        let (own, twice) = (source.handle, source.handle + 1);
+        let other = object(source.client + 1, own);
+        rm_map(classes, &source, (0x5001, 0x20_0000), SPACE);
+        rm_map(
+            classes,
+            &object(source.client, twice),
+            (0x5001, 0x40_0000),
+            SPACE,
+        );
+        rm_map(
+            classes,
+            &object(source.client, twice),
+            (0x5002, 0x60_0000),
+            SPACE + 1,
+        );
+        rm_map(classes, &other, (0x5003, 0x80_0000), SPACE + 2);
+        let gone = rm_map(classes, &source, (0x5001, 0xa0_0000), SPACE);
+        assert!(classes.demote_dma_map_pending(&gone, gone.size, true));
+        for (object, expected) in [
+            (source, (1, Some(SPACE))),
+            (object(source.client, twice), (2, None)),
+            (other, (1, Some(SPACE + 2))),
+            (object(source.client, own + 2), (0, None)),
+            (object(0, 0), (1, None)),
+        ] {
+            assert_eq!(classes.mappings_by_index_and_scan(&object), [expected; 2]);
+        }
+    }
+
+    /// How long the choice of what moves takes beside `count` mapped blocks of a program in use.
+    #[test]
+    #[ignore = "timing"]
+    fn time_of_the_choice_by_number_of_mapped_blocks() {
+        for count in [250u32, 500, 1000, 2000, 4000] {
+            let (mut node, _, eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+            let (classes, gpu) = (&mut node.classes, source.gpu);
+            rm_map(classes, &source, (0x5001, 0x20_0000), SPACE);
+            for i in 0..count {
+                let Backing::Video {
+                    bytes,
+                    page,
+                    pte_kind,
+                    ..
+                } = source.backing
+                else {
+                    panic!("the fixture is in video memory")
+                };
+                let block = memory::Object {
+                    handle: 0x10_0000 + i,
+                    backing: Backing::Video {
+                        offset: 0x1_0000_0000 + u64::from(i) * bytes,
+                        bytes,
+                        page,
+                        pte_kind,
+                        scatter_id: 0,
+                    },
+                    ..source
+                };
+                classes.memory.insert(block).unwrap();
+                let mut params = [0u8; memory::PARAMS];
+                params[..4].copy_from_slice(&1u32.to_le_bytes());
+                classes
+                    .memory
+                    .track_video(block.client, block.handle, &params, true);
+                let at = (0x20_0000 + i, 0x1000_0000 + u64::from(i) * bytes);
+                rm_map(classes, &block, at, SPACE);
+            }
+            let idle = |object: &memory::Object, _: &[u32]| {
+                (object.handle == source.handle)
+                    .then_some(0)
+                    .ok_or(memory::Stay::InUse)
+            };
+            let mut out = [0; memory::Stay::COUNT + 1];
+            let start = std::time::Instant::now();
+            classes.video_by_stay(&eng, gpu, &idle, &mut out).unwrap();
+            let report = start.elapsed();
+            let next = classes.next_to_move(&eng, gpu, &idle);
+            std::println!(
+                "{count}: report {report:?}, choice {:?}",
+                start.elapsed() - report
+            );
+            assert_eq!((out[0], next), (source.size, Ok(Some(source.size))));
+            let all = u64::from(count) * source.size;
+            assert_eq!(out[memory::Stay::InUse as usize], all);
+        }
+    }
+
+    #[test]
     fn memory_that_the_rm_api_mapped_moves_with_all_its_mappings_and_returns() {
         for undo in [false, true] {
             let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));

@@ -8036,10 +8036,45 @@ impl DmaMapRecord {
     }
 }
 
+/// `GpuClasses::dma_maps` with its index by `(client, resolved_mem)`.
+type DmaMaps<'a, A> = (&'a Slab<DmaMapRecord, 0, A>, &'a HandleIndex<A>);
+
+/// The number of mappings that the RM API made of `source`, and their space when all are [`DmaMapRecord::rewritable`] in
+/// one. Asked for every object of the table under the driver's lock: no scan of all records.
+fn maps_and_space<A: RmAlloc>(
+    (dma_maps, by_memory): DmaMaps<'_, A>,
+    source: &memory::Object,
+) -> (usize, Option<u64>) {
+    let (mut count, mut space) = (0, None);
+    let mut add = |rec: &DmaMapRecord| {
+        if rec.maps(source) {
+            let here = rec.rewritable().then_some(rec.space_id);
+            space = if count == 0 || space == here {
+                here
+            } else {
+                None
+            };
+            count += 1;
+        }
+    };
+    // Handle 0 is not in the index.
+    if by_memory.is_active() && source.handle != 0 {
+        by_memory.find(source.client, source.handle, |slot| {
+            if let Some(rec) = &dma_maps[slot] {
+                add(rec);
+            }
+            false
+        });
+    } else {
+        dma_maps.iter().flatten().for_each(add);
+    }
+    (count, space)
+}
+
 /// The RM VA space with all mappings of `source`, or `None` to leave the memory. `locate` judges the program, and knows
 /// the space of UVM's mappings, `pins`. Without `pins` the RM API made the mappings, and `dma_maps` tells the space.
 fn space_of_mappings<A: RmAlloc>(
-    dma_maps: &Slab<DmaMapRecord, 0, A>,
+    dma_maps: DmaMaps<'_, A>,
     locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
     source: &memory::Object,
     pins: &[u32],
@@ -8047,12 +8082,7 @@ fn space_of_mappings<A: RmAlloc>(
     if !pins.is_empty() {
         return locate(source, pins);
     }
-    let mut maps = dma_maps.iter().flatten().filter(|rec| rec.maps(source));
-    let first = maps.next().filter(|rec| rec.rewritable());
-    let space = first
-        .map(|rec| rec.space_id)
-        .filter(|&space| maps.all(|rec| rec.rewritable() && rec.space_id == space))
-        .ok_or(Stay::Mapping)?;
+    let space = maps_and_space(dma_maps, source).1.ok_or(Stay::Mapping)?;
     locate(source, pins).map(|_| space)
 }
 
@@ -8065,7 +8095,7 @@ fn stays<const N: usize, A: RmAlloc>(
     ),
     stopped: &Slab<(u32, u64, u32), 0, A>,
     (entries, spaces): (&Slab<Entry, N, A>, &Slab<SpaceEntry, 0, A>),
-    dma_maps: &Slab<DmaMapRecord, 0, A>,
+    dma_maps: DmaMaps<'_, A>,
     locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, Stay>,
     source: &memory::Object,
     (pins, rm_maps): memory::MapUsers<'_>,
@@ -8095,8 +8125,7 @@ fn stays<const N: usize, A: RmAlloc>(
         return Some(Stay::Driver);
     }
     // A mapping without a record, such as one of no bytes, has no export pin: the pin of a dma-buf would pass for it.
-    let recorded = dma_maps.iter().flatten().filter(|rec| rec.maps(source));
-    if recorded.count() != rm_maps as usize {
+    if maps_and_space(dma_maps, source).0 != rm_maps as usize {
         return Some(Stay::Mapping);
     }
     match space_of_mappings(dma_maps, locate, source, pins) {
@@ -8567,7 +8596,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     (Some(engine), &others),
                     &self.stopped_spaces,
                     (&self.entries, &self.spaces),
-                    &self.dma_maps,
+                    (&self.dma_maps, &self.dma_maps_by_resolved),
                     locate,
                     source,
                     pins,
@@ -8596,7 +8625,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         };
         let (Backing::Video { pte_kind, .. }, Ok(space)) = (
             source.backing,
-            space_of_mappings(&self.dma_maps, locate, &source, pins.as_slice()),
+            space_of_mappings(
+                (&self.dma_maps, &self.dma_maps_by_resolved),
+                locate,
+                &source,
+                pins.as_slice(),
+            ),
         ) else {
             return Err(status::INVALID_STATE);
         };
@@ -8655,7 +8689,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         (None, &others),
                         &self.stopped_spaces,
                         (&self.entries, &self.spaces),
-                        &self.dma_maps,
+                        (&self.dma_maps, &self.dma_maps_by_resolved),
                         locate,
                         source,
                         pins,
@@ -8678,8 +8712,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 let Backing::System { pages, .. } = source.backing else {
                     return Err(status::INVALID_STATE);
                 };
-                let space = space_of_mappings(&self.dma_maps, locate, &source, pins.as_slice())
-                    .map_err(|_| status::INVALID_STATE)?;
+                let space = space_of_mappings(
+                    (&self.dma_maps, &self.dma_maps_by_resolved),
+                    locate,
+                    &source,
+                    pins.as_slice(),
+                )
+                .map_err(|_| status::INVALID_STATE)?;
                 let dma = memory::System::migration_dma::<A>(os, gpu, pages, source.size)?;
                 Ok((slot, space, dma))
             });
@@ -8766,7 +8805,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     (Some(engine), &others),
                     &self.stopped_spaces,
                     (&self.entries, &self.spaces),
-                    &self.dma_maps,
+                    (&self.dma_maps, &self.dma_maps_by_resolved),
                     locate,
                     source,
                     pins,
@@ -8895,6 +8934,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         result
+    }
+
+    /// [`maps_and_space`] of `object` through the index, which must be in use, and by scan.
+    #[cfg(test)]
+    pub(crate) fn mappings_by_index_and_scan(
+        &self,
+        object: &memory::Object,
+    ) -> [(usize, Option<u64>); 2] {
+        assert!(self.dma_maps_by_resolved.is_active());
+        [&self.dma_maps_by_resolved, &HandleIndex::new()]
+            .map(|index| maps_and_space((&self.dma_maps, index), object))
     }
 
     /// The mappings that the RM API made of `object`.
