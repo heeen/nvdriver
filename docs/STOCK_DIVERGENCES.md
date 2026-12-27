@@ -1872,7 +1872,7 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_get_pid`, `nv_rs_rmapi_os_put_pid`, `nv_rs_rmapi_os_pid_ns_nr`).
 - **Status:** open.
 
-### SD-13: GSP logs go to a host mirror, not to the kernel log
+### SD-1934: GSP logs go to a host mirror, not to the kernel log
 - **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
 - **nvdriver:** copies the raw rings at the same points, and once more at teardown, into a fixed 128-ring host mirror,
   read out by tools; nothing at frame rate reaches dmesg. The mirrors stay readable through debugfs after GSP-RM

@@ -126,7 +126,7 @@ def capture(path):
 META_LO, META_HI = 0x5c0_0000, 0x680_0000
 MAX_ARGS = 20  # LIBOS_LOG_MAX_ARGS
 RECORD_MAX_QWORDS = MAX_ARGS + 2
-# Ring sizes GSP-RM writes itself, served when there is no host mirror (SD-13). A mirror is 128 rings long.
+# Ring sizes GSP-RM writes itself, served when there is no host mirror (SD-1934). A mirror is 128 rings long.
 LIVE_RING_BYTES = (0x1_0000, 0x1000)
 
 
