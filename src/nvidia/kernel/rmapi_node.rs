@@ -16148,21 +16148,23 @@ unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: (u32, u64
             if moves > 0 && missing <= 1 {
                 break;
             }
-            let device = generation();
+            let Some(device) = generation() else {
+                break;
+            };
             nv_rs_rmapi_node_unlock();
             let pages = MovePages::get(&mut KernelOs, short.gpu, size);
             nv_rs_rmapi_node_lock();
             let Ok(pages) = pages else {
                 break;
             };
-            if generation() != device {
+            let (bytes, left) = if generation() == Some(device) {
+                swap_move_pages(Some(pages));
+                let bytes = with_uvm_lock(|| crate::uvm_node::evict_mapped_one(short));
+                (bytes, swap_move_pages(None))
+            } else {
                 // The pages have DMA addresses of a device that is gone.
-                pages.free(&mut KernelOs);
-                break;
-            }
-            swap_move_pages(Some(pages));
-            let bytes = with_uvm_lock(|| crate::uvm_node::evict_mapped_one(short));
-            let left = swap_move_pages(None);
+                (None, Some(pages))
+            };
             let unused = left.is_some();
             if let Some(left) = left {
                 nv_rs_rmapi_node_unlock();
@@ -16170,7 +16172,7 @@ unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: (u32, u64
                 nv_rs_rmapi_node_lock();
             }
             let Some(bytes) = bytes else {
-                // Memory of another size may be the oldest by now: once more, with pages for that.
+                // The GPU is another one, or memory of another size the oldest by now: once more, with pages for that.
                 if mem::take(&mut again) && unused {
                     continue;
                 }

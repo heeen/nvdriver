@@ -1485,10 +1485,12 @@ Existing entries keep their original numbers.
   memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back, but
   only to its old place. No memory returns after a failed copy or after it got a user other than its mappings in one GPU
   VA space; one whose page table entries could not be written is tried again. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
-  64 objects. Only what the free memory lacks moves, and nothing when all that can move is not enough. A copy holds up
+  64 objects. Only what the free memory lacks moves, also when others take what became free meanwhile, and nothing when
+  all that can move is not enough. A copy holds up
   every driver call: 0.4 s for a block of 4.35 GiB, 0.6 s for its return. The system pages for it take another 0.8 s,
   got before the copy while others can make most driver calls (the DMA mapping of the pages holds up those that need
-  system memory); what moves is chosen again after that. Memory in several pieces moves too, one copy for each. If it
+  system memory); what moves is chosen again after that. If that has another size, or the GPU was removed and probed
+  again meanwhile, the pages are freed and got again, once. Memory in several pieces moves too, one copy for each. If it
   moved while nothing mapped it, only one free range at the place of its first piece takes it back. A request that could not use system memory
   instead moves nothing. libcuda's own buffers stay:
   those with a handle up to the client's highest when it ended its context creation
@@ -1511,9 +1513,10 @@ Existing entries keep their original numbers.
   `NV_ERR_NOT_SUPPORTED` until it has returned.
   `/proc/driver/nvidia/gpus/<address>/memory`, which stock does not have, shows the free memory and, apart from it, the memory of idle processes other than the reader's that could move (`Movable`), by the
   last sample. It is `unknown` while
-  the UVM lock is busy, the copy engine is not ready or kernel memory is short. It is a sum: a request above
+  the UVM lock is busy, the copy engine is not ready, freed memory could not be zeroed or kernel memory is short; until
+  the module is loaded again if a record of a mapping found no kernel memory. It is a sum: a request above
   `MoveMaxRequest` moves nothing. The lines `Stays...` show the rest of the programs' video memory by the reason why it
-  stays (`Stay` in `rmapi/memory.rs`). A smaller one moves whole objects, at most 64, until it is covered, so the last one
+  stays (`Stay` in `rmapi/memory.rs`), each memory once, however many handles it has. A smaller one moves whole objects, at most 64, until it is covered, so the last one
   can take the total above the request. Memory that nothing has mapped is not in it. GPUs without GSP firmware show `# unavailable`.
   `HEAP_FREE`, and so `cuMemGetInfo`, does not count movable memory.
 - **Why**: more than one program can use more video memory than the card has, as on Windows.
