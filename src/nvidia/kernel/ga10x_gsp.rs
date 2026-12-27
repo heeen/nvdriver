@@ -211,7 +211,7 @@ const LOGS_580: [&[u8]; 3] = [b"LOGINIT", b"LOGINTR", b"LOGRM"];
 /// Host copy of each LibOS log ring, as many GSP rings long: one 64 KiB LOGRM ring holds about one modeset
 /// burst, so the records are copied out at stock's `kgspDumpGspLogs` points (the RPC wait loop, event drains).
 /// shortcut: fixed 128 rings (8 MiB per ring), make it a module parameter if that proves too small or large.
-/// Stock divergence SD-13 (stock decodes into the RM log).
+/// Stock divergence SD-1934 (stock decodes into the RM log).
 const LOG_MIRROR_RINGS: u64 = 128;
 const LOG_MIRROR_BYTES: usize = (LOG_MIRROR_RINGS * (fw::LIBOS_LOG_BYTES - 8) + 8) as usize;
 /// Written into mirror slots of qwords GSP-RM overwrote before the copy. Zero is a legal LibOS2 argument, so a
@@ -439,7 +439,7 @@ fn mirror_span(mirror: &mut [u8], ring: Option<&[u8]>, mut j: u64, to: u64) {
 /// First ring qword of a copied span `[from, put)` that GSP-RM cannot have overwritten while it was copied, given
 /// `put_after`, read after the copy: everything below `put_after - cap`, plus one record that may be in flight
 /// (its slots written before `put` moves), may hold a newer record. Stock samples `put` once and does not check
-/// (`libosExtractLogs`); stock divergence SD-13.
+/// (`libosExtractLogs`); stock divergence SD-1934.
 fn log_intact_from(from: u64, put: u64, put_after: u64, cap: u64) -> u64 {
     const RECORD_MAX_QWORDS: u64 = nv_rs_core::gpu::gsp_boot::LIBOS_LOG_MAX_ARGS as u64 + 2;
     from.max(put.min(put_after.saturating_add(RECORD_MAX_QWORDS).saturating_sub(cap)))
@@ -1681,7 +1681,7 @@ impl Ga10xGsp {
     /// Reads `dst.len()` bytes at `off` of the `gsp_logs` debugfs stream: per log ring a 24-byte header (name
     /// NUL-padded to 8 bytes, then the byte size of what follows and the qwords lost before they were copied,
     /// both LE) and the ring: the host mirror when there is one (it outlives GSP-RM teardown), else the live
-    /// ring (no mirror: a GMC profile, or its allocation failed; SD-13). Decoding is left to the host
+    /// ring (no mirror: a GMC profile, or its allocation failed; SD-1934). Decoding is left to the host
     /// (`tools/gsp_log_decode.py`): the format strings live in `gsp_log_*.bin`, which is not shipped. Returns the
     /// bytes copied, 0 past the end.
     ///
@@ -2678,7 +2678,7 @@ impl Ga10xGsp {
             // SAFETY: `pci` is this GPU's live lease for the life of `Ga10xGsp`.
             drop_retained_logs_for_new_boot(unsafe { nv_rs_pci_gpu_id(self.pci) });
             // No host mirrors here (8 MiB per ring, 64 MiB for the eight): debugfs serves the live rings, which
-            // hold only the last ring's worth and go with GSP-RM at teardown (SD-13).
+            // hold only the last ring's worth and go with GSP-RM at teardown (SD-1934).
             // _setupLogBufferBaremetal: a zeroed contiguous buffer whose word 1 holds its own address
             let zero_page = unsafe {
                 core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
