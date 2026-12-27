@@ -11216,6 +11216,32 @@ mod tests {
     }
 
     #[test]
+    fn compressed_memory_stays_mapped_or_not() {
+        for kind in 0..=0x0f {
+            let (mut table, a, b) = tracked_eviction_pair();
+            table.remove(b.client, b.handle).unwrap();
+            let object = table.find_mut(a.client, a.handle).unwrap();
+            let Backing::Video { pte_kind, .. } = &mut object.backing else {
+                panic!("not video memory");
+            };
+            *pte_kind = kind;
+            let moves = kind <= 0x06;
+            let unmapped = table
+                .select_eviction_victim(&crate::rmapi::channel::NoEngine, 7, |_| false)
+                .unwrap();
+            assert_eq!(unmapped.is_some(), moves, "{kind:#x}");
+            table.pin_object(a.client, a.handle).unwrap();
+            assert_eq!(mapped_victim(&mut table).is_some(), moves, "{kind:#x}");
+            let mut bytes = [0; Stay::COUNT + 1];
+            table
+                .video_by_stay(&crate::rmapi::channel::NoEngine, 7, |_, _| None, &mut bytes)
+                .unwrap();
+            let place = if moves { 0 } else { Stay::PageKind as usize };
+            assert_eq!(bytes[place], a.size, "{kind:#x}");
+        }
+    }
+
+    #[test]
     fn a_mapped_victim_with_any_other_user_stays() {
         for case in [
             "export",
