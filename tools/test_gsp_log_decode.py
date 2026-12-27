@@ -61,12 +61,12 @@ class Capture(unittest.TestCase):
             f.flush()
             real, reads = g._read_all, []
 
-            def read_all(stream_file):
+            def read_all(stream_file, data):
                 if change and reads:  # between the two reads
                     with open(f.name, "r+b") as w:
                         w.write(stream(change(qwords), put))
-                reads.append(real(stream_file))
-                return reads[-1]
+                real(stream_file, data)
+                reads.append(data)
 
             with unittest.mock.patch.object(g, "_read_all", read_all):
                 data = g.capture(f.name)
@@ -132,11 +132,11 @@ class CaptureAcrossTeardown(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as f:
             reads = iter((first, second))
 
-            def read_all(_):
+            def read_all(_, data):
                 got = next(reads)
                 if isinstance(got, OSError):
                     raise got
-                return got
+                data += got
 
             err = io.StringIO()
             with unittest.mock.patch.object(g, "_read_all", read_all), contextlib.redirect_stderr(err):
@@ -181,6 +181,29 @@ class CaptureAcrossTeardown(unittest.TestCase):
             got, err = self.capture(first, second)
             self.assertEqual(got, first)
             self.assertIn("LOGRM: gone or replaced", err)
+
+    def test_rings_read_before_a_teardown_are_kept(self):
+        whole = self.stream((b"LOGINIT", ring(8, [SITE, 1])))
+        chunks = [whole, self.stream((b"LOGRM", ring(8, [SITE, 2])))[:40]]
+
+        def read(_):
+            if chunks:
+                return chunks.pop(0)
+            raise OSError(19, "No such device")
+
+        gone = unittest.mock.MagicMock()
+        gone.__enter__.return_value = gone
+        gone.read.side_effect = read
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(g, "open", lambda *a, **k: gone, create=True), \
+                unittest.mock.patch.object(sys, "argv", ["gsp_log_decode.py", "gsp_logs", "--fw", ""]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(g.main(), 1)  # incomplete, and said so
+        self.assertIn("== LOGINIT: 1 records", out.getvalue())
+        self.assertIn("incomplete capture: LOGRM", err.getvalue())
+        gone.read.side_effect = OSError(19, "No such device")  # nothing at all was read
+        with unittest.mock.patch.object(g, "open", lambda *a, **k: gone, create=True), self.assertRaises(OSError):
+            g.capture("gsp_logs")
 
 
 class LibOS3Walk(unittest.TestCase):
