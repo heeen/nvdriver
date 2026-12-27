@@ -448,7 +448,7 @@ mod tests {
             NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
         };
         let done = gmc_event(GSP_RESUME_DONE);
-        // a request that nvdriver cannot carry out: the drain itself fails and the transport stops
+        // a request that nvdriver cannot carry out: with `gsp_strict=1` the drain itself fails and the transport stops
         let refused = gmc_event(EXEC_HS_BINARY);
         // GSP-RM is marked fatal and the drain goes on
         nv_rs_core::profile::select(Some(0));
@@ -461,9 +461,13 @@ mod tests {
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_RM_RPC, &halted[..])],
             [(NVDM_TYPE_RM_RPC, &halted[..]), (NVDM_TYPE_GMCAPI, &done[..])],
         ] {
-            with_test_gmc_pci(&records, |gsp| assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV)));
+            with_test_gmc_pci(&records, |gsp| {
+                gsp.strict = true;
+                assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV));
+            });
             // a deadline that has passed ends a round after one record, with the other one still queued
             with_test_gmc_pci(&records, |gsp| {
+                gsp.strict = true;
                 let first = gsp.resume_done_gmc(0);
                 assert_ne!(first, Ok(true));
                 if first == Ok(false) {
@@ -471,6 +475,10 @@ mod tests {
                 }
             });
         }
+        // without it the refused request is only logged, as in stock, and GSP-RM has resumed
+        with_test_gmc_pci(&[(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])], |gsp| {
+            assert_eq!(gsp.wait_resume_done_gmc(), Ok(()));
+        });
     }
 
     /// #3594 review (randomchaos7800-hub): a GPU that is lost after `GSP_SUSPEND` was sent has not suspended, whatever
