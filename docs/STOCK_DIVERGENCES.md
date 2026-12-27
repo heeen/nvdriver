@@ -2659,7 +2659,7 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
 - **Status:** open.
 
-### SD-58: a head that is set again is turned off first on every output
+### SD-2334: a head that is set again is turned off first on every output
 - **Stock:** a changed head is turned off in an update of its own only if it is incompatible with the new state
   (`IsProposedModeSetStateOneApiHeadIncompatible` and its caller, 620.85.02 `nvkms-modeset.c`): always on DisplayPort,
   and for HDMI FRL, two heads on one output, a changed head or output mapping, DDC partners or too few SORs. A plain

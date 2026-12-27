@@ -7650,7 +7650,7 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 			continue;
 		/* GSP-RM refuses to train the link of a head that is on (0xffff). Stock turns a DisplayPort head off in an
 		 * update of its own first (IsProposedModeSetStateOneApiHeadIncompatible, 620.85.02 nvkms-modeset.c).
-		 * stock divergence SD-58: here this goes for every output. */
+		 * stock divergence SD-2334: here this goes for every output. */
 		if (oh->hw_active || kms_head_needs_quiesce(oh)) {
 			int rc = kms_hw_detach_head_core(dev, h, h == head && audio_returns);
 
