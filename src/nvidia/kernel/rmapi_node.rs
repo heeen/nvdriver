@@ -16138,16 +16138,17 @@ unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: (u32, u64
         MOVING = true;
         let generation =
             || crate::ga10x::get(short.gpu).and_then(|g| crate::gpu_registry::generation_for_pci(g.pci));
+        let mut at_first = None;
+        let mut next = |moves| {
+            with_uvm_lock(|| {
+                crate::uvm_node::with_space_of_pins(short.gpu, |locate| next_to_move(short, (moves, &mut at_first), locate))
+            })
+        };
         let mut again = true;
         while moves < most.0 && freed < most.1 {
-            let next = with_uvm_lock(|| crate::uvm_node::with_space_of_pins(short.gpu, |locate| next_to_move(short, locate)));
-            let Some((missing, size)) = next else {
+            let Some(size) = next(moves) else {
                 break;
             };
-            // Asked again each time: others may have taken what became free while the lock was, or have freed more.
-            if moves > 0 && missing <= 1 {
-                break;
-            }
             let Some(device) = generation() else {
                 break;
             };
@@ -16157,12 +16158,12 @@ unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: (u32, u64
             let Ok(pages) = pages else {
                 break;
             };
-            let (bytes, left) = if generation() == Some(device) {
+            let (bytes, left) = if generation() == Some(device) && next(moves).is_some() {
                 swap_move_pages(Some(pages));
                 let bytes = with_uvm_lock(|| crate::uvm_node::evict_mapped_one(short));
                 (bytes, swap_move_pages(None))
             } else {
-                // The pages have DMA addresses of a device that is gone.
+                // The pages have DMA addresses of a device that is gone, or nothing should move any more.
                 (None, Some(pages))
             };
             let unused = left.is_some();
@@ -16271,13 +16272,15 @@ pub(crate) unsafe fn move_mapped(
 }
 
 /// [`Shortfall::bytes_to_move`](nv_rs_core::rmapi::gpu::Shortfall::bytes_to_move) with the GPU's memory as it is now, and
-/// the size of the memory that [`move_mapped`] would move first.
+/// the size of the memory that [`move_mapped`] would move first. `None`: nothing should move, also after
+/// [`Shortfall::move_next`](nv_rs_core::rmapi::gpu::Shortfall::move_next) with `moves` and `at_first`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn next_to_move(
     short: nv_rs_core::rmapi::gpu::Shortfall,
+    (moves, at_first): (u32, &mut Option<bool>),
     locate: &dyn Fn(&[u32]) -> Option<u64>,
-) -> Option<(u64, u64)> {
+) -> Option<u64> {
     let (node, g) = (unsafe { RMAPI_NODE_PTR.as_mut() }?, crate::ga10x::get(short.gpu)?);
     let heap = crate::gsp_route::heap_info(g, node, short.gpu, true).ok()?;
     crate::ga10x::nv_rs_sample_channels();
@@ -16288,8 +16291,11 @@ pub(crate) unsafe fn next_to_move(
     // Not known while an earlier copy ends: `move_mapped` fails until then.
     let known = node.classes.video_by_stay(engine, short.gpu, &locate, &mut stay).is_ok();
     let missing = short.bytes_to_move(heap.free, known.then_some(stay[0]))?;
-    let size = node.classes.next_to_move(engine, short.gpu, &locate).ok()??;
-    Some((missing, size))
+    // Asked again each time: others may have taken what became free while the lock was, or have freed more.
+    if !nv_rs_core::rmapi::gpu::Shortfall::move_next(missing, heap.largest_free >= short.bytes, moves, at_first) {
+        return None;
+    }
+    node.classes.next_to_move(engine, short.gpu, &locate).ok()?
 }
 
 /// Leaves `pages` for the next [`move_mapped`], or takes back what it left. The caller holds the RM API node's lock.
@@ -16587,6 +16593,9 @@ unsafe fn execute(
         #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);
+            if crate::gsp_route::refuse_uncertain_start(&*node, owner, escape, top, params_slice) {
+                return 0;
+            }
             // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs); the HOST engine
             // event trigger of a pre-GSP GPU is handled there too.
             if crate::ga10x::any_active()

@@ -8125,6 +8125,14 @@ impl Shortfall {
             .is_none_or(|movable| movable >= missing)
             .then_some(missing)
     }
+
+    /// Whether another object should move after `moves` of them, with `missing` from [`Self::bytes_to_move`]. `fits`:
+    /// one free range could take the whole request. `at_first`: whether that was so before any object moved, `None`
+    /// when asked for the first time; the request failed with it then, so it proves nothing.
+    pub fn move_next(missing: u64, fits: bool, moves: u32, at_first: &mut Option<bool>) -> bool {
+        let fitted = *at_first.get_or_insert(fits);
+        (moves == 0 || missing > 1) && (!fits || fitted)
+    }
 }
 
 /// How a request for video memory waits for a scrub.
@@ -8784,6 +8792,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if let Some(slot) = self.stopped_spaces.alloc_slot_in_place() {
             self.stopped_spaces[slot] = Some((moved.source.gpu, moved.space, NEVER_START));
         }
+    }
+
+    /// [`Self::keep_space_stopped`] was called for `space`, or for any on `gpu` when `space` is not known (0).
+    pub fn must_stay_stopped(&self, gpu: u32, space: u64) -> bool {
+        self.stopped_spaces
+            .iter()
+            .flatten()
+            .any(|&(on, stopped, seconds)| {
+                on == gpu && seconds == NEVER_START && (space == 0 || space == stopped)
+            })
     }
 
     /// The channels on `gpu` have ended with its session: none is left to start. What [`Self::keep_space_stopped`] noted

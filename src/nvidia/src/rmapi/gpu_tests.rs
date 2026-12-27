@@ -25173,7 +25173,16 @@ mod pr10_tests {
             .unwrap();
         classes.undo_mapped(&moved, &[]).unwrap();
         assert_eq!(movable_bytes(classes, &eng, gpu, &any), Ok(0), "both held");
+        assert!(!classes.must_stay_stopped(gpu, SPACE));
         classes.keep_space_stopped(&moved);
+        for (on, space, stays) in [
+            (gpu, SPACE, true),
+            (gpu, 0, true),
+            (gpu, SPACE + 1, false),
+            (gpu + 1, SPACE, false),
+        ] {
+            assert_eq!(classes.must_stay_stopped(on, space), stays);
+        }
         let other = memory::Object {
             handle: 0x4999,
             backing: Backing::Video {
@@ -25466,6 +25475,35 @@ mod pr10_tests {
             }
             classes.finish_mapped(&mut os, &mut eng, &moved);
         }
+    }
+
+    #[test]
+    fn no_object_moves_once_others_made_room() {
+        let next = |now: &[(u64, bool, u32)]| {
+            let mut at_first = None;
+            now.iter()
+                .map(|&(missing, fits, moves)| {
+                    Shortfall::move_next(missing, fits, moves, &mut at_first)
+                })
+                .collect::<std::vec::Vec<_>>()
+        };
+        assert_eq!(next(&[(9, false, 0), (9, false, 0)]), [true, true]);
+        assert_eq!(next(&[(9, false, 0), (1, true, 0)]), [true, false], "room");
+        assert_eq!(
+            next(&[(1, false, 0), (1, false, 0)]),
+            [true, true],
+            "pieces"
+        );
+        assert_eq!(
+            next(&[(1, true, 0), (1, true, 0)]),
+            [true, true],
+            "no proof"
+        );
+        assert_eq!(
+            next(&[(9, false, 0), (1, false, 1)]),
+            [true, false],
+            "enough"
+        );
     }
 
     #[test]

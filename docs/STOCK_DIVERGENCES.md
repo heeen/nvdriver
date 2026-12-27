@@ -1485,7 +1485,8 @@ Existing entries keep their original numbers.
   memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back, but
   only to its old place. No memory returns after a failed copy or after it got a user other than its mappings in one GPU
   VA space; one whose page table entries could not be written is tried again. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
-  64 objects. Only what the free memory lacks moves, also when others take what became free meanwhile, and nothing when
+  64 objects. Only what the free memory lacks moves, also when others take what became free meanwhile, nothing more once
+  others have made room, and nothing when
   all that can move is not enough. A copy holds up
   every driver call: 0.4 s for a block of 4.35 GiB, 0.6 s for its return. The system pages for it take another 0.8 s,
   got before the copy while others can make most driver calls (the DMA mapping of the pages holds up those that need
@@ -1502,8 +1503,9 @@ Existing entries keep their original numbers.
   large are the libraries' own buffers. Depth and stencil buffers move with their page kind, compressed memory
   does not. A mapping made while the memory is away keeps it in system memory. If it is not
   certain which copy the entries point to, the channels stay stopped and both copies stay allocated
-  until the module is unloaded, nothing else in the space moves, and UVM maps nothing new in it. The driver does not keep
-  the program itself from starting its channels again. When the
+  until the module is unloaded, nothing else in the space moves, and UVM maps nothing new in it. A control
+  by which a program would start a channel there (`NVA06F`/`NVA06C_CTRL_CMD_GPFIFO_SCHEDULE`,
+  `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`), also a new one, fails with `NV_ERR_INVALID_STATE`. When the
   firmware refuses to start them (kernel log: `could not stop or start the channels of a VA space`), the start is tried
   again after 1, 2, 4 to 64 s and then every 64 s, and their memory does not move meanwhile.
   Memory that a memory mapper (class `0xfe`, sparse Vulkan resources) has mapped stays where it is until it is freed,
@@ -1514,7 +1516,7 @@ Existing entries keep their original numbers.
   `/proc/driver/nvidia/gpus/<address>/memory`, which stock does not have, shows the free memory and, apart from it, the memory of idle processes other than the reader's that could move (`Movable`), by the
   last sample. It is `unknown` while
   the UVM lock is busy, the copy engine is not ready, freed memory could not be zeroed or kernel memory is short; until
-  the module is loaded again if a record of a mapping found no kernel memory. It is a sum: a request above
+  the module is loaded again if the count of an object's mappings found no kernel memory, when the object or a mapping was made. It is a sum: a request above
   `MoveMaxRequest` moves nothing. The lines `Stays...` show the rest of the programs' video memory by the reason why it
   stays (`Stay` in `rmapi/memory.rs`), each memory once, however many handles it has. A smaller one moves whole objects, at most 64, until it is covered, so the last one
   can take the total above the request. Memory that nothing has mapped is not in it. GPUs without GSP firmware show `# unavailable`.
@@ -1527,8 +1529,8 @@ Existing entries keep their original numbers.
   whose memory was moved; short stalls once a second in a program that works again after a pause.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped_one`, `return_mapped`, comment `Stock divergence SD-243`),
   `src/nvidia/kernel/rmapi_node.rs` (`evict_mapped`, `with_mapped_eviction`, `rewrite_rm_mapped`, `nv_rs_rmapi_memory_report`), `src/nvidia/kernel/gsp_route.rs`
-  (`rewrite_dma_maps`), `src/nvidia/src/rmapi/gpu.rs`
-  (`move_mapped`, `return_mapped`, `movable_bytes`), `src/nvidia/src/gpu/channel_idle.rs`,
+  (`rewrite_dma_maps`, `refuse_uncertain_start`), `src/nvidia/kernel/ga10x_objects.rs` (`starts_channel`), `src/nvidia/src/rmapi/gpu.rs`
+  (`move_mapped`, `return_mapped`, `video_by_stay`, `must_stay_stopped`), `src/nvidia/src/gpu/channel_idle.rs`,
   `src/nvidia/src/rmapi/node.rs` (`complete_mem_mapper_dma_map`), `src/nvidia/src/rmapi/memory.rs` (`keep_in_place`).
 - **Status**: Open. Run on an RTX 2080 with 580.178.04 firmware (2026-12-23): two CUDA programs with 11 GiB on the 8 GiB
   card, 15 blocks of 256 MiB moved from the computing one, all data correct, and neither program stands still. A round
