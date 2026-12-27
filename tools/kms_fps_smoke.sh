@@ -9,11 +9,11 @@
 #
 # kmscube renders through a GBM surface with the modifier given here. Without one, NVIDIA GBM places
 # the linear surfaces in PCI memory, which display cannot scan out: the commit fails with EINVAL on
-# stock 620 as well (SD-23 in the scanout-surfaces PR). The default is the NVIDIA block-linear
+# stock 620 as well (SD-1964d in the scanout-surfaces PR). The default is the NVIDIA block-linear
 # modifier KWin uses on Turing; pass "none" to test the linear path.
 #
 # Usage: sh tools/kms_fps_smoke.sh [device] [frames] [min_fps] [modifier|none]
-# frames and min_fps are whole numbers from 1.
+# frames and min_fps are whole numbers from 1 to 999999999.
 # Exit: 0 pass, 1 too slow, kmscube failed, or the run was interrupted, 2 timed out (treat as a stop signal,
 # AGENTS.md §2).
 set -u
@@ -22,7 +22,7 @@ FRAMES=${2:-300}
 MIN_FPS=${3:-30}
 MODIFIER=${4:-0x0300000000606014}
 for n in "$FRAMES" "$MIN_FPS"; do
-    case $n in '' | 0* | *[!0-9]*) echo "FAIL: frames and min_fps must be whole numbers from 1, not '$n'"; exit 1 ;; esac
+    case $n in '' | 0* | *[!0-9]* | ??????????*) echo "FAIL: frames and min_fps must be whole numbers from 1 to 999999999, not '$n'"; exit 1 ;; esac
 done
 # Even at MIN_FPS the run fits with 10 s to spare for EGL start-up.
 LIMIT=$((FRAMES / MIN_FPS + 10))
