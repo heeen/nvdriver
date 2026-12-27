@@ -1,8 +1,12 @@
-//! What GSP-RM needs to save its state for a system sleep and to go on from it, for the 580 GSP ABI.
+//! What GSP-RM needs to save its state for a system sleep and to go on from it, for the 580 GSP ABI and for 615.
 //!
 //! Stock (610.57.04 open sources): `kgspPrepareSuspendResumeData_TU102` makes the save area and its metadata,
 //! `_fbsrInitGsp` tells GSP-RM where they are, `UNLOADING_GUEST_DRIVER` with `bInPMTransition` saves WPR2 there, and the
 //! resume boots with the metadata in place of `GspFwWprMeta` (`kgspSetupGspFmcArgs_GH100`).
+//!
+//! 615.71.09 keeps the save area, `GspFwSRMeta` and `FBSR_INIT`. The request to stop is GMCAPI `GSP_SUSPEND`
+//! ([`suspend_flags`]), the resume arguments are in the new `GSP_ARGUMENTS_CACHED` ([`set_resume_args_gmc`]), and
+//! GSP-RM ends its resume with GMCAPI `GSP_RESUME_DONE` instead of `GSP_INIT_DONE`.
 use crate::le;
 
 pub const SR_META_MAGIC: u64 = 0x8a3b_b9e6_c6c3_9d93;
@@ -10,33 +14,13 @@ pub const SR_META_REVISION: u64 = 2;
 /// `sizeof(GspFwSRMeta)`, the same as `sizeof(GspFwWprMeta)`.
 pub const SR_META_BYTES: usize = 256;
 const SR_META_FLAGS: usize = 0xa0;
+/// `GSP_FW_SR_META_FLAGS_CLOCK_BOOST`, the same bit as in `GspFwWprMeta`: the only one 615 passes on
+/// (`kgspPrepareSuspendResumeData_TU102`).
+pub const SR_META_FLAG_CLOCK_BOOST: u8 = 1;
 
 /// `NV2080_CTRL_CMD_INTERNAL_FBSR_INIT`.
 pub const CMD_FBSR_INIT: u32 = 0x2080_0ac2;
 pub const FBSR_INIT_BYTES: usize = 24;
-
-/// `NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO`.
-pub const CMD_COMPBIT_STORE_INFO: u32 = 0x0080_1306;
-/// Room for its parameters in every release.
-pub const COMPBIT_STORE_MAX_BYTES: usize = 128;
-/// `cbcRegionSize`, which the GMCAPI releases added at the end.
-const COMPBIT_STORE_REGION_SIZE: usize = 80;
-
-/// The parameter size of [`CMD_COMPBIT_STORE_INFO`] in the release in effect: GSP-RM refuses any other.
-pub fn compbit_store_bytes(gmc: bool) -> Option<usize> {
-    use crate::rmapi::{abi::Abi, server};
-    let abi = if gmc { Abi::Gmc } else { Abi::R580 };
-    server::control_info_in(abi, CMD_COMPBIT_STORE_INFO).map(|m| m.param_size as usize)
-}
-
-/// The bytes that stock saves for the store (`memmgrStateLoad`): `cbcRegionSize`, before GMCAPI `Size`.
-pub fn compbit_store_size(params: &[u8]) -> u64 {
-    if params.len() > COMPBIT_STORE_REGION_SIZE {
-        le::u64(params, COMPBIT_STORE_REGION_SIZE)
-    } else {
-        le::u64(params, 0)
-    }
-}
 
 /// `NV2080_CTRL_GPU_SET_POWER_STATE_GPU_LEVEL_3` for a suspend, `_7` for a hibernation.
 const fn level(hibernate: bool) -> u32 {
@@ -96,9 +80,7 @@ pub fn heap_bytes(wpr_meta: &[u8], kernel_end: u64) -> Option<u64> {
 
 /// Writes `GspFwSRMeta`: `radix3` is the table of the save area, `flags` those of `GspFwWprMeta`.
 pub fn write_sr_meta(out: &mut [u8; SR_META_BYTES], radix3: u64, bytes: u64, flags: u8) {
-    for byte in out.iter_mut() {
-        *byte = core::hint::black_box(0); // no `memset` call in the kernel object
-    }
+    le::idx::zero(out);
     le::set::u64(out, 0x00, SR_META_MAGIC);
     le::set::u64(out, 0x08, SR_META_REVISION);
     le::set::u64(out, 0x10, radix3);
@@ -135,25 +117,22 @@ pub fn set_resume_args(rm_args: &mut [u8], hibernate: bool) {
     le::set::array(rm_args, RM_ARGS_SR + 8, [1u8]);
 }
 
-/// The bytes of the arguments that the two functions below may change, from the start of the page.
-pub const RM_ARGS_BYTES: usize = 0x60;
-
-/// [`set_resume_args`] for `GSP_ARGUMENTS_CACHED` of the GMCAPI releases (620.85.02 `kgspPopulateGspRmInitArgs_IMPL`
-/// with `pGspInitArgs`): the PM transition is the only flag, so the stack is not in DMEM as on a normal boot.
-pub fn set_resume_args_gmc(rm_args: &mut [u8], hibernate: bool) {
-    use crate::gpu::gsp_gmc::rm_args as at;
-    le::set::u64(rm_args, at::flags(), at::flag_in_pm_transition());
-    le::set::u32(rm_args, at::sr_init(), level(hibernate));
-    le::set::u32(rm_args, at::sr_init() + 4, resume_flags(hibernate));
+/// `GmcApiGspSuspendParams.flags` for a sleep (615 `kgspUnloadRm_IMPL`).
+pub const fn suspend_flags(hibernate: bool) -> u64 {
+    use crate::gpu::nvkv::suspend_flags::{HIBERNATE, PM_TRANSITION};
+    if hibernate {
+        PM_TRANSITION | HIBERNATE
+    } else {
+        PM_TRANSITION
+    }
 }
 
-/// `GmcApiGspSuspendParams.flags` for a sleep: `PM_TRANSITION`, and `HIBERNATE` for a hibernation.
-pub const fn gmc_suspend_flags(hibernate: bool) -> u64 {
-    if hibernate {
-        1 | 1 << 2
-    } else {
-        1
-    }
+/// [`set_resume_args`] for the 615 `GSP_ARGUMENTS_CACHED`.
+pub fn set_resume_args_gmc(
+    rm_args: &mut [u8],
+    hibernate: bool,
+) -> crate::gpu::ga10x_gsp::Result<()> {
+    crate::gpu::gsp_gmc::set_resume_args(rm_args, level(hibernate), resume_flags(hibernate))
 }
 
 #[cfg(test)]
@@ -252,49 +231,8 @@ mod tests {
     }
 
     #[test]
-    fn requests_have_the_size_each_release_wants() {
-        use crate::profile::{set_thread_override, PROFILES};
-        assert_eq!(compbit_store_bytes(false), Some(80), "580");
-        for p in PROFILES {
-            set_thread_override(Some(Some(p)));
-            // another size: check where `cbcRegionSize` is
-            assert_eq!(compbit_store_bytes(true), Some(88), "{}", p.version);
-            let init = p.tables.methods.iter().find(|m| m.id == CMD_FBSR_INIT);
-            assert_eq!(
-                init.map(|m| m.param_size as usize),
-                Some(FBSR_INIT_BYTES),
-                "{}",
-                p.version
-            );
-        }
-        set_thread_override(None);
-        let mut params = [0; 88];
-        le::set::u64(&mut params, 0, 5);
-        le::set::u64(&mut params, 80, 7);
-        assert_eq!(
-            (
-                compbit_store_size(&params[..80]),
-                compbit_store_size(&params)
-            ),
-            (5, 7)
-        );
-    }
-
-    #[test]
-    fn gmc_resume_args_set_only_the_flags_and_the_level() {
-        use crate::gpu::gsp_gmc::rm_args as at;
-        let mut args = [0x77; RM_ARGS_BYTES];
-        set_resume_args_gmc(&mut args, false);
-        assert_eq!(le::u64(&args, at::flags()), 1, "no stack in DMEM");
-        assert_eq!(
-            (
-                le::u32(&args, at::sr_init()),
-                le::u32(&args, at::sr_init() + 4)
-            ),
-            (3, 8)
-        );
-        assert_eq!(args.iter().filter(|&&b| b != 0x77).count(), 16);
-        assert_eq!((gmc_suspend_flags(false), gmc_suspend_flags(true)), (1, 5));
+    fn suspend_flags_of_615() {
+        assert_eq!((suspend_flags(false), suspend_flags(true)), (0b1, 0b101));
     }
 
     #[test]
