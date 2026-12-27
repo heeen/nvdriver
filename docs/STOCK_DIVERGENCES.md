@@ -1628,8 +1628,9 @@ Existing entries keep their original numbers.
   same way once CUDA has mapped it again, whatever its size, so a large object can hold up its program and every driver
   call for longer. On GV100 and on Ampere and later, where nobody can tell that a program works, it stays in system
   memory. After CUDA has unmapped it, also with `gtt_evict=1` alone, the next RM map (`NVOS46`) can bring it back, but
-  only to its old place. No memory returns after a failed copy or after it got a user other than its mappings in one GPU
-  VA space; one whose page table entries could not be written is tried again. No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
+  only to its old place. No memory returns after a try to bring it back has failed, be it the copy or the page table
+  entries (it would hold up the memory after it), or after it got a user other than its mappings in one GPU VA space.
+  No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
   64 objects. Only what the free memory lacks moves, also when others take what became free meanwhile, nothing more once
   others have made room, and nothing when
   all that can move is not enough. A copy holds up
