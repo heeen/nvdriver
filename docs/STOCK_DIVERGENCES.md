@@ -1662,7 +1662,8 @@ Existing entries keep their original numbers.
   the module is loaded again if the count of an object's mappings found no kernel memory, when the object or a mapping was made. It is a sum: a request above
   `MoveMaxRequest` moves nothing. The lines `Stays...` show the rest of the programs' video memory by the reason why it
   stays (`Stay` in `rmapi/memory.rs`), each memory once, however many handles it has. A smaller one moves whole objects, at most 64, until it is covered, so the last one
-  can take the total above the request. Memory that nothing has mapped is not in it. GPUs without GSP firmware show `# unavailable`.
+  can take the total above the request. Memory that nothing has mapped is
+  not in `Movable` but in `StaysUnmapped`. GPUs without GSP firmware show `# unavailable`.
   `HEAP_FREE`, and so `cuMemGetInfo`, does not count movable memory.
 - **Why**: more than one program can use more video memory than the card has, as on Windows.
 - **Stock's likely reason**: guess: such memory may have been handed to a peer device by its physical address, so stock
