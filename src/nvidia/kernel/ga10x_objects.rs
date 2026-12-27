@@ -3391,7 +3391,8 @@ pub(crate) fn set_space_running(
 }
 
 /// Whether the control `cmd` of `client` on `object` starts a channel for which `stopped` holds: with its client, VA
-/// space handle and handle.
+/// space handle and handle. A group can have several handles, and outlive its first one: a start of any group counts for
+/// every channel of the client that is in one.
 #[inline(never)]
 pub(crate) fn starts_channel(
     g: &Ga10xGpu,
@@ -3405,7 +3406,7 @@ pub(crate) fn starts_channel(
     let word = |at| fw::rd32(params, at).unwrap_or(0);
     let starts = |ch: &Chan| match cmd {
         CMD_CHANNEL_SCHEDULE => on && (ch.client, ch.handle) == (client, object),
-        CMD_SCHEDULE => on && (ch.client, ch.tsg) == (client, object),
+        CMD_SCHEDULE => on && ch.client == client && ch.tsg != 0,
         FIFO_DISABLE_CHANNELS if !on => (0..DISABLE_CHANNELS_MAX.min(word(4) as usize))
             .any(|i| (word(24 + 4 * i), word(24 + 4 * (DISABLE_CHANNELS_MAX + i))) == (ch.client, ch.handle)),
         _ => false,
@@ -4824,6 +4825,7 @@ pub(crate) mod tests {
                 assert_eq!(starts((client, channel), CMD_CHANNEL_SCHEDULE, &[1, 0, 0]), stopped);
                 assert_eq!(starts((client, 0x50), CMD_SCHEDULE, &[1, 0, 0]), stopped);
                 assert!(!starts((client, channel), CMD_CHANNEL_SCHEDULE, &[0, 0, 0]));
+                assert_eq!(starts((client, 0x51), CMD_SCHEDULE, &[1, 0, 0]), stopped, "another handle of the group");
                 assert!(!starts((client, 0x50), CMD_SCHEDULE, &[0, 0, 0]));
                 assert!(!starts((client, channel), 0, &[1, 0, 0, 0]));
                 // Any client may name the channel here, in any place of the list.

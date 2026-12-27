@@ -16267,7 +16267,9 @@ pub(crate) unsafe fn move_mapped(
     let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
     crate::ga10x::nv_rs_sample_channels();
     let server = &node.server;
-    let locate = movable_for(server, short.gpu, server.client_pid(short.client), locate);
+    // Without its client the request is gone: the lock was free meanwhile. A client of the kernel has process 0.
+    let requester = server.client_pid(short.client)?;
+    let locate = movable_for(server, short.gpu, requester, locate);
     node.classes.move_mapped(&mut KernelOs, engine, short.gpu, pins, &locate).ok()?
 }
 
@@ -16282,11 +16284,13 @@ pub(crate) unsafe fn next_to_move(
     locate: &dyn Fn(&[u32]) -> Option<u64>,
 ) -> Option<u64> {
     let (node, g) = (unsafe { RMAPI_NODE_PTR.as_mut() }?, crate::ga10x::get(short.gpu)?);
+    // As in [`move_mapped`]: a client that is gone asks for nothing.
+    let requester = node.server.client_pid(short.client)?;
     let heap = crate::gsp_route::heap_info(g, node, short.gpu, true).ok()?;
     crate::ga10x::nv_rs_sample_channels();
     let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
-    let locate = movable_for(&node.server, short.gpu, node.server.client_pid(short.client), locate);
+    let locate = movable_for(&node.server, short.gpu, requester, locate);
     let mut stay = [0; Stay::COUNT + 1];
     // Not known while an earlier copy ends: `move_mapped` fails until then.
     let known = node.classes.video_by_stay(engine, short.gpu, &locate, &mut stay).is_ok();
@@ -16334,7 +16338,7 @@ pub(crate) unsafe fn return_mapped(
 fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     server: &'a nv_rs_core::rmapi::server::Server<C, R, A>,
     gpu: u32,
-    requester: Option<u32>,
+    requester: u32,
     locate: &'a dyn Fn(&[u32]) -> Option<u64>,
 ) -> impl Fn(&nv_rs_core::rmapi::memory::Object, &[u32]) -> Result<u64, Stay> + 'a {
     move |source, pins| {
@@ -16351,7 +16355,7 @@ fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::R
             Err(Stay::Library)
         } else if source.size > MAPPED_MOVE_MAX {
             Err(Stay::TooLarge)
-        } else if Some(owner) == requester || !crate::ga10x_objects::program_idle(g, source.client, owner) {
+        } else if owner == requester || !crate::ga10x_objects::program_idle(g, source.client, owner) {
             Err(Stay::InUse)
         } else {
             space_or_rm_mapped(locate, pins)
@@ -16416,7 +16420,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_memory_report(gpu_id: u32, pid: u32, out: *
                 let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
                 let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, gpu_id)?;
                 // With the state of the last second: a reader makes no work on other GPUs.
-                let locate = movable_for(&node.server, gpu_id, Some(pid), locate);
+                let locate = movable_for(&node.server, gpu_id, pid, locate);
                 node.classes.video_by_stay(engine, gpu_id, &locate, &mut out.stay).ok()
             };
             out.stay_known = with_uvm_lock(|| crate::uvm_node::with_space_of_pins(gpu_id, read)).is_some();

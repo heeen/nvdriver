@@ -1505,7 +1505,8 @@ Existing entries keep their original numbers.
   certain which copy the entries point to, the channels stay stopped and both copies stay allocated
   until the module is unloaded, nothing else in the space moves, and UVM maps nothing new in it. A control
   by which a program would start a channel there (`NVA06F`/`NVA06C_CTRL_CMD_GPFIFO_SCHEDULE`,
-  `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`), also a new one, fails with `NV_ERR_INVALID_STATE`. When the
+  `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS`), also a new one, fails with `NV_ERR_INVALID_STATE`; the one for a group fails for every
+  group of a client that has a grouped channel there. When the
   firmware refuses to start them (kernel log: `could not stop or start the channels of a VA space`), the start is tried
   again after 1, 2, 4 to 64 s and then every 64 s, and their memory does not move meanwhile.
   Memory that a memory mapper (class `0xfe`, sparse Vulkan resources) has mapped stays where it is until it is freed,
