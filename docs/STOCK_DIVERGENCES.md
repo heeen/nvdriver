@@ -1493,6 +1493,8 @@ Existing entries keep their original numbers.
   until the module is unloaded, and the GPU VA space takes no new mappings. When the
   firmware refuses to start them (kernel log: `could not stop or start the channels of a VA space`), the start is tried
   again after 1, 2, 4 to 64 s and then every 64 s, and their memory does not move meanwhile.
+  Memory that a memory mapper (class `0xfe`, sparse Vulkan resources) has mapped stays where it is until it is freed,
+  already with `gtt_evict=1`: nothing records those page table entries.
   `nv_rs_p2p_get_pages` and the raw BAR1 export are refused already with `gtt_evict=1`, since nothing would keep their
   memory in place. `/proc/driver/nvidia/gpus/<address>/memory`, which stock does not have, shows the free memory and,
   apart from it, the memory of idle processes other than the reader's that could move (`Movable`), by the
