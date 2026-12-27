@@ -68,8 +68,10 @@ def rings(data):
         raise TruncatedRing(f"trailing {len(data) - off} bytes are not a complete ring")
 
 
-def _read_all(f):
-    return b"".join(iter(lambda: f.read(1 << 20), b""))
+def _read_all(f, data):
+    """Appends the rest of `f` to `data`, which keeps what was read when a read fails."""
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        data += chunk
 
 
 def capture(path):
@@ -80,18 +82,25 @@ def capture(path):
     read twice.
 
     When GSP-RM is torn down between the two reads, a ring can be gone, have another size (the kept mirror instead of
-    the live ring) or not be readable any more. Such a ring is kept as first read, with a warning."""
+    the live ring) or not be readable any more. Such a ring is kept as first read, with a warning. When it is torn down
+    during the first read, what was read until then is kept: a live ring cannot be read again."""
+    data, after = bytearray(), bytearray()
     with open(path, "rb", buffering=0) as f:
-        data = bytearray(_read_all(f))
+        try:
+            _read_all(f, data)
+        except OSError as e:
+            if not data:
+                raise
+            print(f"gsp_log_decode: read stopped after {len(data)} bytes: {e}", file=sys.stderr)
         if not f.seekable():
             return bytes(data)
         try:
             f.seek(0)
-            after = _read_all(f)
+            _read_all(f, after)
         except OSError:
-            after = b""
+            after.clear()
     if after == data:
-        return after
+        return bytes(data)
     later = {}
     try:
         later.update(((name, len(ring)), ring) for name, ring, _ in rings(after))
@@ -405,11 +414,12 @@ def main():
     a = ap.parse_args()
     show, guess = annotators(a.fw)
     data = capture(a.stream)
+    ring_list, rc = [], 0
     try:
-        ring_list = list(rings(data))
-    except TruncatedRing as e:
+        ring_list.extend(rings(data))
+    except TruncatedRing as e:  # the rings before the cut are complete
         print(f"gsp_log_decode: incomplete capture: {e}", file=sys.stderr)
-        return 1
+        rc = 1
     for name, ring, lost in ring_list:
         if a.ring and name != a.ring:
             continue
@@ -424,7 +434,7 @@ def main():
             continue
         for ts, task, site, args in recs:
             print(f"  {ts / 1e9:14.6f}s " + describe(task, site, args, show, guess))
-    return 0
+    return rc
 
 
 if __name__ == "__main__":
