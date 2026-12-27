@@ -356,6 +356,12 @@ fn memory_that_the_mapper_has_mapped_is_not_evicted() {
             .complete_mem_mapper_dma_map(&mut f.os, &mut f.engine, pin, false, outcome);
         assert_eq!(f.node.classes.memory.export_pin_count(), 0);
         assert_eq!(victim(&mut f), (!stays).then_some(video));
+        f.node.classes.memory.touch_object(f.client, VIDEO);
+        assert_eq!(
+            victim(&mut f),
+            (!stays).then_some(video),
+            "a later use does not make it movable again"
+        );
     }
 }
 

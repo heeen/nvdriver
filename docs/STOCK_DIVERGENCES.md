@@ -1525,7 +1525,8 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped_one`, `return_mapped`, comment `Stock divergence SD-243`),
   `src/nvidia/kernel/rmapi_node.rs` (`evict_mapped`, `with_mapped_eviction`, `rewrite_rm_mapped`, `nv_rs_rmapi_memory_report`), `src/nvidia/kernel/gsp_route.rs`
   (`rewrite_dma_maps`), `src/nvidia/src/rmapi/gpu.rs`
-  (`move_mapped`, `return_mapped`, `movable_bytes`), `src/nvidia/src/gpu/channel_idle.rs`.
+  (`move_mapped`, `return_mapped`, `movable_bytes`), `src/nvidia/src/gpu/channel_idle.rs`,
+  `src/nvidia/src/rmapi/node.rs` (`complete_mem_mapper_dma_map`), `src/nvidia/src/rmapi/memory.rs` (`keep_in_place`).
 - **Status**: Open. Run on an RTX 2080 with 580.178.04 firmware (2026-12-23): two CUDA programs with 11 GiB on the 8 GiB
   card, 15 blocks of 256 MiB moved from the computing one, all data correct, and neither program stands still. A round
   over a moved block takes 24 instead of 1.4 ms. The failure paths ran in host tests only. That run was before the idle
