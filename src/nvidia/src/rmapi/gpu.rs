@@ -8113,10 +8113,21 @@ const NEVER_START: u32 = u32::MAX;
 pub struct Shortfall {
     pub gpu: u32,
     pub client: u32,
+    pub parent: u32,
     pub bytes: u64,
 }
 
 impl Shortfall {
+    /// The process of the request, 0 for the kernel. `None`: its client or the parent of the memory has been freed, so it
+    /// can no longer succeed.
+    pub fn requester<const C: usize, const R: usize, A: RmAlloc>(
+        &self,
+        server: &super::server::Server<C, R, A>,
+    ) -> Option<u32> {
+        server.object(self.client, self.parent)?;
+        server.client_pid(self.client)
+    }
+
     /// How many bytes have to move: what the request asks for beyond `free`, at least one object's, since free memory
     /// can lie in the wrong pieces. `None`: more than `movable`, so nothing should move. An unknown `movable` stops nothing.
     pub fn bytes_to_move(&self, free: u64, movable: Option<u64>) -> Option<u64> {
@@ -13063,6 +13074,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     self.classes.shortfall = Some(Shortfall {
                         gpu: gpu_id,
                         client: object.client,
+                        parent: object.parent,
                         bytes: grant.size,
                     });
                     return status::NO_MEMORY;

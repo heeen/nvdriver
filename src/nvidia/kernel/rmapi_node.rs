@@ -16267,8 +16267,8 @@ pub(crate) unsafe fn move_mapped(
     let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
     crate::ga10x::nv_rs_sample_channels();
     let server = &node.server;
-    // Without its client the request is gone: the lock was free meanwhile. A client of the kernel has process 0.
-    let requester = server.client_pid(short.client)?;
+    // The lock was free since the request failed.
+    let requester = short.requester(server)?;
     let locate = movable_for(server, short.gpu, requester, locate);
     node.classes.move_mapped(&mut KernelOs, engine, short.gpu, pins, &locate).ok()?
 }
@@ -16284,8 +16284,7 @@ pub(crate) unsafe fn next_to_move(
     locate: &dyn Fn(&[u32]) -> Option<u64>,
 ) -> Option<u64> {
     let (node, g) = (unsafe { RMAPI_NODE_PTR.as_mut() }?, crate::ga10x::get(short.gpu)?);
-    // As in [`move_mapped`]: a client that is gone asks for nothing.
-    let requester = node.server.client_pid(short.client)?;
+    let requester = short.requester(&node.server)?;
     let heap = crate::gsp_route::heap_info(g, node, short.gpu, true).ok()?;
     crate::ga10x::nv_rs_sample_channels();
     let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
@@ -20209,7 +20208,7 @@ mod version_lock_tests {
                 let last = short && moved == 0 && runs.get() == 2;
                 assert_eq!((*node).classes.hold_spill, !last, "only the run after nothing moved may spill");
                 if short && runs.get() == 1 {
-                    (*node).classes.shortfall = Some(Shortfall { gpu: 1, client: 2, bytes: 4096 });
+                    (*node).classes.shortfall = Some(Shortfall { gpu: 1, client: 2, parent: 3, bytes: 4096 });
                 }
                 i32::from(runs.get())
             };
@@ -20239,7 +20238,7 @@ mod version_lock_tests {
         let (mut top, mut params) = ([7u8; 48], [9u8; 128]);
         let run = || unsafe {
             if (*node).classes.hold_spill {
-                (*node).classes.shortfall = Some(Shortfall { gpu: 1, client: 2, bytes: 3 * 4096 });
+                (*node).classes.shortfall = Some(Shortfall { gpu: 1, client: 2, parent: 3, bytes: 3 * 4096 });
             }
             81
         };

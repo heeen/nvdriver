@@ -25923,6 +25923,7 @@ mod pr10_tests {
         let short = Shortfall {
             gpu: 1,
             client: 2,
+            parent: 3,
             bytes: 100,
         };
         for (free, movable, expected) in [
@@ -25967,8 +25968,22 @@ mod pr10_tests {
             let short = Shortfall {
                 gpu: source.gpu,
                 client: source.client,
+                parent: dev,
                 bytes: 0x20000,
             };
+            assert_eq!(short.requester(&node.server), Some(0));
+            for gone in [
+                Shortfall {
+                    parent: 0x7777,
+                    ..short
+                },
+                Shortfall {
+                    client: 0x7777,
+                    ..short
+                },
+            ] {
+                assert_eq!(gone.requester(&node.server), None);
+            }
             assert_eq!(
                 node.classes.shortfall.take(),
                 (full && hold).then_some(short)

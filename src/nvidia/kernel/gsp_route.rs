@@ -14520,6 +14520,10 @@ pub(crate) fn refuse_uncertain_start(node: &Node, owner: u64, escape: u32, top: 
         let classes = &node.classes;
         classes.must_stay_stopped(m.gpu, classes.resolve_space_id(client, vas, vas, channel))
     };
+    // Not the wrong kind of object: the usual answer to that comes later.
+    if cmd == nv_rs_core::rmapi::channel::CMD_SCHEDULE && m.class != 0xa06c {
+        return false;
+    }
     let refused =
         ga10x::get(m.gpu).is_some_and(|g| objs::starts_channel(g, (client, object), cmd, params, stopped));
     if refused {
