@@ -1,7 +1,8 @@
 //! GSP-RM saves itself to system memory for a sleep and goes on from there: with the 580 GSP ABI on GPUs that boot
-//! through FSP and on Turing, with the 615 one (620 has the same) on Turing, GA10x and AD10x. On all but the FSP ones
-//! Booter saves WPR2 and loads it again (`kgspTeardown_TU102`, `kgspBootstrap_TU102`: the HALs of Turing to Ada,
-//! 615.71.09 `g_kernel_gsp_nvoc.c`).
+//! through FSP and on Turing, with the 615 one (620 has the same) on Turing, GA10x and AD10x. On Turing, 615 and 620
+//! need #1818, which boots them there; without it this is not reached. On all but the FSP ones Booter saves WPR2 and
+//! loads it again (`kgspTeardown_TU102`, `kgspBootstrap_TU102`: the HALs of Turing to Ada, 615.71.09
+//! `g_kernel_gsp_nvoc.c`).
 //! The formats are in `nv_rs_core::gpu::gsp_sleep`.
 use super::*;
 use nv_rs_core::gpu::gsp_sleep;
