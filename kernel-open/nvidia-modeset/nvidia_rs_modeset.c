@@ -4522,7 +4522,7 @@ static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem)
  * No lock is held across the RM calls; the result is published under nv_rs_kms_lock ->
  * bar1_lock, and of two callers the second gives its arena mapping back.
  * shortcut: no unmap on the last CPU unmap (stock drops it then); add when the arena fills
- * (stock divergence SD-3).
+ * (stock divergence SD-1964).
  */
 static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
 {
@@ -4624,7 +4624,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			 * FORCE_MEM_GROWS_UP, attr FORMAT | VIDMEM | PHYSICALITY_CONTIGUOUS, attr2
 			 * GPU_CACHEABLE_NO | ISO_YES, alignment NV_EVO_SURFACE_ALIGNMENT. The kind hint
 			 * for block linear, which rules out compression, is nvdriver's own (stock
-			 * divergence SD-6). */
+			 * divergence SD-1964b). */
 			u32 owner_tag = 0xdcbaU;
 			u32 alloc_type = 8U;
 			u32 alloc_flags = 0x00000102U;
@@ -5186,7 +5186,7 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 	if ((mem->is_vidmem && !entry->scanout_vram_valid) || !mem->rm_mem_handle ||
 	    !entry->fb_slot || !mem->size) {
 		/* kms_alloc_memory still returns sysmem after attach fails, so the
-		 * RM handle or slot can be missing (stock divergence SD-23). */
+		 * RM handle or slot can be missing (stock divergence SD-1964d). */
 		if (!mem->is_vidmem)
 			(void)kms_fail(0, "mem 0x%x: sysmem missing scanout prerequisites; not scannable",
 				       mem->rm_mem_handle);
@@ -5216,7 +5216,7 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 				entry->unconfirmed_ctxdma_handle = h_ctx;
 			/* A sysmem surface display cannot reach (stock: the commit fails with
 			 * EINVAL, not the FB creation): the plane check refuses it. Stock never
-			 * tries the ContextDma for sysmem (stock divergence SD-23). */
+			 * tries the ContextDma for sysmem (stock divergence SD-1964d). */
 			if (!mem->is_vidmem)
 				(void)kms_fail(0, "mem 0x%x: sysmem ContextDma alloc/bind failed; not scannable",
 					       mem->rm_mem_handle);
@@ -8350,7 +8350,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	 * (NV_ERR_GENERIC) and stop answering. The window converts the surface format; the OR depth
 	 * stays what the last modeset chose, as stock nvkms leaves it to the modeset.
 	 * shortcut: that depth follows the surface at modeset time; stock derives it from the dpy
-	 * (stock divergence SD-9). */
+	 * (stock divergence SD-1964c). */
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
 	if (have_surface && nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh))

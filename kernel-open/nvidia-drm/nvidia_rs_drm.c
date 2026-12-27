@@ -722,7 +722,7 @@ static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
 }
 
 /* Vidmem may have no BAR1 address until the CPU maps it (kms_map_bar1 in nvidia_rs_modeset).
- * The mapping stays until free (stock divergence SD-3). The caller may already be inside
+ * The mapping stays until free (stock divergence SD-1964). The caller may already be inside
  * a KMS section; a nested srcu_read_lock is valid. */
 static int nv_rs_kms_mem_bar1(struct nv_rs_drm_device *nv_dev, struct nv_rs_kms_memory *mem)
 {
@@ -4136,7 +4136,7 @@ static bool nv_rs_fbdev_mem_needs_sysmem(const struct nv_rs_drm_device *nv_dev,
 /* Userspace draws into its dumb buffers with the CPU: like stock (580.178.04
  * nvidia-drm-gem-nvkms-memory.c, nv_drm_dumb_create) BAR1 is mapped here, where another
  * backing can still be chosen, and not at the mmap. The static window comes first because a
- * dynamic mapping is gone after a suspend (stock divergence SD-3). */
+ * dynamic mapping is gone after a suspend (stock divergence SD-1964). */
 static struct nv_rs_gem_object *nv_rs_gem_create_user_dumb(struct nv_rs_drm_device *nv_dev,
 							   u64 size)
 {
@@ -4509,7 +4509,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
 	/* Stock refuses every sysmem fb here (pSurface NULL); we only refuse sysmem whose
-	 * ContextDma failed (stock divergence SD-23). A concurrent ADDFB2 that succeeds publishes the
+	 * ContextDma failed (stock divergence SD-1964d). A concurrent ADDFB2 that succeeds publishes the
 	 * handle before it clears the flag. */
 	nv_gem = to_nv_fb(new_state->fb)->nv_gem;
 	no_scanout = nv_rs_kms_enter(to_nv_drm_dev(plane->dev), &idx) && nv_gem && nv_gem->kms_mem &&
@@ -4824,7 +4824,7 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
 
 			/* Format-only updates keep the last modeset's OR depth
-			 * (stock divergence SD-9). Validate the new format only
+			 * (stock divergence SD-1964c). Validate the new format only
 			 * on a modeset, which is what reprograms the link. */
 			if (crtc->primary) {
 				struct drm_plane_state *ps =

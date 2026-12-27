@@ -1086,14 +1086,14 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/gsp_route.rs` (`heap_info`), comments `stock divergence SD-177`.
 - **Status:** open.
 
-### SD-3: KMS memory gets BAR1 on first CPU use and keeps it until free
+### SD-1964: KMS memory gets BAR1 on first CPU use and keeps it until free
 - **Stock:** nvidia-drm maps dumb buffers up front at creation (`nv_drm_dumb_create`: "Always map dumb buffer
   memory up front", 580.178.04 `nvidia-drm-gem-nvkms-memory.c:373-381`); other NVKMS memory is CPU-mapped through `mapMemory`
   when a mapping is requested and unmapped with it.
 - **nvdriver:** a userspace dumb buffer comes from the static BAR1 window (`NV_RS_KMS_ALLOC_STATIC_BAR1`). If that has
   no room, or the GPU has none, it is any video memory, mapped through the dynamic window at creation, and system
   memory when that fails. If RM has no video memory left, creation can still succeed with system memory that display
-  cannot reach (before C97E); the commit then fails with -EINVAL (SD-23). For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
+  cannot reach (before C97E); the commit then fails with -EINVAL (SD-1964d). For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
   `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap or prime fence context. Every mapping stays until the
   memory is freed, except that a suspend or a runtime teardown revokes the dynamic ones for good.
 - **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the
@@ -1106,7 +1106,7 @@ Existing entries keep their original numbers.
   (`nv_rs_kms_mem_bar1`, `nv_rs_gem_create_user_dumb`).
 - **Status:** open; planned: unmap with the last CPU mapping.
 
-### SD-6: block-linear KMS memory carries a kind hint
+### SD-1964b: block-linear KMS memory carries a kind hint
 - **Stock:** `nvKmsKapiAllocateVideoMemory` (`nvkms-kapi.c:761-837`) sends no PTE kind; RM picks it from the attr bits.
 - **nvdriver:** passes `caps.generic_page_kind` for block-linear allocations. That kind is not compressible, so a
   request for compression is not passed on either, and the reply says `compressible` 0 (#2772).
@@ -2689,7 +2689,7 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
 - **Status:** open.
 
-### SD-9: OR pixel depth follows the surface at modeset time
+### SD-1964c: OR pixel depth follows the surface at modeset time
 - **Stock:** derives the output depth from the dpy colour attributes (`nvkms-modeset.c:1570`, `:2986`), independent of the framebuffer format.
 - **nvdriver:** uses the surface depth at modeset; a later format-only flip keeps it, and the dither control with it. Stock
   changes dither at a modeset or a dpy attribute change only (`nvkms-modeset.c:2914`, `nvkms-attributes.c:242`), never for a flip.
@@ -2697,7 +2697,7 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (commit path, "OR depth stays what the last modeset chose"); `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_crtc_atomic_check_kms` validates the new format only on a modeset).
 - **Status:** open.
 
-### SD-23: a sysmem DRM framebuffer gets a ContextDma attempt instead of no NVKMS surface
+### SD-1964d: a sysmem DRM framebuffer gets a ContextDma attempt instead of no NVKMS surface
 - **Stock:** `nv_drm_framebuffer_init` (`nvidia-drm-fb.c:167,236`, 620.85.02) creates no NVKMS surface
   (`pSurface = NULL`) when a plane's memory is not vidmem and the device has video memory. ADDFB2 still
   succeeds; the plane check (`nvidia-drm-crtc.c:1241`, cursor `:317`) returns -EINVAL on commit.

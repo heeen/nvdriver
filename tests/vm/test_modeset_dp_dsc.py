@@ -2062,7 +2062,7 @@ int main(void) {
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
     assert(mock_validate_calls == 0U);
 
-    /* 8bpc -> 10bpc without needs_modeset keeps the programmed link depth (SD-9). */
+    /* 8bpc -> 10bpc without needs_modeset keeps the programmed link depth (SD-1964c). */
     mock_new_ps = &ps10;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
     assert(mock_validate_calls == 0U);
@@ -2597,7 +2597,7 @@ int main(void) {{
 
     /* Before disable timeout, identical enable skips full modeset. */
     assert(!eval_needs_modeset(&dev.heads[0], &re_commit));
-    /* A changed surface format is no modeset (stock divergence SD-9). */
+    /* A changed surface format is no modeset (stock divergence SD-1964c). */
     re_commit.fb_format = 0U;
     assert(!eval_needs_modeset(&dev.heads[0], &re_commit));
     re_commit.fb_format = 10U;
@@ -4730,7 +4730,7 @@ int main(void) {{
             win_pb_watch = &dev.win_pb[0];
             win_ctrl_watch = bar0 + 0x10000U;
             c.head = 0U; c.enable = 1U;
-            /* modeset without, 8 bpc flip, without, 10 bpc flip (the depth stays, SD-9), without,
+            /* modeset without, 8 bpc flip, without, 10 bpc flip (the depth stays, SD-1964c), without,
              * 10 bpc flip, without: losing the framebuffer or getting it back is no modeset of its own */
             for (step = 0; step < 7U; step++) {{
                 bool shown = (step & 1U) != 0U;
