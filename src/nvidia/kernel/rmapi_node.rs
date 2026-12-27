@@ -16070,7 +16070,7 @@ unsafe fn with_mapped_eviction(
     top: (*mut u8, usize),
     params: (*mut u8, usize),
     run: impl Fn() -> i32,
-    mut evict: impl FnMut(nv_rs_core::rmapi::gpu::Shortfall, u32) -> (u32, u64),
+    mut evict: impl FnMut(nv_rs_core::rmapi::gpu::Shortfall, (u32, u64)) -> (u32, u64),
 ) -> i32 {
     use nv_rs_core::le::idx::copy;
     // Of this call, not of the driver: `evict` lets other requests in.
@@ -16099,7 +16099,7 @@ unsafe fn with_mapped_eviction(
             };
             let before = moves;
             if moves < MAPPED_MOVES_MAX && freed < short.bytes {
-                let (more, bytes) = evict(short, MAPPED_MOVES_MAX - moves);
+                let (more, bytes) = evict(short, (MAPPED_MOVES_MAX - moves, short.bytes - freed));
                 (moves, freed) = (moves + more, freed.saturating_add(bytes));
             }
             copy(block(top.0, top.1), saved_top);
@@ -16112,7 +16112,8 @@ unsafe fn with_mapped_eviction(
 }
 
 /// Moves mapped memory of other programs to system pages, the oldest first, until `short.bytes` are free, nothing is left
-/// to move, or after `most` objects. At least one moves: the free memory can lie in the wrong pieces. The objects and bytes moved (stock divergence SD-243).
+/// to move, or after `most` objects or bytes, which the last object may exceed. At least one moves: the free memory can
+/// lie in the wrong pieces. The objects and bytes moved (stock divergence SD-243).
 ///
 /// The system pages for each object are got without the locks. What moves is chosen again after that. One call at a time
 /// does this: two would get pages for the same object.
@@ -16121,7 +16122,7 @@ unsafe fn with_mapped_eviction(
 /// The caller holds `nv_rs_rmapi_node_lock` once, no other lock and no reference into the node.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: u32) -> (u32, u64) {
+unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: (u32, u64)) -> (u32, u64) {
     /// Under the node's lock.
     static mut MOVING: bool = false;
     let (mut moves, mut freed) = (0, 0u64);
@@ -16135,7 +16136,10 @@ unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: u32) -> (
             nv_rs_rmapi_node_lock();
         }
         MOVING = true;
-        while moves < most {
+        let generation =
+            || crate::ga10x::get(short.gpu).and_then(|g| crate::gpu_registry::generation_for_pci(g.pci));
+        let mut again = true;
+        while moves < most.0 && freed < most.1 {
             let next = with_uvm_lock(|| crate::uvm_node::with_space_of_pins(short.gpu, |locate| next_to_move(short, locate)));
             let Some((missing, size)) = next else {
                 break;
@@ -16144,20 +16148,35 @@ unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: u32) -> (
             if moves > 0 && missing <= 1 {
                 break;
             }
+            let device = generation();
             nv_rs_rmapi_node_unlock();
             let pages = MovePages::get(&mut KernelOs, short.gpu, size);
             nv_rs_rmapi_node_lock();
             let Ok(pages) = pages else {
                 break;
             };
+            if generation() != device {
+                // The pages have DMA addresses of a device that is gone.
+                pages.free(&mut KernelOs);
+                break;
+            }
             swap_move_pages(Some(pages));
             let bytes = with_uvm_lock(|| crate::uvm_node::evict_mapped_one(short));
-            if let Some(left) = swap_move_pages(None) {
+            let left = swap_move_pages(None);
+            let unused = left.is_some();
+            if let Some(left) = left {
+                nv_rs_rmapi_node_unlock();
                 left.free(&mut KernelOs);
+                nv_rs_rmapi_node_lock();
             }
             let Some(bytes) = bytes else {
+                // Memory of another size may be the oldest by now: once more, with pages for that.
+                if mem::take(&mut again) && unused {
+                    continue;
+                }
                 break;
             };
+            again = true;
             freed = freed.saturating_add(bytes);
             moves += 1;
         }
@@ -20181,7 +20200,7 @@ mod version_lock_tests {
             };
             // The driver's lock is free while others' memory moves: another request with other arguments comes in between.
             let mut evicts = 0;
-            let evict = |_, _| {
+            let evict = |_, (_, _)| {
                 evicts += 1;
                 let (mut top, mut params) = ([1u8; 48], [2u8; 128]);
                 let (top, params) = ((top.as_mut_ptr(), 48), (params.as_mut_ptr(), 128));
@@ -20211,7 +20230,7 @@ mod version_lock_tests {
         };
         let mut evicts = 0;
         let evict = |_, most| {
-            assert_eq!(most, MAPPED_MOVES_MAX - evicts);
+            assert_eq!(most, (MAPPED_MOVES_MAX - evicts, (3 - u64::from(evicts)) * 4096));
             evicts += 1;
             (1, 4096)
         };

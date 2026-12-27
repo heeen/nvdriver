@@ -1349,7 +1349,7 @@ module_param(gtt_evict, bool, 0444);
 MODULE_PARM_DESC(gtt_evict, "Allow experimental eviction of unmapped video memory with gtt=1 (GV100, and GPUs with GSP firmware)");
 static bool gtt_evict_mapped;
 module_param(gtt_evict_mapped, bool, 0444);
-MODULE_PARM_DESC(gtt_evict_mapped, "With gtt=1 gtt_evict=1, also move memory of idle CUDA, Vulkan and OpenGL programs that they have mapped (GPUs with GSP firmware). It returns when its program works again and its old place is free");
+MODULE_PARM_DESC(gtt_evict_mapped, "With gtt=1 gtt_evict=1, also move memory of idle CUDA, Vulkan and OpenGL programs that they have mapped (GPUs with GSP firmware). It returns when its program works again and enough video memory is free");
 module_param(gtt, bool, 0444);
 MODULE_PARM_DESC(gtt, "Spill eligible exhausted local allocations to DMA-mapped system pages");
 static unsigned int NVreg_GTTsize;

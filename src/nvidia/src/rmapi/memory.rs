@@ -5349,30 +5349,33 @@ impl<A: RmAlloc> Table<A> {
         self.export_pins.iter().flatten().filter(holds).count() == rm_maps as usize
     }
 
-    /// The kernel's own objects on the memory of `source`.
-    fn collect_pins(&self, source: &Object, pins: &mut DynVec<u32, A>) -> Result<(), NvStatus> {
+    /// Whether `test` holds for any object, with its slot, that has the memory of `source`.
+    fn any_on_memory_of(
+        &self,
+        source: &Object,
+        mut test: impl FnMut(usize, &Object) -> bool,
+    ) -> bool {
         let Some((k0, k1)) = backing_index_key(source.gpu, source.backing) else {
-            return Ok(());
+            return false;
         };
-        let mut full = false;
-        let mut collect = |slot: usize| {
-            if let Some(object) = self.objects[slot] {
-                full |= object.client == 0
-                    && backing_shares_resource(
-                        object.gpu,
-                        object.backing,
-                        source.gpu,
-                        source.backing,
-                    )
-                    && !pins.try_push(object.handle);
-            }
-            full
+        let mut found = |slot: usize| {
+            self.objects[slot].as_ref().is_some_and(|object| {
+                backing_shares_resource(object.gpu, object.backing, source.gpu, source.backing)
+                    && test(slot, object)
+            })
         };
         if self.backing_index.is_active() {
-            self.backing_index.find(k0, k1, &mut collect);
+            self.backing_index.find(k0, k1, found).is_some()
         } else {
-            (0..self.objects.len()).any(&mut collect);
+            (0..self.objects.len()).any(&mut found)
         }
+    }
+
+    /// The kernel's own objects on the memory of `source`.
+    fn collect_pins(&self, source: &Object, pins: &mut DynVec<u32, A>) -> Result<(), NvStatus> {
+        let full = self.any_on_memory_of(source, |_, object| {
+            object.client == 0 && !pins.try_push(object.handle)
+        });
         if full {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
@@ -5416,7 +5419,15 @@ impl<A: RmAlloc> Table<A> {
         exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
         mut take: impl FnMut(&Object, u64, Option<Stay>) -> u64,
     ) -> Result<(), NvStatus> {
-        if self.video_use.is_empty() || self.video_held(gpu) || self.dma_refs_disabled {
+        if self.video_held(gpu) || self.dma_refs_disabled {
+            // Nothing moves, and nobody can say why each object stays.
+            return if all {
+                Err(status::INVALID_STATE)
+            } else {
+                Ok(())
+            };
+        }
+        if self.video_use.is_empty() && !all {
             return Ok(());
         }
         self.collect_video_extents(gpu)?;
@@ -5464,16 +5475,20 @@ impl<A: RmAlloc> Table<A> {
             if !all && (stamp == 0 || stamp >= before) {
                 continue;
             }
-            // A second handle is not memory of its own.
-            let Some(obj) =
-                self.objects[slot].filter(|o| o.gpu == gpu && o.handle != 0 && !o.duped)
-            else {
+            let Some(obj) = self.objects[slot].filter(|o| o.gpu == gpu && o.handle != 0) else {
                 continue;
             };
             if !matches!(obj.backing, Backing::Video { .. }) {
                 continue;
             }
-            let why = if stamp == 0 {
+            // A second handle is not memory of its own; once the first is freed, the report counts one of them.
+            let first = |other_slot, other: &Object| !other.duped || other_slot < slot;
+            if obj.duped && (!all || self.any_on_memory_of(&obj, first)) {
+                continue;
+            }
+            let why = if obj.duped {
+                Some(Stay::OtherUser)
+            } else if stamp == 0 {
                 Some(Stay::Requested)
             } else {
                 self.stay_reason(slot, &obj, spans, pins.as_deref_mut(), &exclude)?
@@ -11239,6 +11254,39 @@ mod tests {
             let place = if moves { 0 } else { Stay::PageKind as usize };
             assert_eq!(bytes[place], a.size, "{kind:#x}");
         }
+    }
+
+    #[test]
+    fn the_report_counts_memory_without_a_record_or_a_first_handle_once() {
+        let report = |table: &mut Table| {
+            let mut bytes = [0; Stay::COUNT + 1];
+            let engine = &crate::rmapi::channel::NoEngine;
+            let known = table.video_by_stay(engine, 7, |_, _| None, &mut bytes);
+            known.map(|()| {
+                let of = |why: Stay| bytes[why as usize];
+                let sum: u64 = bytes.iter().sum();
+                (of(Stay::Requested), of(Stay::OtherUser), sum)
+            })
+        };
+        let (mut table, a, b) = tracked_eviction_pair();
+        table.remove(b.client, b.handle).unwrap();
+        table.video_use = DynVec::new();
+        assert_eq!(report(&mut table), Ok((a.size, 0, a.size)), "no record");
+        for handle in [11, 12] {
+            table
+                .insert(Object {
+                    handle,
+                    duped: true,
+                    ..a
+                })
+                .unwrap();
+        }
+        assert_eq!(report(&mut table), Ok((a.size, 0, a.size)), "all handles");
+        table.remove(a.client, a.handle).unwrap();
+        assert_eq!(report(&mut table), Ok((0, a.size, a.size)), "without it");
+        assert_eq!(mapped_victim(&mut table), None);
+        assert!(table.scrub_hold.try_push(7));
+        assert_eq!(report(&mut table), Err(status::INVALID_STATE));
     }
 
     #[test]

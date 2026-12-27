@@ -8585,12 +8585,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .pending_evictions
             .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
-        // Of another size when a program has worked meanwhile: then this move gets its own.
+        // Of another size when a program has worked meanwhile.
         let ready = self
             .move_pages
             .take_if(|pages| (pages.gpu, pages.size) == (gpu, source.size));
         let pages = match ready {
             Some(pages) => pages,
+            // The caller gets others without the locks.
+            None if self.move_pages.is_some() => return Err(status::BUSY_RETRY),
             None => memory::MovePages::get(os, gpu, source.size)?,
         };
         let (target, dma) = pages.into_target(pte_kind);

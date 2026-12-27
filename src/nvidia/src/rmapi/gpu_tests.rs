@@ -25484,8 +25484,8 @@ mod pr10_tests {
             let of = if fits { gpu } else { gpu + 1 };
             let pages = memory::MovePages::get(&mut os, of, source.size).unwrap();
             classes.move_pages = Some(pages);
-            // Then no page can be had any more.
-            os.gtt = false;
+            // The move gets none of its own, also when it could.
+            os.gtt = !fits;
             let mut pins = crate::rmapi::slab::DynVec::new();
             let moved = classes.move_mapped(&mut os, &mut eng, gpu, &mut pins, &locate);
             if fits {
@@ -25494,7 +25494,8 @@ mod pr10_tests {
                 assert!(classes.move_pages.is_none() && os.freed_pages.is_empty());
                 classes.finish_mapped(&mut os, &mut eng, &moved);
             } else {
-                assert!(moved.is_err() && eng.space_runs.is_empty());
+                assert_eq!(moved.err(), Some(status::BUSY_RETRY));
+                assert!(eng.space_runs.is_empty() && os.freed_pages.is_empty());
                 classes.move_pages.take().unwrap().free(&mut os);
                 assert_eq!(os.freed_pages.len(), 1);
             }
@@ -25771,8 +25772,14 @@ mod pr10_tests {
             assert!(try_return(classes, &mut os, &mut eng, &in_space)
                 .unwrap()
                 .is_none());
-            let left = if returned { source.size } else { 0 };
-            assert_eq!(movable_bytes(classes, &eng, gpu, &in_space), Ok(left));
+            // Frames of the failed copy that nobody could zero: the report does not know then.
+            let known = if classes.memory.video_held(gpu) {
+                assert!(matches!(case, "copy failed" | "entries failed"), "{case}");
+                Err(status::INVALID_STATE)
+            } else {
+                Ok(if returned { source.size } else { 0 })
+            };
+            assert_eq!(movable_bytes(classes, &eng, gpu, &in_space), known);
         }
     }
 
