@@ -81,10 +81,17 @@ arguments = parser.parse_args()
 # Validate the extra parameters before the root check: a wrong key or a duplicate
 # must fail whether or not the caller can load a module.
 TOOL_PARAMETERS = {"pci_target", "hardware_inventory", "bringup", "bringup_bar1"}
+PROBE_TIMEOUT = 30
 
 def module_parameters():
     """The parameter names this module image accepts."""
-    result = subprocess.run(["modinfo", "-p", str(MODULE)], capture_output=True, text=True)
+    result = subprocess.run(
+        ["modinfo", "-p", str(MODULE)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=PROBE_TIMEOUT,
+    )
     if result.returncode != 0:
         raise SystemExit(f"modinfo -p {MODULE} failed: {result.stderr.strip()}")
     return {line.split(":", 1)[0] for line in result.stdout.splitlines() if ":" in line}
@@ -120,7 +127,7 @@ node = Path("/dev") / f"nvidia-rs-{bdf}"
 
 
 def run(*command, json_report=False, timeout=300):
-    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=timeout)
     step = {"command": list(command), "exit_code": result.returncode,
             "stdout": result.stdout[-4000:], "stderr": result.stderr[-4000:]}
     if json_report:
@@ -144,7 +151,13 @@ def driver():
 
 
 def kernel_log():
-    result = subprocess.run(["dmesg"], capture_output=True, text=True)
+    result = subprocess.run(
+        ["dmesg"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=PROBE_TIMEOUT,
+    )
     return result.returncode, result.stderr.strip(), result.stdout.splitlines()
 
 
@@ -272,11 +285,16 @@ finally:
                    f"sudo python3 tools/gpu_binding.py restore {bdf}")
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
         failure = f"{failure}; {message}"
-dmesg_status, dmesg_error, lines = kernel_log()
+try:
+    dmesg_status, dmesg_error, lines = kernel_log()
+except subprocess.TimeoutExpired as error:
+    dmesg_status, dmesg_error, lines = None, str(error), []
+    report["kernel_log_error"] = dmesg_error
 if dmesg_status != 0:
     lines = []
     if failure is None:
-        failure = f"dmesg failed (exit {dmesg_status}): {dmesg_error}"
+        failure = (f"dmesg timed out: {dmesg_error}" if dmesg_status is None
+                   else f"dmesg failed (exit {dmesg_status}): {dmesg_error}")
 elif log_marker is None:
     lines = lines[log_before:]
 else:
@@ -982,7 +1000,8 @@ PMU_NOTES.update({0x504d0200 + index: f"after_start_{name}"
 PMU_NOTES.update({0x504d0300 + index: f"after_pmu_unload_{name}"
                   for index, name in enumerate(PMU_AFTER_UNLOAD)})
 PMU_LISTS = {0x504d0060: "events", 0x504d0061: "event_lengths_and_numbers",
-             0x504d0063: "dumps_asked_for", 0x504d00d0: "diagnostics"}
+             0x504d0063: "dumps_asked_for", 0x504d0068: "event_counts",
+             0x504d00d0: "diagnostics"}
 PMU_STAGES = {0x00090000: "completed", 0xffff0002: "refused before the ACR load",
               0xffff0003: "not run: a lower level did not complete or the ACR load failed",
               0xffff0004: "failed after the ACR load; the teardown and the ACR unload ran"}
