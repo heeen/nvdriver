@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 import random
+import re
 import struct
 import subprocess
 import sys
@@ -858,7 +859,7 @@ class RotationBudget(unittest.TestCase):
                 write_stream(os.path.join(tmp, "debugfs", bdf, "gsp_logs"), [])
                 os.makedirs(os.path.join(root, "gsp", bdf))
                 logs.append(os.path.join(root, "gsp", bdf, "current.log"))
-            os.symlink(os.path.join(tmp, "outside"), logs[0])
+            os.mkdir(logs[0])
 
             def followed(path):
                 end = time.monotonic() + 20
@@ -872,8 +873,7 @@ class RotationBudget(unittest.TestCase):
                                        "--fw", "", "--interval", "0.01"], stderr=subprocess.PIPE, text=True)
             try:
                 self.assertTrue(followed(logs[1]))
-                self.assertFalse(os.path.exists(os.path.join(tmp, "outside")))
-                os.unlink(logs[0])  # cleared by the operator
+                os.rmdir(logs[0])  # cleared by the operator
                 self.assertTrue(followed(logs[0]))
             finally:
                 daemon.terminate()
@@ -997,13 +997,15 @@ class RotationBudget(unittest.TestCase):
             os.chmod(outside, 0o644)
             for name in ("current.log", "state.json"):
                 os.link(outside, os.path.join(tree, name))
+            os.symlink(outside, os.path.join(tree, "gsp-1.log"))
             d.privatize_tree(tree)
             self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
-            self.assertEqual(sorted(os.listdir(tree)), ["current.log", "state.json"])
+            # our own log stays one when a snapshot linked it; the symlink is set aside
+            self.assertEqual([re.sub("-.*", "", n) for n in sorted(os.listdir(tree))], ["current.log", "foreign", "state.json"])
 
-    def test_privatize_leaves_a_file_of_another_user(self):
+    def test_a_log_of_another_user_is_kept_but_not_taken_for_one_of_the_gpu(self):
         with tempfile.TemporaryDirectory() as tree:
-            for name in ("current.log", "state.json"):
+            for name in ("current.log", "gsp-1.log", "gsp-2.log.gz", "state.json"):
                 with open(os.path.join(tree, name), "w") as f:
                     f.write("keep\n")
                 os.chmod(f.name, 0o644)
@@ -1011,9 +1013,14 @@ class RotationBudget(unittest.TestCase):
             with unittest.mock.patch.object(d, "make_private_dir"), \
                     unittest.mock.patch.object(d.os, "geteuid", return_value=os.geteuid() + 1):
                 d.privatize_tree(tree)
-            self.assertEqual(sorted(os.listdir(tree)), ["current.log", "state.json"])
+            d.finish_leftovers(tree)
+            d.enforce_budget(tree, 0)  # nothing of these is ours to delete
+            self.assertEqual(tl.gsp_texts(tree), {os.path.join(tree, "current.log"): []})
+            self.assertEqual([re.sub("-.*", "", n) for n in sorted(os.listdir(tree))], ["foreign"] * 3 + ["state.json"])
             for name in os.listdir(tree):
                 self.assertEqual(os.stat(os.path.join(tree, name)).st_mode & 0o777, 0o644)
+                with open(os.path.join(tree, name)) as f:
+                    self.assertEqual(f.read(), "keep\n")
 
     def test_directory_symlink_and_open_ancestor_are_refused(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1101,17 +1108,17 @@ class Timeline(unittest.TestCase):
             p = os.path.join(root, "current.log")
             # GSP ts goes back by more than 10 ms: new boot; back by less (rings read apart): same boot
             rows = [(10**12 + 5 * 10**9, 5 * 10**9), (10**12 + 8 * 10**9 + 2, 8 * 10**9),
-                    (10**12 + 8 * 10**9 + 1, 8 * 10**9 - 1000), (2 * 10**12 + 4, 3)]
+                    (10**12 + 8 * 10**9 + 3, 8 * 10**9 - 1000), (2 * 10**12 + 4, 3)]
             with open(p, "w") as f:
                 for host, gsp in rows:
-                    f.write(f"{d.iso_ns(host)} 1 {gsp} LOGRM site 0x1\n")
+                    f.write(f"{d.iso_ns(host)} {host} {gsp} LOGRM site 0x1\n")
             events, _ = tl.gsp_events_for_members([p])
             self.assertEqual([t for t, _ in events], [10**12 + 5 * 10**9, 10**12 + 8 * 10**9,
                                                       10**12 + 8 * 10**9 - 1000, 2 * 10**12 + 4])
             # a reset that steps GSP time back by only half a second is a new boot too
             with open(p, "w") as f:
                 for host, gsp in ((3 * 10**12, 10 * 10**9), (3 * 10**12 + 10**9, 95 * 10**8)):
-                    f.write(f"{d.iso_ns(host)} 1 {gsp} LOGRM site 0x1\n")
+                    f.write(f"{d.iso_ns(host)} {host} {gsp} LOGRM site 0x1\n")
             events, _ = tl.gsp_events_for_members([p])
             self.assertEqual([t for t, _ in events], [3 * 10**12, 3 * 10**12 + 10**9])
 
@@ -1202,9 +1209,9 @@ class Timeline(unittest.TestCase):
             b = os.path.join(gdir, "current.log")
             # (wall=101s, GSP=1s) and (wall=110s, GSP=2s): shared min offset 100s -> 101s and 102s
             with open(a, "w") as f:
-                f.write(f"{d.iso_ns(101 * 10**9)} 1 {1 * 10**9} LOGRM site 0x1\n")
+                f.write(f"{d.iso_ns(101 * 10**9)} {101 * 10**9} {1 * 10**9} LOGRM site 0x1\n")
             with open(b, "w") as f:
-                f.write(f"{d.iso_ns(110 * 10**9)} 1 {2 * 10**9} LOGRM site 0x2\n")
+                f.write(f"{d.iso_ns(110 * 10**9)} {110 * 10**9} {2 * 10**9} LOGRM site 0x2\n")
             directory, _ = tl.gsp_events_for_members([gdir])
             grouped, _ = tl.gsp_events_for_members([a, b])
             self.assertEqual([t for t, _ in grouped], [t for t, _ in directory])
@@ -1238,6 +1245,25 @@ class Timeline(unittest.TestCase):
                     f.write(f"{d.iso_ns(wall)} {mono} {gsp} LOGRM site 0x1\n")
             events, _ = tl.gsp_events_for_members([p])
             self.assertEqual([t for t, _ in events], [10**12 + 8 * 10**9, 2 * 10**12 + 9 * 10**9])
+
+    def test_a_host_boot_past_both_old_clocks_starts_new_offset(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = os.path.join(root, "current.log")
+            # only (wall - monotonic) tells the second boot: both its clocks are past the first boot's
+            rows = [(10**12, 5 * 10**9, 4 * 10**9), (10**12 + 10**9, 6 * 10**9, 5 * 10**9),
+                    (10**12 + 60 * 10**9, 9 * 10**9, 8 * 10**9)]
+            with open(p, "w") as f:
+                for wall, mono, gsp in rows:
+                    f.write(f"{d.iso_ns(wall)} {mono} {gsp} LOGRM site 0x1\n")
+            events, _ = tl.gsp_events_for_members([p])
+            self.assertEqual([t for t, _ in events], [wall for wall, _, _ in rows])
+            # one boot whose clock was an hour ahead until NTP set it back: the later offset holds for both lines
+            rows = [(10**12 + 3610 * 10**9, 10 * 10**9, 5 * 10**9), (10**12 + 12 * 10**9, 12 * 10**9, 7 * 10**9)]
+            with open(p, "w") as f:
+                for wall, mono, gsp in rows:
+                    f.write(f"{d.iso_ns(wall)} {mono} {gsp} LOGRM site 0x1\n")
+            events, _ = tl.gsp_events_for_members([p])
+            self.assertEqual([t for t, _ in events], [10**12 + 10 * 10**9, 10**12 + 12 * 10**9])
 
 
 class Cli(unittest.TestCase):

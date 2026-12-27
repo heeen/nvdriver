@@ -63,6 +63,7 @@ COMPRESSED = (".zst", ".gz")
 DIR_MODE, FILE_MODE = 0o700, 0o600
 # Temporary archives the timeline does not discover (`gsp-*.log.*` / `current.log`).
 COMPRESS_TMP = ".nvrs-compress-"
+KEPT = ".kept"  # ends the name of a file that privatize_tree set aside
 # qwords below the previous `put` a LibOS2 walk may read: the previous record's (metadata, timestamp) pair
 # lies at most MAX_ARGS + 2 qwords below the oldest new record's end.
 LOOKBACK = g.MAX_ARGS + 4
@@ -144,18 +145,21 @@ def privatize_tree(root):
     """Force every directory under `root` to 0700 and every file to 0600. A log that was more open ends here and a new
     file begins: somebody may still have the old one open.
 
-    Symlink entries are left alone: `chmod` would follow a file symlink and change the target. So is a file of another
-    user or with a second name, which may be outside `root`; `open_regular` refuses both later."""
+    The mode of a symlink's target and of a file of another user or with a second name stays: it may be outside `root`.
+    A symlink or a file of another user under a log's name is renamed, so that neither this daemon nor the timeline takes
+    it for a log of the GPU; `open_regular` refuses the others later."""
     for d, _, files in os.walk(root):
         make_private_dir(d)
         for f in files:
             p = os.path.join(d, f)
-            if os.path.islink(p):
-                continue
             try:
                 st = os.lstat(p)
-                if st.st_uid != os.geteuid() or st.st_nlink != 1:
-                    log(f"{p}: file of another user, or with a second name: permissions left as they are")
+                foreign = stat.S_ISLNK(st.st_mode) or st.st_uid != os.geteuid()
+                if foreign and (f == "current.log" or f.startswith(("gsp-", "trace-"))):
+                    kept = segment_name(d, "foreign", KEPT)
+                    os.rename(p, kept)
+                    log(f"{p}: a link or a file of another user: renamed to {kept}")
+                if foreign or st.st_nlink != 1:
                     continue
                 os.chmod(p, FILE_MODE)
                 if f == "current.log" and st.st_mode & 0o077:
@@ -247,8 +251,8 @@ def enforce_budget(root, budget):
             except OSError as e:  # the collection goes on without counting it
                 log(f"budget: {e}")
                 continue
-            if not stat.S_ISREG(st.st_mode):
-                continue  # a symlink's target is not in the archive
+            if not stat.S_ISREG(st.st_mode) or f.endswith(KEPT):
+                continue  # a symlink's target is not in the archive, and neither is what privatize_tree set aside
             total += st.st_size
             if finished_segment(f, files):
                 segs.append((st.st_mtime_ns, p, st.st_size))

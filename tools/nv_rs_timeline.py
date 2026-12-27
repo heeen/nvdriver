@@ -13,7 +13,7 @@ Sources:
 Clocks: a GSP timestamp is GSP ns, not host time. The daemon stamps each record with the end of the poll that
 read it, so host - GSP is an upper bound of the true offset at every line; the offset used is its minimum,
 per GSP boot (a new boot begins where the GSP timestamp goes backwards, or where host CLOCK_MONOTONIC
-decreases after a host reboot). Trace timestamps are CLOCK_MONOTONIC;
+decreases or (wall - monotonic) grows by more than a second, as after a host reboot or a suspend). Trace timestamps are CLOCK_MONOTONIC;
 they are moved to wall time by the median (wall - monotonic) of the GSP log lines, else this host's current one.
 GSP logs that span several host boots (or a suspend: (wall - monotonic) values more than a second apart) do not
 tell which one a trace was recorded in: then --trace-offset gives its (wall - monotonic) ns.
@@ -38,6 +38,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from nv_rs_logd import COMPRESSED, iso_ns  # noqa: E402
 
+CLOCK_STEP_NS = 1_000_000_000  # (wall - monotonic) grows by more over a reboot or a suspend
 SNAPSHOT_TRIES = 100  # a pass is two directory listings; a rotation needs a full segment of new log
 TRACE_LINE = re.compile(r"^\s*(?P<task>.+?)\s+\[(?P<cpu>\d+)\]\s+(?:\S+\s+)?(?P<ts>\d+\.\d+):\s+(?P<rest>.*)$")
 
@@ -153,14 +154,17 @@ def gsp_events_from_rows(rows):
     # different times, so the GSP time may step back a little between polls; a step back of over 10 ms is taken
     # as a new boot (shortcut: not measured on hardware; raise it if one boot splits often). A host reboot
     # resets CLOCK_MONOTONIC, which can land the new GSP timestamp at or above the previous boot's largest
-    # value, so a decrease of the host monotonic stamp also starts a new boot. A GSP-only restart that does
-    # not reboot the host still depends on the GSP rollback test. A false split only gives the lines after it
+    # value, so a decrease of the host monotonic stamp also starts a new boot, and so does a growth of (wall -
+    # monotonic), which a reboot adds the old boot's uptime to even if both clocks are past their old values by
+    # the first line. It shrinks when a clock that was ahead is set back: the minimum offset corrects the lines
+    # before that. A GSP-only restart that does not reboot the host still depends on the GSP
+    # rollback test. A false split only gives the lines after it
     # a looser minimum (later by up to one poll's lag); a missed reset would move the new boot's records by
     # the old boot's offset.
-    offsets, boot, last, last_mono = [], 0, None, None
+    offsets, boot, last, prev = [], 0, None, None
     for wall, gsp, mono, _ in rows:
-        host_reboot = last_mono is not None and mono < last_mono
-        last_mono = mono
+        host_reboot = prev is not None and (mono < prev[1] or wall - mono - (prev[0] - prev[1]) > CLOCK_STEP_NS)
+        prev = wall, mono
         if gsp is None:
             offsets.append(None)
             if host_reboot:
@@ -239,7 +243,7 @@ def trace_offset(samples):
     between sorted values: NTP slews by less), None for none; SystemExit when they span several."""
     boots = []
     for x in sorted(samples):
-        if boots and x - boots[-1][-1] <= 1_000_000_000:
+        if boots and x - boots[-1][-1] <= CLOCK_STEP_NS:
             boots[-1].append(x)
         else:
             boots.append([x])
