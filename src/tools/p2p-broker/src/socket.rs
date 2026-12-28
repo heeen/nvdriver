@@ -4,7 +4,7 @@
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 
-use crate::{sys, Refusal};
+use crate::{Refusal, sys};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Op {

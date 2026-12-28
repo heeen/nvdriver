@@ -9,7 +9,7 @@ use std::time::Duration;
 
 #[cfg(test)]
 use crate::extents::{self, Segment};
-use crate::{sys, Refusal};
+use crate::{Refusal, sys};
 
 /// Encrypted, verity (reading the device skips its check), data journalled (the newest data may still be in the
 /// journal) and inline-data inodes, `FS_*_FL`. ext4 reports encrypted files' extents without any flag.
@@ -220,6 +220,20 @@ mod tests {
             .write(true)
             .custom_flags(sys::O_NONBLOCK)
             .open(path)
+    }
+
+    #[test]
+    fn refuses_a_hole_in_the_requested_range() {
+        let temp = TempFile::new("hole");
+        File::create(&temp.0).unwrap().set_len(8192).unwrap();
+        let client = File::open(&temp.0).unwrap();
+        if !delegations_supported(&client) {
+            return;
+        }
+        let leased = LeasedFile::lease(&client).unwrap();
+        let refusal = leased.segments(0, 0, 8192).unwrap_err();
+        assert_eq!(refusal.errno, sys::EOPNOTSUPP);
+        assert_eq!(refusal.why, "hole at 0");
     }
 
     #[test]

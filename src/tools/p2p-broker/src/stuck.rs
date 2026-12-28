@@ -461,7 +461,10 @@ mod tests {
         drop(FileLock::new(dev, inode).unwrap());
 
         let busy = FileLock::new(dev, inode).unwrap();
-        assert_eq!(announce(&file, &b).unwrap_err().raw_os_error(), Some(sys::EAGAIN));
+        assert_eq!(
+            announce(&file, &b).unwrap_err().raw_os_error(),
+            Some(sys::EAGAIN)
+        );
         assert!(!sys::byte_is_locked(&open_device(), inode).unwrap());
         drop(busy);
 

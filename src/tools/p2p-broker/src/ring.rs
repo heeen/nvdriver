@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use crate::extents::Segment;
-use crate::sys::{self, Cqe, Mapping, Sqe};
 #[cfg(test)]
 use crate::Refusal;
+use crate::sys::{self, Cqe, Mapping, Sqe};
 
 /// Reads in flight: 8 x 4 MiB reached the drive's limit on a Samsung 970 EVO Plus (3.2 GB/s).
 const DEPTH: u32 = 8;
