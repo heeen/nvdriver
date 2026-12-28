@@ -8910,7 +8910,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 {
 	struct nv_rs_kms_head_state *hs;
 	void __iomem *wait_win_ctrl = NULL;
-	u32 wait_win_put = 0;
+	u32 wait_win_put = 0, i;
 	bool win_off;
 	int ret;
 
@@ -8926,6 +8926,11 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
 	win_off = hs->hw_win_off;
+	/* A detach keeps the sound device for the audio that this mode set turns on again. It has failed, so remove it. */
+	for (i = 0; ret < 0 && commit->enable && i < NV_RS_KMS_MAX_HEADS; i++) {
+		if (!dev->heads[i].hw_audio_active && dev->heads[i].hw_audio_cleanup_mask != 0U)
+			kms_audio_disable_head(dev, &dev->heads[i], false);
+	}
 	if (ret == 0) {
 		mutex_lock(&nv_rs_kms_lock);
 		hs->active = commit->enable;

@@ -4600,9 +4600,18 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32
 static int mock_rearm_vblank_rc = 0;
 static int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head) {{ (void)gpu_id; (void)head; return mock_rearm_vblank_rc; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
-    (void)d; (void)hs;
+    (void)d;
     audio_disable_calls++;
-    audio_preserved = pre_modeset;
+    if (hs->hw_audio_active) {{
+        hs->hw_audio_cleanup_dpy_id = hs->hw_audio_dpy_id;
+        hs->hw_audio_cleanup_mask = 1U;
+        hs->hw_audio_active = false;
+    }}
+    if (pre_modeset) {{ /* the sound device stays until the mode set is through */
+        audio_preserved = true;
+        return;
+    }}
+    hs->hw_audio_cleanup_mask = hs->hw_audio_cleanup_dpy_id = 0U;
 }}
 static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{
     (void)d;
@@ -5048,26 +5057,30 @@ int main(void) {{
             assert(kms_commit_head(&dev, &c) == 0);
             c.audio_eld_len = 20U;
             mock_link_train_ok = false;
-            for (step = 0; step < 2; step++) {{
-                if (step) {{
+            /* Only the audio of this display stays for the mode set, and it goes when that fails: 0 and 1 at the link
+             * training, 2 at the detach, whose update never latches. */
+            for (step = 0; step < 3U; step++) {{
+                if (step != 0U) {{
                     c.fb_format = 10U;
                     mock_link_train_ok = true;
                     assert(kms_commit_head(&dev, &c) == 0);
                     mock_link_train_ok = false;
                 }}
                 dev.heads[0].hw_audio_active = true;
-                dev.heads[0].hw_audio_dpy_id = step ? 0x0800U : c.dpy_id;
-                audio_preserved = step != 0;
+                dev.heads[0].hw_audio_dpy_id = step == 1U ? 0x0800U : c.dpy_id;
+                audio_preserved = false;
                 c.fb_format = 8U;
                 clear_logs();
                 expected_addr = addr;
                 expected_latches = latch_waits + 1U;
-                check_detach = true;
-                assert(kms_commit_head(&dev, &c) == -EIO && !check_detach);
-                assert(audio_preserved == (step == 0));
+                check_detach = step != 2U;
+                mock_latch_ok = step != 2U;
+                assert(kms_commit_head(&dev, &c) == (step == 2U ? -ETIMEDOUT : -EIO) && !check_detach);
+                assert(audio_preserved == (step != 1U));
+                assert(!dev.heads[0].hw_audio_active && dev.heads[0].hw_audio_cleanup_mask == 0U);
+                mock_latch_ok = true;
             }}
             c.audio_eld_len = 0U;
-            dev.heads[0].hw_audio_active = false;
             assert(core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].n == 0U);
             mock_link_train_ok = true;
             for (step = 0; step < 2U; step++) {{ /* and once it is off, it stays ours */
