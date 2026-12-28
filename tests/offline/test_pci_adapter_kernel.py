@@ -1146,7 +1146,7 @@ static void test_bar_mmio_and_config_access(void)
     assert(nv_rs_pci_bar1_zero(p, 0x1000, 0x1000) == 0);
     assert(*(u32 *)(g_bar1_mem + 0x1000) == 0u);
 
-    assert(nv_rs_pci_bar1_wc_map(p, 0, 0x2000) == 0);
+    assert(nv_rs_pci_bar1_wc_map(p, 0, 0, 0x2000) == 0);
     u64 wvals[2] = { 0x0102030405060708ULL, 0xfedcba9876543210ULL };
     u64 rvals[2] = { 0, 0 };
     reset_mmio_counts();
