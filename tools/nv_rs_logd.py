@@ -122,7 +122,9 @@ def private_directory(path, create):
     try:
         for i, part in enumerate(parts):
             st = os.fstat(fd)
-            if st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+            # group-writable is accepted for root's own directories: Ubuntu's /var/log is root:syslog 0775
+            shared = 0o002 if st.st_uid == 0 else 0o022
+            if st.st_uid not in (0, os.geteuid()) or st.st_mode & shared and not st.st_mode & stat.S_ISVTX:
                 raise PermissionError(errno.EPERM, "replaceable ancestor", path)
             if not create and i == len(parts) - 1:
                 return

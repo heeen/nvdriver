@@ -1079,6 +1079,17 @@ class RotationBudget(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 d.check_ancestors(os.path.join(tree, "logs"))
 
+    def test_group_writable_directory_of_root_is_accepted(self):
+        real = os.fstat  # Ubuntu's /var/log is root:syslog 0775
+
+        def owned_by(uid, mode):
+            return lambda fd: os.stat_result((d.stat.S_IFDIR | mode, 0, 0, 2, uid, 4, *real(fd)[6:]))
+        with unittest.mock.patch.object(d.os, "fstat", owned_by(0, 0o775)):
+            d.check_ancestors("/var/log/nvidia_rs")
+        for uid, mode in ((0, 0o777), (os.geteuid() or 1, 0o775)):
+            with unittest.mock.patch.object(d.os, "fstat", owned_by(uid, mode)), self.assertRaises(SystemExit):
+                d.check_ancestors("/var/log/nvidia_rs")
+
     def test_dead_recorder_leaves_no_per_cpu_files(self):
         with tempfile.TemporaryDirectory() as root:
             exe, out = os.path.join(root, "trace-cmd"), os.path.join(root, "trace")
