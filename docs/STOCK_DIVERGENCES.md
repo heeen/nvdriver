@@ -5178,3 +5178,21 @@ Existing entries keep their original numbers.
   requests an unimplemented instruction and sees `INVALID_ARGUMENT`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
+
+## GSP-RM falcon requests (GMCAPI)
+
+### SD-1818: a failed falcon request of GSP-RM stops the transport at once
+
+- **Stock:** 620.85.02 `_kgspRpcDrainOneEvent` (`kernel_gsp.c:2116`) prints `GMCAPI event 0x%08x failed` and returns
+  `NV_OK`, so RPCs are still sent. If GSP-RM stays suspended for the request, they time out, and at the latest the third
+  timeout (`RmGspRpcTimeoutGpuResetThreshold`, `kernel_gsp.c:3888`, `:4075`) sets `bFatalError`.
+- **nvdriver:** the first failed or refused falcon request (`EXEC_GENERIC_BOOTLOADER`, `EXEC_HS_BINARY`) stops the
+  transport: every later RPC fails with `ENODEV` until the GPU is booted again, and a sleep does not save GSP-RM.
+- **Why:** GSP-RM may still be suspended for the request. Each RPC would then wait for its whole deadline under the RM
+  lock, and the mailbox bit that says "suspended for a sleep" would be ambiguous.
+- **Stock's likely reason:** guess: a request can fail without leaving GSP-RM suspended, and the timeout count already
+  ends the other case.
+- **Suspect it when:** the log has `GSP-RM transport stopped after a failed falcon request` and every RM call fails from
+  there on, where stock logs one failed event and keeps working.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`failed_falcon_request`).
+- **Status:** open.
