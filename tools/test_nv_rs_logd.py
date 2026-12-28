@@ -1132,6 +1132,18 @@ class RotationBudget(unittest.TestCase):
             with unittest.mock.patch.object(d.os, "fstat", owned_by(uid, mode)), self.assertRaises(SystemExit):
                 d.check_ancestors("/var/log/nvidia_rs")
 
+    def test_helper_from_a_relative_path_entry_is_named_absolutely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, "bin"))
+            exe = os.path.join(tmp, "bin", "zstd")
+            with open(exe, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(exe, 0o755)
+            code = f"import sys; sys.path.insert(0, {os.path.dirname(d.__file__)!r}); import nv_rs_logd; print(nv_rs_logd.ZSTD)"
+            out = d.subprocess.run([sys.executable, "-c", code], cwd=tmp, env={**os.environ, "PATH": "bin:/usr/bin:/bin"},
+                                   capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+            self.assertEqual(out, os.path.realpath(exe))
+
     def test_dead_recorder_leaves_no_per_cpu_files(self):
         with tempfile.TemporaryDirectory() as root:
             exe, out = os.path.join(root, "trace-cmd"), os.path.join(root, "trace")

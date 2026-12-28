@@ -60,6 +60,8 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsp_log_decode as g  # noqa: E402
 
+# --root becomes the working directory, so what a relative PATH entry finds has to be named from the start directory.
+os.environ["PATH"] = os.pathsep.join(map(os.path.abspath, os.get_exec_path()))
 ZSTD = shutil.which("zstd")
 COMPRESSED = (".zst", ".gz")
 DIR_MODE, FILE_MODE = 0o700, 0o600
