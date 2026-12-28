@@ -4556,7 +4556,7 @@ static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *m
 		return -EINVAL;
 	mutex_lock(&mem->bar1_lock);
 	done = mem->bar1_phys != 0;
-	if (!done && mem->bar1_revoked)
+	if (mem->bar1_revoked)
 		rc = -ENODEV;
 	mutex_unlock(&mem->bar1_lock);
 	if (done || rc)

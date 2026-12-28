@@ -502,6 +502,10 @@ int run_tests(void) {
         return 38;
     if (live_bar1_cookies != 1 || live_rm_mem != 1 || live_rm_ctx != 1 || live_ida_slots != 1)
         return 39;
+    /* After a revocation the address is still there until the free, but a new mmap must not get it. */
+    mem->bar1_revoked = true;
+    if (kms_map_bar1(&dev, mem) != -ENODEV || bar1_map_calls != 1) return 64;
+    mem->bar1_revoked = false;
 
     /* Free must unmap BAR1 BEFORE RM_FREE(ctx) and RM_FREE(mem) and leak nothing. */
     reset_evs();
