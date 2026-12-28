@@ -2658,6 +2658,16 @@ impl Ga10xGsp {
         (rptr + q.count - wptr - 1) % q.count
     }
 
+    /// [`Self::cmdq_room`] of the queue this GSP-RM reads now: a driver profile's has its own ring (`mq`), and leaves
+    /// `queues` empty. 0 when the write pointer is not usable.
+    fn cmdq_free(&mut self) -> u32 {
+        if self.gmc {
+            return self.mq.tx_free_space(&mut PciRegIo(self.pci, None));
+        }
+        let wptr = self.shm_rd32(self.queues.cmdq_write_ptr());
+        if wptr < self.queues.count { self.cmdq_room(wptr) } else { 0 }
+    }
+
     fn msgq_used(&self) -> u32 {
         let q = self.queues;
         let w = self.shm_rd32(q.msgq_write_ptr()) % q.count;
@@ -3921,12 +3931,10 @@ impl Ga10xGsp {
     /// Whether a one-page RPC that teardown can do without may be sent: none is overdue ([`Self::rpc_timed_out`]), and
     /// it would not keep the unload request from being sent, neither by one more timeout, which could make GSP-RM fatal,
     /// nor by taking the last free page of the command queue.
-    pub(crate) fn may_send_optional_rpc(&self) -> bool {
-        let wptr = self.shm_rd32(self.queues.cmdq_write_ptr());
+    pub(crate) fn may_send_optional_rpc(&mut self) -> bool {
         !self.rpc_timed_out
             && self.rpc_timeouts.saturating_add(1) < RPC_TIMEOUT_RESET_THRESHOLD
-            && wptr < self.queues.count
-            && self.cmdq_room(wptr) >= 2
+            && self.cmdq_free() >= 2
     }
 
     /// Keeps [`Self::rpc_timed_out`]: a timeout sets it, a reply clears it, another error leaves it.
@@ -7511,6 +7519,16 @@ fn a_late_reply_shows_that_gsp_rm_answers() {
         for (room, may) in [(0, false), (1, false), (2, true)] {
             gsp.shm_wr32(q.cmdq_read_ptr(), (wptr + 1 + room) % q.count).unwrap();
             assert_eq!((gsp.cmdq_room(wptr), gsp.may_send_optional_rpc()), (room, may));
+        }
+    });
+    // a driver profile's GSP-RM has another command queue
+    with_test_gmc_pci(&[], |gsp| {
+        let mut regs = PciRegIo(gsp.pci, None);
+        let entries = gsp.mq.tx_free_space(&mut regs);
+        assert!(gsp.may_send_optional_rpc());
+        for (sent, may) in [(entries - 2, true), (1, false), (1, false)] {
+            assert_eq!(gsp.mq.tx_submit(&mut regs, sent), 0);
+            assert_eq!(gsp.may_send_optional_rpc(), may);
         }
     });
 }
