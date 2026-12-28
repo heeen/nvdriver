@@ -88,8 +88,13 @@ done
 for m in "${DRIVER_MOD}" nvidia nvidia_rs nouveau; do
   lsmod | grep -q "^${m} " || continue
   echo "FATAL: ${m} module still loaded"
-  reloaded=0
-  if [ -n "$unbound" ] && ! lsmod | grep -q '^nvidia_rs '; then
+  reloaded=0 replaced=""
+  for dev in $unbound; do # loading the module would bind another GPU at the same address too
+    [ -n "${dev#*=}" ] && [ "$(device_id "${dev%%=*}")" = "${dev#*=}" ] || replaced="$replaced ${dev%%=*}"
+  done
+  if [ -n "$replaced" ]; then
+    echo "  not the GPU that was unbound:$replaced. nvidia_rs is not loaded again; check the GPUs, then load it by hand."
+  elif [ -n "$unbound" ] && ! lsmod | grep -q '^nvidia_rs '; then
     if modprobe nvidia_rs; then
       reloaded=1
     else

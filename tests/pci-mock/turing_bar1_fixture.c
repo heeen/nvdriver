@@ -53,7 +53,7 @@ typedef uint16_t u16;
 
 struct device { int unused; };
 struct pci_dev { struct device dev; u16 device; int enables, cfg_size; };
-static int assigned_size = BAR1_SIZE;
+static u32 assigned_size = BAR1_SIZE;
 static u32 config[0x400], mmio[0x101010 / 4];
 static int read_error_at, read_error_skip, write_error_at, errors;
 static bool gone, read_error_once;

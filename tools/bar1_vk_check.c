@@ -99,15 +99,25 @@ int main(int argc, char **argv)
     VkInstance inst;
     CHECK(vkCreateInstance(&ici, NULL, &inst), "vkCreateInstance");
 
-    VkPhysicalDevice pds[8], pd = VK_NULL_HANDLE;
-    uint32_t npd = 8;
-    CHECK(vkEnumeratePhysicalDevices(inst, &npd, pds), "vkEnumeratePhysicalDevices");
+    VkPhysicalDevice *pds = NULL, pd = VK_NULL_HANDLE;
+    uint32_t npd;
+    VkResult listed;
+    do {
+        CHECK(vkEnumeratePhysicalDevices(inst, &npd, NULL), "vkEnumeratePhysicalDevices");
+        free(pds);
+        pds = calloc(npd + 1, sizeof(*pds));
+        if (!pds)
+            return fail("calloc", VK_ERROR_OUT_OF_HOST_MEMORY);
+        listed = vkEnumeratePhysicalDevices(inst, &npd, pds);
+    } while (listed == VK_INCOMPLETE);
+    CHECK(listed, "vkEnumeratePhysicalDevices");
     VkPhysicalDeviceProperties props;
     for (uint32_t i = 0; i < npd && pd == VK_NULL_HANDLE; i++) {
         vkGetPhysicalDeviceProperties(pds[i], &props);
         if (props.vendorID == 0x10de)
             pd = pds[i];
     }
+    free(pds);
     if (pd == VK_NULL_HANDLE)
         return fail("no NVIDIA Vulkan device", VK_ERROR_INITIALIZATION_FAILED);
     printf("BAR1VK_DEVICE %s\n", props.deviceName);

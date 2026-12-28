@@ -31,7 +31,7 @@ cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tes
 cc -std=gnu11 -Wall -Wextra -Werror -I "$TASK_OUT" tests/pci-mock/turing_bar1_fixture.c -o "$TASK_OUT/turing-bar1-fixture"
 "$TASK_OUT/turing-bar1-fixture"
 # Exercise the argument parser without Vulkan headers or a GPU.
-{ sed -n -e '/^#include <std/p' -e '/^#define MIB /,/^#define MAX_CHUNKS /p' \
+{ sed -n -e '/^#include <st[dr]/p' -e '/^#define MIB /,/^#define MAX_CHUNKS /p' \
         -e '/^int main(/,/^    const VkDeviceSize CHUNK/{ /CHUNK =/!p; }' tools/bar1_vk_check.c
   echo '    return 0; }'
 } >"$TASK_OUT/bar1-args.c"

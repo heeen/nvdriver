@@ -172,6 +172,19 @@ class ResizeBar1(unittest.TestCase):
         self.assertEqual((self.fake / "modprobe").read_text(), "nvidia_rs\n")
         self.assertEqual((driver / "bind").read_text(), f"{GPU}\n")
 
+    def test_no_reload_when_the_gpu_was_replaced(self):
+        driver, _ = self.loaded_driver()
+        gpu = self.port / GPU
+        with open(self.fake / "bin/lsmod", "a") as f:
+            f.write('\necho "nouveau 1 1"\n')
+        with open(self.fake / "bin/rmmod", "a") as f:
+            f.write(f'if [ "$1" = nvidia_rs ]; then mv "{gpu}" "$FAKE/removed" && cp -r "$FAKE/removed" "{gpu}"; fi\n')
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"not the GPU that was unbound: {GPU}.", r.stdout)
+        self.assertFalse((self.fake / "modprobe").exists())
+        self.assertFalse((driver / "bind").exists())
+
     def test_rollback_uses_the_original_config(self):
         old = self.config.read_bytes()
         replacement = bytearray(old)
