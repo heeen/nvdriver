@@ -998,10 +998,11 @@ class RotationBudget(unittest.TestCase):
             for name in ("current.log", "state.json"):
                 os.link(outside, os.path.join(tree, name))
             os.symlink(outside, os.path.join(tree, "gsp-1.log"))
+            os.symlink(root, os.path.join(tree, "gsp-2.log"))  # to a directory
             d.privatize_tree(tree)
             self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
-            # our own log stays one when a snapshot linked it; the symlink is set aside
-            self.assertEqual([re.sub("-.*", "", n) for n in sorted(os.listdir(tree))], ["current.log", "foreign", "state.json"])
+            # our own log stays one when a snapshot linked it; the symlinks are set aside
+            self.assertEqual([re.sub("-.*", "", n) for n in sorted(os.listdir(tree))], ["current.log", "foreign", "foreign", "state.json"])
 
     def test_a_log_of_another_user_is_kept_but_not_taken_for_one_of_the_gpu(self):
         with tempfile.TemporaryDirectory() as tree:
@@ -1263,6 +1264,15 @@ class Timeline(unittest.TestCase):
                 for wall, mono, gsp in rows:
                     f.write(f"{d.iso_ns(wall)} {mono} {gsp} LOGRM site 0x1\n")
             events, _ = tl.gsp_events_for_members([p])
+            self.assertEqual([t for t, _ in events], [10**12 + 10 * 10**9, 10**12 + 12 * 10**9])
+            # the same two lines, each in a segment of its own that was rotated when the clock showed the line's time
+            for wall, mono, gsp in rows:
+                with unittest.mock.patch.object(d.time, "time_ns", return_value=wall):
+                    seg = d.segment_name(root, "gsp", ".log")
+                with open(seg, "w") as f:
+                    f.write(f"{d.iso_ns(wall)} {mono} {gsp} LOGRM site 0x1\n")
+            open(p, "w").close()
+            events, _ = tl.gsp_events_for_members([root])
             self.assertEqual([t for t, _ in events], [10**12 + 10 * 10**9, 10**12 + 12 * 10**9])
 
 

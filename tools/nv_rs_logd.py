@@ -41,11 +41,13 @@ events of a module loaded after trace-cmd started are not enabled.
 Usage (root): nv_rs_logd.py [--root /var/log/nvidia_rs] [--trace] [--fw gsp_tu10x.bin]
 """
 import argparse
+import calendar
 import errno
 import fcntl
 import gzip
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -79,8 +81,14 @@ def iso_ns(t_ns):
 
 
 def segment_name(directory, prefix, ext):
-    """A new, unused <prefix>-<UTC ns><ext> in `directory` (names sort by time)."""
+    """A new, unused <prefix>-<UTC ns><ext> in `directory`. Names sort in the order they were given: after the clock was
+    set back, the time in the name is the newest name's, not the wall clock's."""
     t = time.time_ns()
+    stamps = (re.match(re.escape(prefix) + r"-(\d{8}T\d{6})\.(\d{9})Z\.", n) for n in os.listdir(directory))
+    newest = max((m.groups() for m in stamps if m), default=None)
+    if newest:
+        s = calendar.timegm(time.strptime(newest[0], "%Y%m%dT%H%M%S"))
+        t = max(t, s * 1_000_000_000 + int(newest[1]) + 1)
     while True:
         s, ns = divmod(t, 1_000_000_000)
         path = os.path.join(directory, f"{prefix}-{time.strftime('%Y%m%dT%H%M%S', time.gmtime(s))}.{ns:09d}Z{ext}")
@@ -148,9 +156,10 @@ def privatize_tree(root):
     The mode of a symlink's target and of a file of another user or with a second name stays: it may be outside `root`.
     A symlink or a file of another user under a log's name is renamed, so that neither this daemon nor the timeline takes
     it for a log of the GPU; `open_regular` refuses the others later."""
-    for d, _, files in os.walk(root):
+    for d, dirs, files in os.walk(root):
         make_private_dir(d)
-        for f in files:
+        # os.walk lists a symlink to a directory among the directories
+        for f in files + [n for n in dirs if os.path.islink(os.path.join(d, n))]:
             p = os.path.join(d, f)
             try:
                 st = os.lstat(p)
