@@ -7653,7 +7653,7 @@ fn a_late_reply_shows_that_gsp_rm_answers() {
         let entries = gsp.mq.tx_free_space(&mut regs);
         assert!(gsp.may_send_optional_rpc());
         for (sent, may) in [(entries - 2, true), (1, false), (1, false)] {
-            assert_eq!(gsp.mq.tx_submit(&mut regs, sent), 0);
+            assert_eq!(gsp.mq.tx_submit(&mut regs, sent), Ok(()));
             assert_eq!(gsp.may_send_optional_rpc(), may);
         }
     });
@@ -7693,7 +7693,7 @@ fn an_owed_ack_leaves_the_last_free_page_to_the_unload_request() {
     with_test_gmc_pci(&[], |gsp| {
         let mut regs = PciRegIo(gsp.pci, None);
         let entries = gsp.mq.tx_free_space(&mut regs);
-        assert_eq!(gsp.mq.tx_submit(&mut regs, entries - 1), 0);
+        assert_eq!(gsp.mq.tx_submit(&mut regs, entries - 1), Ok(()));
         gsp.ecc_acks_owed = 1;
         gsp.flush_async_with(true);
         assert_eq!((gsp.cmdq_free(), gsp.ecc_acks_owed), (1, 1));
