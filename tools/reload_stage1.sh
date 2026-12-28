@@ -46,7 +46,8 @@ nv_rs_desktop_release "${KVER}"
 # lsmod, not /sys/module: nvidia_rs and nvidia_rs_modeset present nvidia, nvidia_uvm and nvidia_modeset there as
 # compat links
 module_loaded() { # module_loaded MODULE
-    lsmod | awk '{print $1}' | grep -qx "$1"
+    # reads the list to its end: with pipefail, a match that closes the pipe early would count as "not loaded"
+    lsmod | awk -v m="$1" '$1 == m { found = 1 } END { exit !found }'
 }
 # Stage 1 is the default, including a 580 reload while Stage 2 is running. A driver profile's reload keeps the stage
 # that is loaded.
