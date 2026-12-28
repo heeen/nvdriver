@@ -238,6 +238,7 @@ typedef unsigned int pci_ers_result_t;
 struct pci_error_handlers {
     pci_ers_result_t (*error_detected)(struct pci_dev *dev, pci_channel_state_t state);
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
+    void (*reset_done)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
 };
 
@@ -647,6 +648,9 @@ int nv_rs_acpi_power_register(struct pci_dev *p) { (void)p; mock_acpi_reg_calls+
 void nv_rs_acpi_power_unregister(struct pci_dev *p) { (void)p; mock_acpi_unreg_calls++; }
 
 static int mock_hwmon_reg_calls = 0, mock_hwmon_unreg_calls = 0;
+/* turing_bar1.c: the option is off */
+int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; return 0; }
+int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev) { (void)pdev; return 0; }
 int nv_rs_hwmon_register(struct pci_dev *p) { (void)p; mock_hwmon_reg_calls++; return 0; }
 void nv_rs_hwmon_unregister(struct pci_dev *p) { (void)p; mock_hwmon_unreg_calls++; }
 

@@ -872,6 +872,8 @@ void pci_release_resource(struct pci_dev *p, int bar) { (void)p; (void)bar; }
 int pci_assign_resource(struct pci_dev *p, int bar) { (void)p; (void)bar; return 0; }
 void pci_assign_unassigned_bus_resources(struct pci_bus *bus) { (void)bus; }
 
+/* turing_bar1.c: the option is off */
+int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; return 0; }
 int nv_rs_sriov_is_verified_reveal_target(const struct pci_dev *pdev) { (void)pdev; return 0; }
 bool nv_rs_gsp_after_reset_regs(u32 boot0, u32 boot42, u32 (*regs)[5]) {
     (void)boot0; (void)boot42;

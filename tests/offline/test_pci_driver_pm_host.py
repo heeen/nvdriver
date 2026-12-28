@@ -337,6 +337,7 @@ struct pci_dev;
 struct pci_error_handlers {
     pci_ers_result_t (*error_detected)(struct pci_dev *dev, pci_channel_state_t state);
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
+    void (*reset_done)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
 };
 struct pci_driver {
@@ -972,6 +973,9 @@ void nv_rs_rmapi_stop_backing_reclaim(void) {}
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
+/* turing_bar1.c: the option is off */
+int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; return 0; }
+int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev) { (void)pdev; return 0; }
 int nv_rs_hwmon_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_hwmon_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_acpi_power_init(void) { return 0; }
