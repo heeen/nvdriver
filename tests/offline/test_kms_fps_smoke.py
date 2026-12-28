@@ -3,6 +3,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -64,6 +65,25 @@ class KmsFpsSmokeTests(unittest.TestCase):
         result = run_smoke("#!/bin/sh\ntrap '' TERM\nsleep 30\n", frames="1", min_fps="1")
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("did not render", result.stdout)
+
+    def test_sigterm_to_the_script_stops_kmscube_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kmscube, pidfile = Path(tmp) / "kmscube", Path(tmp) / "pid"
+            kmscube.write_text(f"#!/bin/sh\necho $$ >'{pidfile}.new'\nmv '{pidfile}.new' '{pidfile}'\nexec sleep 30\n")
+            kmscube.chmod(0o755)
+            env = {**os.environ, "PATH": tmp + os.pathsep + os.environ.get("PATH", ""), "TMPDIR": tmp}
+            with subprocess.Popen(["sh", str(SCRIPT), "/dev/dri/card0", "300", "10", "none"],
+                                  stdout=subprocess.PIPE, text=True, env=env) as script:
+                deadline = time.monotonic() + 10
+                while not pidfile.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                pid = int(pidfile.read_text())
+                script.terminate()
+                out, _ = script.communicate(timeout=20)
+            self.assertEqual(script.returncode, 1, out)
+            self.assertIn("interrupted", out)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
 
 if __name__ == "__main__":

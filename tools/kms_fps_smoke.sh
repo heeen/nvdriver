@@ -43,7 +43,13 @@ OUT=$TMP/out
 # A FIFO opened for reading and writing stays open and empty.
 mkfifo "$TMP/stdin" || exit 1
 rc=0
-timeout -k "$KILL_AFTER" "$LIMIT" kmscube "$@" >"$OUT" 2>&1 0<>"$TMP/stdin" || rc=$?
+# In the background, so that a signal to this script ends the wait at once. timeout passes the SIGTERM on to kmscube and
+# kills it after KILL_AFTER, so nothing holds the display when the script returns.
+pid=
+trap '[ -z "$pid" ] || { kill -TERM "$pid" 2>/dev/null; wait "$pid"; }; echo "FAIL: interrupted"; exit 1' HUP INT TERM
+timeout -k "$KILL_AFTER" "$LIMIT" kmscube "$@" >"$OUT" 2>&1 0<>"$TMP/stdin" &
+pid=$!
+wait "$pid" || rc=$?
 if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     echo "FAIL: kmscube did not render $FRAMES frames within ${LIMIT}s (below $((FRAMES / LIMIT)) fps)"
     exit 2
