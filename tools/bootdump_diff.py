@@ -315,6 +315,8 @@ def section_fixed(out, title, tag, fields, size, stock, ours):
         elif len(blob) != size or None in blob:
             out.append("  %s: %d bytes reassembled%s (expected %d)"
                        % (who, len(blob), ", with gaps" if None in blob else "", size))
+            if len(blob) > size:  # diff_fields() does not look past the structure
+                tally.diff += 1
     if a is None and b is None:
         tally.missing += 1
         return tally
