@@ -705,6 +705,30 @@ fn exec_generic_bootloader_matches_reference_trace_on_every_profile() {
 }
 
 #[test]
+fn fwsec_rejects_short_imem_before_writing_code() {
+    let mut io = HsLog {
+        regs: std::vec![0; 0x4000],
+        mode: "idle",
+        dma_reads: 0,
+        fail: "",
+        log: Vec::new(),
+    };
+    io.regs[0x108 / 4] = 1;
+    let result = setup_loader(
+        &mut io,
+        &[0; 84],
+        4,
+        crate::gpu::kchan::ADDR_SYSMEM,
+        crate::gpu::kchan::MEMORY_CACHED,
+        &GenericBl::TU102,
+        false,
+    );
+    assert_eq!(result, Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT.0));
+    assert_eq!(io.regs[0x180 / 4], 0);
+    assert_eq!(io.regs[0x104 / 4], 0);
+}
+
+#[test]
 fn bundled_generic_bl_fits_its_code_size() {
     let bl = GenericBl::TU102;
     assert!(bl.image.len() >= bl.code_size.next_multiple_of(256) as usize);
