@@ -398,7 +398,11 @@ fn the_stated_gb20x_firmware_is_what_each_profile_requests() {
                 gsp_ucode::fmc_firmware_name(Gb20x).unwrap(),
             ];
             let requested = core::array::from_fn::<_, 2, _>(|i| {
-                if names[i].is_empty() { fallback[i] } else { names[i] }
+                if names[i].is_empty() {
+                    fallback[i]
+                } else {
+                    names[i]
+                }
             });
             let entry = if names == ["", ""] {
                 std::string::String::new()

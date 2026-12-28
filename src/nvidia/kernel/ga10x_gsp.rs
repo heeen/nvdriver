@@ -6443,8 +6443,8 @@ impl Ga10xGsp {
         )
     }
 
-    /// Stock logs the failure and relies on RPC timeouts. Stop immediately because the core may still
-    /// be suspended, leaving RPCs waiting under the RM lock and the sleep mailbox bit ambiguous.
+    /// stock divergence SD-1818: stock logs the failure and relies on RPC timeouts. Stop immediately because the core
+    /// may still be suspended, leaving RPCs waiting under the RM lock and the sleep mailbox bit ambiguous.
     #[cold]
     fn failed_falcon_request(&mut self, what: &'static [u8], value: u32) -> Result<(), i32> {
         self.error(what, u64::from(value), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
