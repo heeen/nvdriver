@@ -112,7 +112,13 @@ def make_private_dir(path):
     private_directory(path, True)
 
 
-def private_directory(path, create):
+def enter_private_dir(path):
+    """Make `path` private and the working directory. Relative paths then stay in it, whoever renames one of its
+    ancestors later: the group of a group-writable one can."""
+    private_directory(path, True, True)
+
+
+def private_directory(path, create, enter=False):
     parts = os.fspath(path).split(os.sep)
     if ".." in parts:
         raise PermissionError(errno.EPERM, "parent traversal", path)
@@ -138,9 +144,11 @@ def private_directory(path, create):
             os.close(fd)
             fd = child
         if create:
-            if not parts or os.fstat(fd).st_uid != os.geteuid():
+            if not parts and (enter or os.path.isabs(path)) or os.fstat(fd).st_uid != os.geteuid():
                 raise PermissionError(errno.EPERM, "unsafe directory", path)
             os.fchmod(fd, DIR_MODE)
+        if enter:
+            os.fchdir(fd)
     finally:
         os.close(fd)
 
@@ -232,7 +240,6 @@ def compress(path):
 
     The archive is written under a temporary name the timeline does not list, then renamed into place.
     The source stays if compression fails."""
-    path = os.path.abspath(path)  # a relative --root may begin with "-"
     ext = ".zst" if ZSTD else ".gz"
     tmp, final = compress_tmp(path, ext), path + ext
     try:
@@ -583,10 +590,14 @@ class Gpu:
     def collect(self):
         """One poll into the log. What cannot be written is read again by the next poll."""
         state, held = dict(self.state), dict(self.held)
-        if self.append(self.poll()):
+        written = False
+        try:
+            written = self.append(self.poll())
+        finally:  # a read that fails in a later ring has moved the earlier ones on already
+            if not written:
+                self.state, self.held = state, held
+        if written:
             self.save_state()
-        else:
-            self.state, self.held = state, held
 
     def save_state(self):
         """A failure is logged and tried again at the next poll: the other GPUs' rings must not wait for it."""
@@ -712,7 +723,10 @@ def main():
         show, guess = g.annotators("")
     os.umask(0o077)
     check_ancestors(a.root)
-    make_private_dir(a.root)
+    a.debugfs = os.path.abspath(a.debugfs)
+    log(f"--root {a.root}: paths below are relative to it")
+    enter_private_dir(a.root)
+    a.root = "."
     lock = lock_root(a.root)
     privatize_tree(a.root)
     budget = lambda: enforce_budget(a.root, a.budget_bytes)

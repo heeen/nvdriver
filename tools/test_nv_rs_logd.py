@@ -371,6 +371,7 @@ class Drain(unittest.TestCase):
         gpu.close()
 
     def test_idle_gpu_stays_registered(self):
+        self.addCleanup(os.chdir, os.getcwd())
         bdf = "0000:01:00.0"
         debug = os.path.join(self.dir, "debug")
         os.makedirs(os.path.join(debug, bdf))
@@ -382,6 +383,44 @@ class Drain(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 d.main()
             trace.return_value.restart.assert_called_once()
+
+    def test_a_replaced_root_gets_no_log(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        root, debug, target, moved = (os.path.join(self.dir, n) for n in ("root", "debug", "target", "moved"))
+        os.makedirs(target)
+        os.makedirs(debug)
+
+        def swap(_seconds):  # as the group of a group-writable parent can
+            if os.path.exists(moved):
+                raise KeyboardInterrupt
+            os.rename(root, moved)
+            os.symlink(target, root)
+            os.makedirs(os.path.join(debug, "0000:01:00.0"))
+            write_stream(os.path.join(debug, "0000:01:00.0", "gsp_logs"), [])
+        args = ["logd", "--root", root, "--debugfs", debug, "--fw", ""]
+        with unittest.mock.patch.object(sys, "argv", args), unittest.mock.patch.object(d.time, "sleep", swap):
+            self.assertRaises(KeyboardInterrupt, d.main)
+        self.assertEqual(os.listdir(target), [])
+        self.assertTrue(os.path.getsize(os.path.join(moved, "gsp", "0000:01:00.0", "current.log")))
+
+    def test_a_ring_that_cannot_be_read_does_not_lose_the_one_before(self):
+        rings = self.rings()
+        for ring, site in zip(rings, (0x1000, 0x600_0000)):
+            ring.record(site, [])
+        write_stream(self.path, rings)
+        gpu, pread = self.gpu(), os.pread
+        second = g.HDR + len(rings[0].bytes())
+
+        def gone(fd, n, off):
+            if off >= second:
+                raise OSError(errno.ENODEV, "gone")
+            return pread(fd, n, off)
+        with unittest.mock.patch.object(d.os, "pread", gone):
+            self.assertRaises(OSError, gpu.collect)
+        gpu.collect()
+        gpu.close()
+        with open(gpu.segs.path) as f:
+            self.assertEqual(sorted(r[0] for r in parsed(f)[0]), ["LOGINIT", "LOGRM"])
 
     def test_first_held_loss_survives_restart(self):
         ring, _ = self.rings()
@@ -397,8 +436,14 @@ class Drain(unittest.TestCase):
         gpu.close()
 
     def test_failed_rollback_is_quarantined(self):
-        gpu = self.gpu()
-        with unittest.mock.patch.object(d.os, "write", side_effect=[1, OSError(errno.ENOSPC, "full")]), \
+        gpu, write, calls = self.gpu(), os.write, []
+
+        def disk_full(fd, data):
+            calls.append(fd)
+            if len(calls) > 1:
+                raise OSError(errno.ENOSPC, "full")
+            return write(fd, data[:1])
+        with unittest.mock.patch.object(d.os, "write", disk_full), \
                 unittest.mock.patch.object(d.os, "ftruncate", side_effect=OSError(errno.EIO, "failed")):
             self.assertFalse(gpu.append(["line"]))
         self.assertTrue(gpu.append(["line"]))
@@ -1072,9 +1117,6 @@ class RotationBudget(unittest.TestCase):
             self.assertEqual(os.stat(target).st_mode & 0o777, 0o755)
             self.assertEqual(os.listdir(target), [])
             d.check_ancestors(os.path.join(tree, "not", "there", "yet"))
-            os.chmod(tree, 0o775)
-            with self.assertRaises(SystemExit):
-                d.check_ancestors(os.path.join(tree, "logs"))
             os.chmod(tree, 0o777)
             with self.assertRaises(SystemExit):
                 d.check_ancestors(os.path.join(tree, "logs"))
@@ -1247,6 +1289,20 @@ class Timeline(unittest.TestCase):
                     sites = [t.split("site ")[1] for _, t in events]
                     # the third call (second listing) fixes the set of files: a later rotation is not part of it
                     self.assertEqual(sites, ["0x1", "0x2", "0x3"] if step < 3 else ["0x1", "0x2"])
+
+    def test_a_rotation_that_failed_does_not_hide_the_current_log(self):
+        with tempfile.TemporaryDirectory() as root:
+            cur, tries = os.path.join(root, "current.log"), []
+            with open(cur, "w") as f:
+                f.write("line\n")
+
+            def between_the_renames(path, **kw):
+                tries.append(path)
+                if len(tries) == 1:
+                    raise FileNotFoundError(path)
+                return open(path, **kw)
+            with unittest.mock.patch.object(tl, "open", between_the_renames, create=True):
+                self.assertEqual(tl.gsp_texts(root), {cur: ["line"]})
 
     def test_endless_rotation_does_not_hang_the_reader(self):
         with tempfile.TemporaryDirectory() as root:

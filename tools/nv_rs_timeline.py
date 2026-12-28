@@ -64,7 +64,7 @@ def _seconds_ns(text):
 
 def open_text(path):
     if path.endswith(".zst"):
-        out = subprocess.run(["zstd", "-dc", path], check=True, capture_output=True).stdout
+        out = subprocess.run(["zstd", "-dc", os.path.abspath(path)], check=True, capture_output=True).stdout
         return out.decode(errors="replace").splitlines()
     if path.endswith(".gz"):
         with gzip.open(path, "rt", errors="replace") as f:
@@ -110,12 +110,14 @@ def gsp_texts(path):
     cur = os.path.join(path, "current.log")
     for _ in range(SNAPSHOT_TRIES):
         segs = _list_gsp_dir(path)
+        missing = False
         try:
             newest = open(cur, errors="replace")
         except FileNotFoundError:  # not there yet, or between the two steps of a rotation
-            newest = io.StringIO()
+            newest, missing = io.StringIO(), True
         with newest:
-            if set(_list_gsp_dir(path)) <= set(segs):
+            # a rotation that failed gives `current.log` its name back
+            if set(_list_gsp_dir(path)) <= set(segs) and not (missing and os.path.exists(cur)):
                 texts = {seg: _read_gsp_file(seg) for seg in segs}
                 return {**texts, cur: newest.read().splitlines()}
     raise SystemExit(f"nv_rs_timeline: {path}: rotated during each of {SNAPSHOT_TRIES} listings")
