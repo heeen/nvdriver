@@ -5146,20 +5146,6 @@ err_release:
 	return ret;
 }
 
-/* scanout_bind_lock is held. Vidmem keeps `vidmem_rc`. Sysmem that cannot be
- * scanned out is marked no_scanout so ADDFB2 still succeeds and the plane check
- * returns -EINVAL (stock leaves pSurface NULL: nvidia-drm-fb.c:167,236,
- * nvidia-drm-crtc.c:1241). Skip the mark when a ContextDma is already bound. */
-static int kms_scanout_refuse_locked(struct nv_rs_kms_device *dev,
-				     struct nv_rs_kms_memory *mem,
-				     int vidmem_rc)
-{
-	if (!mem->is_vidmem && READ_ONCE(mem->rm_ctxdma_handle) == 0U)
-		mem->no_scanout = 1;
-	mutex_unlock(&dev->scanout_bind_lock);
-	return mem->is_vidmem ? vidmem_rc : 0;
-}
-
 /* Lazy scanout ContextDma allocation & channel binding (matches ogkm-620.73.04
  * nvkms-kapi.c:1677-1804): offscreen Vulkan/DMA-BUF imports never consume
  * MODESET_CTXS or display channel bindings unless promoted to a DRM FB. */
@@ -5173,9 +5159,14 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 		return -EINVAL;
 	if (smp_load_acquire(&mem->rm_ctxdma_handle) != 0U)
 		return 0;
-	if (!dev->rm_disp_ready || dev->caps.window_channel_class >= 0xc97eU ||
-	    mem->no_scanout)
+	if (!dev->rm_disp_ready || dev->caps.window_channel_class >= 0xc97eU)
 		return 0;
+	if (!mem->is_vidmem) {
+		/* As stock: ADDFB2 succeeds and the plane check returns -EINVAL (no NVKMS surface: nvidia-drm-fb.c:167,236,
+		 * nvidia-drm-crtc.c:1241). No ContextDma is tried: a TU104 binds one and then refuses the window update. */
+		WRITE_ONCE(mem->no_scanout, 1);
+		return 0;
+	}
 
 	/* Lock order: scanout_bind_lock -> nv_rs_rm_api_lock -> nv_rs_rmapi_lock
 	 * (never hold nv_rs_kms_lock across GSP/RM calls). */
@@ -5186,14 +5177,10 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 	}
 
 	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
-	if ((mem->is_vidmem && !entry->scanout_vram_valid) || !mem->rm_mem_handle ||
+	if (!entry->scanout_vram_valid || !mem->rm_mem_handle ||
 	    !entry->fb_slot || !mem->size) {
-		/* kms_alloc_memory still returns sysmem after attach fails, so the
-		 * RM handle or slot can be missing (stock divergence SD-1964d). */
-		if (!mem->is_vidmem)
-			(void)kms_fail(0, "mem 0x%x: sysmem missing scanout prerequisites; not scannable",
-				       mem->rm_mem_handle);
-		return kms_scanout_refuse_locked(dev, mem, -EINVAL);
+		mutex_unlock(&dev->scanout_bind_lock);
+		return -EINVAL;
 	}
 
 	/* If a previous failed bind left context cleanup unconfirmed, confirm the
@@ -5201,10 +5188,8 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 	if (entry->unconfirmed_ctxdma_handle) {
 		if (!kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE,
 					   entry->unconfirmed_ctxdma_handle)) {
-			if (!mem->is_vidmem)
-				(void)kms_fail(0, "mem 0x%x: sysmem ContextDma cleanup unconfirmed; not scannable",
-					       mem->rm_mem_handle);
-			return kms_scanout_refuse_locked(dev, mem, -ENOMEM);
+			mutex_unlock(&dev->scanout_bind_lock);
+			return -ENOMEM;
 		}
 		entry->unconfirmed_ctxdma_handle = 0;
 	}
@@ -5217,19 +5202,13 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 					   mem->block_linear, &freed)) {
 			if (!freed)
 				entry->unconfirmed_ctxdma_handle = h_ctx;
-			/* A sysmem surface display cannot reach (stock: the commit fails with
-			 * EINVAL, not the FB creation): the plane check refuses it. Stock never
-			 * tries the ContextDma for sysmem (stock divergence SD-1964d). */
-			if (!mem->is_vidmem)
-				(void)kms_fail(0, "mem 0x%x: sysmem ContextDma alloc/bind failed; not scannable",
-					       mem->rm_mem_handle);
-			return kms_scanout_refuse_locked(dev, mem, -ENOMEM);
+			mutex_unlock(&dev->scanout_bind_lock);
+			return -ENOMEM;
 		}
 	}
 
 	entry->unconfirmed_ctxdma_handle = 0;
 	smp_store_release(&mem->rm_ctxdma_handle, h_ctx);
-	mem->no_scanout = 0;
 	mutex_unlock(&dev->scanout_bind_lock);
 	return 0;
 }

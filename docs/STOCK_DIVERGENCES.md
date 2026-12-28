@@ -2801,28 +2801,24 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (commit path, "OR depth stays what the last modeset chose"); `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_crtc_atomic_check_kms` validates the new format only on a modeset).
 - **Status:** open.
 
-### SD-1964d: a sysmem DRM framebuffer gets a ContextDma attempt instead of no NVKMS surface
+### SD-1964d: a console buffer in system memory is still shown before window class C97E
 - **Stock:** `nv_drm_framebuffer_init` (`nvidia-drm-fb.c:167,236`, 620.85.02) creates no NVKMS surface
   (`pSurface = NULL`) when a plane's memory is not vidmem and the device has video memory. ADDFB2 still
   succeeds; the plane check (`nvidia-drm-crtc.c:1241`, cursor `:317`) returns -EINVAL on commit.
-- **nvdriver:** ADDFB2 calls `prepare_scanout`, which tries an NV01_CONTEXT_DMA over the sysmem and binds it.
-  If that bind fails, or sysmem is missing an RM handle, slot, or confirmed ContextDma cleanup, the memory
-  is marked `no_scanout` for as long as the buffer lives and ADDFB2 still succeeds; the plane check returns -EINVAL. The user-visible
-  result matches stock. Our own forced-sysmem fbdev fallback buffers use the same path. On
-  an RTX 2080 (TU104, C57E) the ContextDma binds but the display then refuses every window update that
-  shows such a buffer (Xid 56, `CMDre 1 0x200 1 5 0x1d`) and the console stays black, on master as well.
+- **nvdriver:** the same for a client's system memory (`no_scanout`). But system memory that got a ContextDma when
+  the driver allocated it passes the plane check: our forced-sysmem fbdev buffer, and a dumb buffer that fell back to
+  system memory and is contiguous for the GPU. On an RTX 2080 (TU104, C57E) that ContextDma binds, and the display
+  then refuses every window update that shows such a buffer (Xid 56, `CMDre 1 0x200 1 5 0x1d`): the console stays
+  black, on master as well.
 - **Why:** kept for the fbdev console fallback (SD-241), which needs another way on such cards.
 - **Stock's likely reason (guess):** a pre-C9 ContextDma is base plus limit, so display cannot reach
   non-contiguous sysmem; stock does not try.
-- **Suspect it when:** dmesg shows `no sysmem pages`, `sysmem ContextDma alloc/bind failed; not scannable`,
-  `sysmem missing scanout prerequisites; not scannable`, or `fb N memory cannot be scanned out` for a
-  client that rendered without a modifier (e.g. `kmscube -A` without `-m`; NVIDIA GBM places linear
-  surfaces in PCI memory, stock as well). That client also fails on stock.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_prepare_scanout`),
+- **Suspect it when:** dmesg shows Xid 56 as above. `fb N memory cannot be scanned out` is not this entry: a client that
+  rendered without a modifier (e.g. `kmscube -A` without `-m`; NVIDIA GBM places linear surfaces in PCI memory) fails on
+  stock too.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_attach_sysmem_rm_handle`),
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`).
 - **Status:** open.
-
-## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
 - **Stock:** 620.73.04 `nvidia-drm-fence.c`. When `nv_drm_semsurf_export_to_syncobj_point_ioctl` cannot create the

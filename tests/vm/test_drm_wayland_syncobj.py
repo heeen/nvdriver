@@ -2322,7 +2322,6 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
-                extract_function(source, "static int kms_scanout_refuse_locked("),
                 extract_function(source, "static int kms_prepare_scanout("),
             ]
         )
@@ -2369,6 +2368,7 @@ static inline int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
 #define container_of(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 
@@ -2653,31 +2653,16 @@ int run_tests(void) {
         kms_free_memory(&dev, bad_vram);
     }
 
-    /* sysmem now gets a ContextDma attempt; a successful bind is scannable */
+    /* sysmem gets no ContextDma, though one could be bound: ADDFB2 succeeds and the plane check refuses it (stock) */
     query_rm_mem_rc = -1;
     {
         struct nv_rs_kms_memory *sysm = kms_import_memory_fd(&dev, 998, 65536ULL, 0);
+        int ctx_calls = alloc_ctx_calls;
         query_rm_mem_rc = 0;
         if (!sysm) return 14;
-        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle == 0U ||
-            sysm->no_scanout != 0)
+        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle != 0U ||
+            sysm->no_scanout != 1 || alloc_ctx_calls != ctx_calls)
             return 15;
-        kms_free_memory(&dev, sysm);
-    }
-
-    /* sysmem missing an RM handle: ADDFB2 succeeds and the plane check refuses it */
-    query_rm_mem_rc = -1;
-    {
-        struct nv_rs_kms_memory *sysm = kms_import_memory_fd(&dev, 996, 65536ULL, 0);
-        u32 saved_rm;
-        query_rm_mem_rc = 0;
-        if (!sysm) return 48;
-        saved_rm = sysm->rm_mem_handle;
-        sysm->rm_mem_handle = 0;
-        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->no_scanout != 1 ||
-            sysm->rm_ctxdma_handle != 0U)
-            return 49;
-        sysm->rm_mem_handle = saved_rm;
         kms_free_memory(&dev, sysm);
     }
 

@@ -4547,13 +4547,12 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
-	/* Stock refuses every sysmem fb here (pSurface NULL); we only refuse sysmem whose
-	 * ContextDma failed (stock divergence SD-1964d). A concurrent ADDFB2 that succeeds publishes the
-	 * handle before it clears the flag. */
+	/* Stock refuses every sysmem fb here (pSurface NULL). Ours that got a ContextDma when it was allocated passes
+	 * (stock divergence SD-1964d). */
 	nv_gem = to_nv_fb(new_state->fb)->nv_gem;
 	no_scanout = nv_rs_kms_enter(to_nv_drm_dev(plane->dev), &idx) && nv_gem && nv_gem->kms_mem &&
 		     READ_ONCE(nv_gem->kms_mem->no_scanout) &&
-		     !smp_load_acquire(&nv_gem->kms_mem->rm_ctxdma_handle);
+		     nv_gem->kms_mem->rm_ctxdma_handle == 0U;
 	nv_rs_kms_exit(idx);
 	if (no_scanout) {
 		pr_warn_ratelimited("nvidia_rs_drm: plane %u: fb %u memory cannot be scanned out\n",
