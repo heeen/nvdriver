@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Offline: tools/desktop_release.sh maps each release to its form, its nvidia_rs arguments and its stages, checks
-profile firmware including the private GSP fallback, and prints the GRUB entries."""
+"""Offline: tools/desktop_release.sh maps a release to its nvidia_rs arguments, checks profile firmware including the
+private GSP fallback, and prints the GRUB entries."""
 import subprocess
 import tempfile
 import unittest
@@ -17,18 +17,6 @@ def run(release, script):
 
 
 class ReleaseForms(unittest.TestCase):
-    def stages(self, release):
-        out = run(release, 'echo "$NV_RS_FORM"; for n in 1 2; do nv_rs_form_has_stage "$NV_RS_FORM" $n && echo $n; done; true')
-        self.assertEqual(out.returncode, 0, out.stderr)
-        form, *stages = out.stdout.split()
-        return form, stages
-
-    def test_forms_and_stages(self):
-        self.assertEqual(self.stages("580.178.04"), ("580", ["1", "2"]))
-        self.assertEqual(self.stages("615.71.09"), ("615", ["1"]))
-        self.assertEqual(self.stages("620.73.04"), ("620", ["1", "2"]))
-        self.assertEqual(self.stages("621.73.03"), ("621", ["1"]))
-
     def test_620_release_args(self):
         # the same arguments as every other profile form: the release's own GSP-RM
         out = run("620.73.04", 'nv_rs_release_args "$NV_RS_FORM" "$NV_RS_RELEASE"')

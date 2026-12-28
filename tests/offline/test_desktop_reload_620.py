@@ -19,7 +19,7 @@ BDF = "0000:01:00.0"
 # LOADED: the modules lsmod lists. RMMOD_HANG: a module whose rmmod never returns. INSMOD_REJECT: the content of a
 # module file insmod refuses. INSTALL_FAIL: a file name install cannot copy. UDEVADM_FAIL: the udevadm command line that
 # fails the first UDEVADM_FAILS times. PINNED: nvidia_rs stays pinned until its release_retained is written; its wait for that then only moves the
-# shell's clock. A module's build ID is its content.
+# shell's clock. PS_TASK: the only task ps shows (pid, state, name, wait channel). A module's build ID is its content.
 HOOKS = r'''
 for cmd in modprobe sv systemctl depmod chmod mknod; do
     eval "$cmd() { echo \"$cmd \$*\" >> /work/ops; }"
@@ -55,6 +55,7 @@ if [ -n "${PINNED:-}" ]; then
         [ ! -s /sys/bus/pci/drivers/nvidia_rs/release_retained ] || echo 0 > /sys/module/nvidia_rs/refcnt
     }
 fi
+if [ -n "${PS_TASK:-}" ]; then ps() { echo "  PID STAT COMMAND WCHAN"; echo "${PS_TASK}"; }; fi
 readelf() { echo "    Build ID: $(od -An -v -tx1 -- "${@: -1}" | tr -d ' \n')"; }
 lsmod() { echo "Module Size Used"; for m in ${LOADED}; do echo "$m 1 0"; done; }
 mokutil() { echo "SecureBoot disabled"; }
@@ -87,7 +88,7 @@ OLD = {ko: f"old {ko}" for ko in STAGE2}
 class Reload620Tests(unittest.TestCase):
     def reload(self, loaded, rmmod_hang="", pair_refused="", installed=OLD, running=OLD,
                insmod_reject="", install_fail="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0",
-               running_release=RELEASE):
+               running_release=RELEASE, task=""):
         """Reload with the build's modules, each holding its own name, over the files INSTALLED (name: content), while
         the loaded modules are the builds RUNNING. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -153,7 +154,7 @@ class Reload620Tests(unittest.TestCase):
                  "--setenv", "INSTALL_FAIL", install_fail, "--setenv", "UDEVADM_FAIL", udevadm_fail,
                  "--setenv", "UDEVADM_FAILS", str(udevadm_fails),
                  "--setenv", "PINNED", "1" if pinned else "", "--setenv", "NV_RS_RELEASE_RETAINED", release,
-                 "--setenv", "PAIR_REFUSED", pair_refused,
+                 "--setenv", "PAIR_REFUSED", pair_refused, "--setenv", "PS_TASK", task,
                  "--setenv", "BASH_ENV", "/work/hooks.sh",
                  "/bin/bash", "/work/tools/reload_stage1.sh"],
                 capture_output=True, text=True, timeout=60,
@@ -215,8 +216,7 @@ class Reload620Tests(unittest.TestCase):
             with self.subTest(running=running):
                 result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"],
                                           running_release=running)
-                self.assert_refused_unchanged(result, ops,
-                                              f"the running nvidia_rs has GSP-RM {running or '<unknown>'}")
+                self.assert_refused_unchanged(result, ops, f"an nvidia_rs that runs {running or '580'}")
 
     def test_modules_that_do_not_load_together_are_refused_before_anything_changes(self):
         for refused in ("nvidia_rs_modeset|nvidia_rs", "nvidia_rs_drm|nvidia_rs"):
@@ -254,6 +254,17 @@ class Reload620Tests(unittest.TestCase):
         self.assertEqual(self.installed, OLD)
         # the EXIT trap starts udev's queue again
         self.assertEqual(ops[-1], "udevadm control --start-exec-queue", ops)
+
+    def test_an_rmmod_that_an_earlier_reload_left_behind_is_refused_before_anything_changes(self):
+        # not yet in the kernel (R), waiting there (D), or ended and not reaped (Z)
+        for state, refused in (("R", True), ("D", True), ("Z", False)):
+            with self.subTest(state=state):
+                result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"],
+                                          task=f"  321 {state} rmmod -")
+                if refused:
+                    self.assert_refused_unchanged(result, ops, "an rmmod that still runs")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_a_rejected_replacement_is_neither_retried_nor_left_installed(self):
         for reject in ("nvidia_rs_drm", "nvidia_rs_modeset"):

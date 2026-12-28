@@ -211,7 +211,8 @@ The desktop scripts (`tools/install_desktop_boot.sh` and `tools/reload_stage1.sh
 `tools/desktop_release.sh`) need no change for a new profile: they accept the installed release (or
 `NV_RS_DRIVER_VERSION`) when it is 580.x or exactly the release of a profile compiled into the tree, and refuse any
 other, naming the profiles they know. Every profile form has Stage 1 (stock modules through a bridge built for that
-release). Form 620 also has Stage 2 (`nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko`), which serves 620 userspace. A profile counts as compiled in when its file
+release) and Stage 2 (`nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`). `tools/reload_stage1.sh` keeps the stage that
+is loaded. A profile counts as compiled in when its file
 (`src/nvidia/src/profile/v<major>_<minor>_<patch>.rs`) exists and the registry (`src/nvidia/src/profile.rs`, written
 by `tools/driver_profile.py generate`) compiles it in. The scripts take that list from
 `python3 tools/driver_profile.py registry`, which prints the releases of the registry's generated profile block and
@@ -226,10 +227,13 @@ releases, oldest first), `modinfo -F nv_rs_profile_chips` (the chip families eac
 family need not have booted on hardware yet: `docs/PARITY_AND_UNLOCKS.md` has the runs) and
 `modinfo -F nv_rs_profile_gb20x_fw` (the GB20x bootloader and FMC each of them requests; none: 580's). Install and
 reload refuse a staged `nvidia_rs.ko` that does not list the release, or not this GPU's family for it, or whose GB20x
-files are not installed, before they change anything. Build the bridge for the release first
-(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
-(`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`; for a Turing GPU `gsp_tu10x.bin` and
-`ucodes_tu10x.bin`) must be installed by its own driver.
+files are not installed, before they change anything. Set `NV_RS_PCI_TARGET` to the GPU's PCI address first: the
+default is `0000:01:00.0`, and when no device can be read there, the checks of the family and of the boot files are
+skipped. With `NV_RS_ALLOW_MISSING_FW=1` missing boot files only give a warning, and the GPU may then fail to start.
+Build the bridge for the release first
+(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware in
+`/lib/firmware/nvidia/<release>/` must be installed by its own driver: `gsp_tu10x.bin` and `ucodes_tu10x.bin` for
+Turing and GA100, `gsp_ga10x.bin` and `ucodes_ga10x.bin` for later GPUs.
 The GSP image may instead live under `/lib/firmware/nvdriver/<release>/`, which the kernel loads when the stock
 path is absent; the ucodes stay mandatory under `nvidia/<release>/`.
 
@@ -268,8 +272,9 @@ when a step fails, the list stops there.
    digest) and write down each difference.
 6. **Desktop (optional, display GPU).** Build the modeset bridge after `prepare`, whose `make clean` removes it:
    `make modeset-bridge NV_RS_MODESET_RELEASE=<release>` with the release's own driver installed, so that its
-   conformance check compares the bridge with the symbols and CRCs of that stock release. Then Stage 1 through
-   `tools/install_desktop_boot.sh`; the scripts need no change. Stage 2 is 580-only.
+   conformance check compares the bridge with the symbols and CRCs of that stock release. Then
+   `tools/install_desktop_boot.sh` adds the entries for Stage 1 and Stage 2; the scripts need no change. Stage 2 does
+   not need the bridge, but a driver profile's install refuses without a matching one.
 7. **Evidence.** Record the run in `docs/PARITY_AND_UNLOCKS.md` next to the GPU's architecture:
    - the release and the GPU;
    - the commit the module was built from, and whether the tree was clean;
