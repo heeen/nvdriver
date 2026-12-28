@@ -682,6 +682,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_CORE_SET_NOTIFIER_CONTROL 0x020CU
 #define NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE (1U << 12)
 #define NVDISP_NOTIFIER_SLOTS    (NVDISP_NOTIFIER_SIZE / 16U)
+/* Ring room of kms_core_update_sync(): nine methods on C9+, seven before. */
+#define KMS_CORE_SYNC_BYTES      72U
 /* Blackwell C9+ Core channel notifier surface address: the same surface the C3..C7 classes take as
  * a ctxdma handle is a 64-bit address split over two methods
  * (EvoSetCoreNotifierSurfaceAddressAndControlC9), the split CoreEncoder::set_notifier() in
@@ -2150,6 +2152,15 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
+/* GetSurfaceAddress and EvoSetCoreNotifierSurfaceAddressAndControlC9 (620.85.02 nvkms-evo4.c): the core notifier's
+ * address on C9+. 0 turns it off. */
+static void kms_push_notifier_addr_c9(struct nv_rs_kms_device *dev, u64 addr)
+{
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_ADDR_HI, (u32)(addr >> 32));
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
+			addr ? ((u32)addr & ~0xfU) | NVDISP_C9_ADDR_APERTURE_SYSMEM_COH | NVDISP_C9_ADDR_VALID : 0U);
+}
+
 /* A connector ID and a serializer index are independent of the head.
  * Only adopt an unambiguous external DP owner; never detach a guessed SOR. */
 static bool ca_dp_route_matches(u32 ctrl, u32 head)
@@ -2406,13 +2417,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				/* Program the core window bounds the engine needs before
 				 * any window channel runs (nouveau corec57d_init()).
 				 * The batch is one notifier packet plus three packets per
-				 * window for all eight windows: 25 * 8 = 200 bytes.
-				 * C9+ splits the notifier address over two methods instead
-				 * of one ctxdma packet; the 200-byte reservation covers the
-				 * extra word. */
+				 * window for all eight windows, 25 * 8 bytes, and one
+				 * packet more on C9+, where the notifier address takes two. */
 				if (dev->notify_ready && dev->disp_bar0 &&
 				    nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb,
-							&dev->core_put, 200U)) {
+							&dev->core_put, 208U)) {
 					u32 b;
 					bool notifier_ok = true;
 
@@ -2432,16 +2441,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 							notifier_ok = false;
 						}
 					} else {
-						u64 addr = dev->notify_pb.dma_addr;
-
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_NOTIFIER_ADDR_HI,
-								(u32)(addr >> 32));
-						nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-								NVDISP_CORE_SET_NOTIFIER_ADDR_LO,
-								((u32)addr & ~0xfU) |
-								NVDISP_C9_ADDR_APERTURE_SYSMEM_COH |
-								NVDISP_C9_ADDR_VALID);
+						kms_push_notifier_addr_c9(dev, dev->notify_pb.dma_addr);
 					}
 					if (notifier_ok) {
 						for (b = 0; b < 8U; b++) {
@@ -7505,12 +7505,6 @@ static bool ca_firmware_head(const struct nv_rs_kms_device *dev, u32 head)
 	       !hs->hw_active && !hs->hw_mode.hdisplay && !hs->hw_win_off;
 }
 
-/* Whether kms_core_update_sync() can wait until an update has latched. Not on C9+: the method differs. */
-static bool kms_core_has_notifier(struct nv_rs_kms_device *dev)
-{
-	return dev->notify_ready && !nvdisp_core_is_c9_plus(dev);
-}
-
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits until the update has latched, as stock's heads-off update does (nvEvoUpdateAndKickOff with
  * sync, 620.85.02 nvkms-evo.c), so scanout is confirmed quiesced before the caller touches DP sink DSC / GPU FEC link
@@ -7538,7 +7532,7 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool 
 	if (!firmware_head)
 		kms_hw_detach_window(dev, head);
 
-	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U + 56U))
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U + KMS_CORE_SYNC_BYTES))
 		return -EBUSY;
 	/* Tear down head audio only after confirming Core ring space for detach. */
 	kms_audio_disable_head(dev, hs, audio_returns);
@@ -7572,16 +7566,9 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool 
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
 	ca_independent_core_update(dev, head);
 	/* An empty push buffer only means that the engine took the methods. With the head still on, GSP-RM stalls when it
-	 * frees the window channel.
+	 * frees the window channel. hw_channels_ready means that there is a notifier.
 	 * stock divergence SD-57: a lost notification is an error here; stock logs it and goes on. */
-	if (kms_core_has_notifier(dev))
-		return kms_core_update_sync(dev, jiffies + msecs_to_jiffies(3000U)) ? 0 : -ETIMEDOUT;
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			NVDISP_CORE_UPDATE, 0U);
-	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-	/* Ensure the window detach + Core UPDATE completes before disable/teardown
-	 * so DRM/DP never tear down scanout or link state while active. */
-	return nvdisp_pb_wait_idle(core_ctrl, dev->core_put) ? 0 : -EBUSY;
+	return kms_core_update_sync(dev, jiffies + msecs_to_jiffies(3000U)) ? 0 : -ETIMEDOUT;
 }
 
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
@@ -7662,9 +7649,6 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 								oh->hw_dpy_id);
 				return rc;
 			}
-			/* Without a notifier the engine has only taken the methods: give the head time to go off. */
-			if (oh->hw_active && !kms_core_has_notifier(dev))
-				msleep(40);
 			oh->hw_active = false;
 			oh->hw_detach_pending = false;
 			if (oh->hw_dsc_enabled && oh->hw_dpy_id != 0) {
@@ -8505,7 +8489,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		quiesce_rc = kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id, audio_returns);
 		if (quiesce_rc)
 			return quiesce_rc;
-		/* GET catching PUT only confirms consumption of the boot detach. */
+		/* Only on CA7D. The detach has waited for its notifier; the pause stays until that has run on such a core. */
 		if (adopted)
 			msleep(40);
 		/* A detach may have turned the window off already. */
@@ -9012,25 +8996,30 @@ static bool kms_crc_notifier_done(u32 w)
 	return w & 1U;
 }
 
-/* Stock EvoUpdateAndKickOffWithNotifier(sync) on C3..C7 (nvEvoSetNotifierC3,
+/* Stock EvoUpdateAndKickOffWithNotifier(sync) (nvEvoSetNotifierC3,
  * nvEvoWaitForCompNotifierC3): mark the core notifier NOT_BEGUN, point SET_CONTEXT_DMA_NOTIFIER at
- * it with SET_NOTIFIER_CONTROL NOTIFY_ENABLE for this one update, kick off, wait for STATUS
+ * it (C9+: its address, which includes the slot) with SET_NOTIFIER_CONTROL NOTIFY_ENABLE for this one update, kick off, wait for STATUS
  * FINISHED, then put handle 0 back (HW bug 1945716). The push buffer draining only means the
  * engine took the methods; FINISHED means the update latched. As stock UpdateCoreC3, the update
  * writes both interlock words: the channel keeps them, and a window left interlocked by an earlier
- * update would hold this one back. Caller holds commit_lock and has made 56 bytes of ring room. */
+ * update would hold this one back. Caller holds commit_lock and has made KMS_CORE_SYNC_BYTES of ring room. */
 static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit)
 {
+	bool c9 = nvdisp_core_is_c9_plus(dev);
 	u32 slot = dev->notify_slot;
 	volatile u32 *notifier = (volatile u32 *)dev->notify_pb.cpu_va + slot * 4U;
 	bool finished;
 
 	WRITE_ONCE(notifier[0], 0U);
 	wmb();
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
-			NV_KMS_H_SYNC_PB_CTX);
+	/* stock divergence SD-57: without stock's interrupt (MODE_WRITE_AWAKEN), as the wait below polls */
+	if (c9)
+		kms_push_notifier_addr_c9(dev, dev->notify_pb.dma_addr + slot * 16U);
+	else
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+				NV_KMS_H_SYNC_PB_CTX);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_CONTROL,
-			NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE | (slot << 4));
+			NVDISP_NOTIFIER_CONTROL_NOTIFY_ENABLE | (c9 ? 0U : slot << 4));
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_INTERLOCK_FLAGS, 0U);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_WINDOW_INTERLOCK_FLAGS, 0U);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0x1U);
@@ -9039,7 +9028,10 @@ static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long lim
 	/* This update may still finish later and must not pass for the next one (stock always uses slot 0). */
 	if (!finished)
 		dev->notify_slot = (slot + 1U) % NVDISP_NOTIFIER_SLOTS;
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER, 0U);
+	if (c9)
+		kms_push_notifier_addr_c9(dev, 0U);
+	else
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER, 0U);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_SET_NOTIFIER_CONTROL, 0U);
 	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
 	return finished;

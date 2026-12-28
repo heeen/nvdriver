@@ -2165,8 +2165,6 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         saw_cursor_disable_push = true;
 }
 static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *dev) { (void)dev; return 0xcfU; }
-static u32 quiesce_sleeps;
-#define msleep(ms) (assert((ms) == 40), quiesce_sleeps++)
 static u32 audio_pre_modeset_heads;
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {
     u32 bit = 1U << (hs - dev->heads);
@@ -2245,17 +2243,20 @@ def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
         "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n#define NVDISP_SOR_NONE 0xffffffffU",
         detach_window,
         # The real wait for the notifier is tested in tests/offline/test_modeset_crc_capture.py.
+        # Here mock_idle_ok = false, too, stands for an update that never latches.
+        extract_block(source, "#define KMS_CORE_SYNC_BYTES", "\n"),
         "#define jiffies 0UL",
         "#define msecs_to_jiffies(ms) ((unsigned long)(ms))",
         "static bool mock_latch_ok = true;",
         "static u32 latch_waits;",
         "static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit) {",
-        "    assert(limit != 0UL); dev->core_put += 56U; latch_waits++; return mock_latch_ok; }",
+        "    assert(limit != 0UL); dev->core_put += KMS_CORE_SYNC_BYTES; latch_waits++;",
+        "    nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);",
+        "    return nvdisp_pb_wait_idle(dev->disp_bar0, dev->core_put) && mock_latch_ok; }",
         extract_function(source, "static void ca_independent_core_update("),
         extract_function(source, "static bool ca_firmware_head("),
         extract_function(source, "static inline bool nvdisp_core_is_c9_plus("),
         extract_function(source, "static inline u32 nvdisp_head_base("),
-        extract_function(source, "static bool kms_core_has_notifier("),
         extract_function(source, "static int kms_hw_detach_head_core("),
     ))
 
@@ -2580,26 +2581,22 @@ int main(void) {{
     kms_dp_mark_dsc_cleanup(&dev, 0x2000U, 0x2000U, 0x2000U);
 
     /* A drained push buffer does not say that the head is off: with a notifier the detach waits until the update has
-     * latched. C9+ and a session without a notifier have none to wait for. */
+     * latched, on every core class. */
     {{
         struct nv_rs_kms_device d = dev;
         u32 before;
         d.caps.core_channel_class = 0xc57dU;
-        d.notify_ready = true;
         d.heads[0].crc_notifier_ready = true;
         mock_idle_ok = true;
         mock_latch_ok = false;
         before = d.core_put;
         assert(kms_hw_detach_head_core(&d, 0U, false) == -ETIMEDOUT && latch_waits == 1U);
         assert(d.core_put - before <= mock_room);
-        mock_idle_ok = false;
-        mock_latch_ok = true;
-        assert(kms_hw_detach_head_core(&d, 0U, false) == 0 && latch_waits == 2U);
-        d.notify_ready = false;
-        assert(kms_hw_detach_head_core(&d, 0U, false) == -EBUSY && latch_waits == 2U);
-        d.notify_ready = true;
         d.caps.core_channel_class = 0xc97dU;
-        assert(kms_hw_detach_head_core(&d, 0U, false) == -EBUSY && latch_waits == 2U);
+        assert(kms_hw_detach_head_core(&d, 0U, false) == -ETIMEDOUT && latch_waits == 2U);
+        mock_latch_ok = true;
+        assert(kms_hw_detach_head_core(&d, 0U, false) == 0 && latch_waits == 3U);
+        mock_idle_ok = false;
         make_room_calls = kickoff_calls = 0U;
         saw_cursor_disable_push = cursor_disable_before_kickoff = false;
     }}
@@ -2616,7 +2613,7 @@ int main(void) {{
      * or powering off monitor, preserve link identity for disable retry, and set hw_detach_pending. */
     mock_make_room_ok = true;
     mock_idle_ok = false;
-    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -ETIMEDOUT);
     assert(kickoff_calls == 1U && make_room_calls == 1U);
     assert(teardown_calls == 0U);
     assert(dev.heads[0].hw_detach_pending && !dev.heads[0].hw_disable_cleanup_pending);
@@ -2655,7 +2652,7 @@ int main(void) {{
     dev.heads[0].hw_disable_cleanup_pending = false;
     dev.heads[0].hw_fb_format = 10U;
     dev.heads[0].hw_mode.hdisplay = 42U;
-    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -ETIMEDOUT);
     assert(kickoff_calls == 3U && teardown_calls == 2U);
     assert(dev.heads[0].hw_detach_pending && !dev.heads[0].hw_disable_cleanup_pending);
 
@@ -2669,7 +2666,7 @@ int main(void) {{
     dev.dsc_teardown_sink_mask = 0x2000U;
     mock_idle_ok = false;
     mock_teardown_ok = true;
-    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
+    assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -ETIMEDOUT);
     assert(kickoff_calls == 4U && teardown_calls == 3U);
     assert(kms_dp_pending_dsc_mask(&dev) == 0U && dev.heads[0].hw_detach_pending);
 
@@ -2683,7 +2680,7 @@ int main(void) {{
     dev.dsc_teardown_fec_mask = 0U;
     dev.dsc_teardown_fec_ready_mask = 0U;
     mock_idle_ok = false;
-    assert(-EBUSY == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x0800U, false));
+    assert(-ETIMEDOUT == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x0800U, false));
     assert(kickoff_calls == 5U && dev.heads[0].hw_detach_pending && dev.heads[0].hw_dsc_enabled);
     mock_idle_ok = true;
     assert(0 == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x0800U, false));
@@ -2699,7 +2696,7 @@ int main(void) {{
     dev.dsc_teardown_fec_mask = 0U;
     dev.dsc_teardown_fec_ready_mask = 0U;
     mock_idle_ok = false;
-    assert(-EBUSY == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, false));
+    assert(-ETIMEDOUT == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, false));
     assert(kickoff_calls == 7U && dev.heads[0].hw_detach_pending && dev.heads[0].hw_dsc_enabled);
     mock_idle_ok = true;
     assert(0 == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, false));
@@ -2732,14 +2729,13 @@ int main(void) {{
      * Only the head that is set again keeps its sound device. A detach that fails leaves the head marked as on. */
     {{
         u32 ko2 = kickoff_calls, lw = latch_waits;
-        quiesce_sleeps = 0U;
         audio_pre_modeset_heads = 2U; /* the call for head 1 has to clear its bit */
         memset(dev.heads, 0, sizeof(dev.heads));
         dev.dsc_teardown_sink_mask = dev.dsc_teardown_fec_mask = dev.dsc_teardown_fec_ready_mask = 0U;
         dev.heads[0].hw_active = dev.heads[1].hw_active = true;
         dev.heads[0].hw_dpy_id = dev.heads[1].hw_dpy_id = 0x2000U;
         mock_idle_ok = false;
-        assert(-EBUSY == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, true));
+        assert(-ETIMEDOUT == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, true));
         assert(kickoff_calls == ko2 + 1U && dev.heads[0].hw_active && dev.heads[0].hw_detach_pending);
         mock_idle_ok = true;
         assert(0 == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, true));
@@ -2747,14 +2743,8 @@ int main(void) {{
         assert(!dev.heads[0].hw_active && !dev.heads[0].hw_detach_pending && dev.heads[0].hw_dpy_id == 0x2000U);
         assert(!dev.heads[1].hw_active && !dev.heads[1].hw_detach_pending && dev.heads[1].hw_dpy_id == 0x2000U);
         assert(kms_dp_pending_dsc_mask(&dev) == 0U);
-        /* Two waits of 40 ms, one per head that went off: this core has no notifier here. */
-        assert(quiesce_sleeps == 2U);
-        /* With a notifier the detach itself has waited. */
-        dev.notify_ready = true;
-        dev.heads[0].hw_active = true;
-        assert(0 == kms_hw_quiesce_heads_for_enable(&dev, 0U, 0x2000U, false));
-        assert(quiesce_sleeps == 2U && latch_waits == lw + 1U && !dev.heads[0].hw_active);
-        dev.notify_ready = false;
+        /* One wait for the failed detach and one per head that went off. */
+        assert(latch_waits == lw + 3U);
         /* A head that is off, and one that runs another display, are left alone. */
         dev.heads[1].hw_active = true;
         dev.heads[1].hw_dpy_id = 0x0800U;
@@ -4899,7 +4889,7 @@ int main(void) {{
                     assert(hs->hw_win_off_unconfirmed);
                 }} else if (step == 2U) {{ /* both rings are stuck: the core decides the result */
                     mock_idle_ok = false;
-                    assert(kms_commit_head(&dev, &c) == -EBUSY && warnings == 1U);
+                    assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && warnings == 1U);
                     mock_idle_ok = true;
                 }} else if (step == 3U) {{ /* a full core ring does not keep the window on */
                     armed_until = 0U;
@@ -5006,7 +4996,7 @@ int main(void) {{
         }} else {{
             c.enable = 0U;
             mock_idle_ok = false;
-            assert(kms_commit_head(&dev, &c) == -EBUSY);
+            assert(kms_commit_head(&dev, &c) == -ETIMEDOUT);
             mock_idle_ok = true;
         }}
         assert(dev.heads[0].hw_dpy_id == 0x2000U);
@@ -6402,6 +6392,7 @@ static void kms_register_hotplug_event(u32 c) {{ (void)c; }}
 static u32 kms_get_boot_displays(u32 c) {{ (void)c; return 0U; }}
 static void ca_capture_boot_route(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
+static void kms_push_notifier_addr_c9(struct nv_rs_kms_device *d, u64 a) {{ (void)d; (void)a; assert(0); }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *b, u32 *p, u32 n) {{
     (void)c; (void)b; (void)p; (void)n;
     return false;
