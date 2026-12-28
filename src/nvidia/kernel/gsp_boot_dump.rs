@@ -66,8 +66,13 @@ fn dump_region(dma: &mut LinuxDma, region: &DmaBuf, off: u64, tag: &CStr, buf: &
     }
 }
 
+pub(super) enum BooterPhase {
+    Cold,
+    Resume,
+}
+
 impl Ga10xGsp {
-    fn boot_dump_scalar(&self, tag: &CStr, value: u64) {
+    pub(super) fn boot_dump_scalar(&self, tag: &CStr, value: u64) {
         if self.boot_dump {
             dump_scalar(tag, value);
         }
@@ -136,15 +141,27 @@ impl Ga10xGsp {
     /// `s_executeBooterUcode_TU102` returns for them: `NV_OK`, or `NV_ERR_GENERIC` when mailbox0 is not 0. Stock's
     /// dump prints `.status` only after `NV_OK` (it returns before the dump otherwise); this one also prints a
     /// rejected boot, whose mailboxes are what a failed boot needs.
-    pub(super) fn boot_dump_booter_result(&self, m0: u32, m1: u32) {
+    pub(super) fn boot_dump_booter_result(&self, phase: BooterPhase, m0: u32, m1: u32) {
         let status = if m0 == 0 { 0 } else { nv_rs_core::gpu::display::display_channels::NV_ERR_GENERIC };
-        self.boot_dump_scalar(c"BOOTERLOAD_RESULT.mailbox0", u64::from(m0));
-        self.boot_dump_scalar(c"BOOTERLOAD_RESULT.mailbox1", u64::from(m1));
-        self.boot_dump_scalar(c"BOOTERLOAD_RESULT.status", u64::from(status));
+        let (mailbox0, mailbox1, result) = match phase {
+            BooterPhase::Cold => (
+                c"BOOTERLOAD_RESULT.mailbox0",
+                c"BOOTERLOAD_RESULT.mailbox1",
+                c"BOOTERLOAD_RESULT.status",
+            ),
+            BooterPhase::Resume => (
+                c"RESUME_BOOTERLOAD_RESULT.mailbox0",
+                c"RESUME_BOOTERLOAD_RESULT.mailbox1",
+                c"RESUME_BOOTERLOAD_RESULT.status",
+            ),
+        };
+        self.boot_dump_scalar(mailbox0, u64::from(m0));
+        self.boot_dump_scalar(mailbox1, u64::from(m1));
+        self.boot_dump_scalar(result, u64::from(status));
     }
 
     /// GSP mailbox0 and DEBUGINFO, and the time since `t0`: in seconds while waiting for the status queue, in
-    /// nanoseconds when it is linked, then `t0` itself as `INITDONE.t0_ns`. `t0` is taken before the scrubber and
+    /// nanoseconds when it is linked. The wait loop prints `INITDONE.t0_ns` before polling. `t0` is taken before the scrubber and
     /// FRTS, so it is an earlier epoch than `BOOTERLOAD.t0_ns` (taken as the Booter starts): subtract the two before
     /// comparing either with stock's.
     pub(super) fn boot_dump_initdone(&self, t0: u64, which: InitDone) {
@@ -171,8 +188,5 @@ impl Ga10xGsp {
         self.boot_dump_scalar(dt_tag, dt);
         self.boot_dump_scalar(mb0_tag, u64::from(mb0));
         self.boot_dump_scalar(dbg_tag, u64::from(dbg));
-        if matches!(which, InitDone::Linked) {
-            self.boot_dump_scalar(c"INITDONE.t0_ns", t0);
-        }
     }
 }
