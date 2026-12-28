@@ -344,8 +344,9 @@ def section_libos(out, stock, ours):
     for who, blob in (("stock", a), ("ours", b)):
         if blob is None:
             out.append("  %s: tag LIBOSARGS not found" % who)
-    if a is None and b is None:
+    if a is None or b is None:
         tally.missing += 1
+    if a is None and b is None:
         return tally
     (ea, pa), (eb, pb) = libos_entries(a), libos_entries(b)
     for who, entries, partial, d in (("stock", ea, pa, stock), ("ours", eb, pb, ours)):
@@ -357,7 +358,7 @@ def section_libos(out, stock, ours):
             out.append("  %s: LIBOSARGS.count = %d but %d entries reassembled MISSING"
                        % (who, count, len(entries)))
             tally.missing += 1
-    if a is None or b is None or tally.missing:
+    if tally.missing:
         out.append("  entry count: stock=%d ours=%d MISSING" % (len(ea), len(eb)))
     elif len(ea) == len(eb):
         out.append("  entry count: %d (match)" % len(ea))

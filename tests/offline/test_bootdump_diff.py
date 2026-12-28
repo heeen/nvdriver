@@ -260,6 +260,15 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertEqual(tally.diff, 0)
         self.assertEqual(bootdump_diff.section_libos([], full, one).diff, 1)
 
+    def test_libos_blob_of_one_side_only_counts_as_missing(self):
+        """A table that is all terminator has no field to count, so the absent table itself must."""
+        empty = bootdump_diff.parse_dump(blob_lines("P", "LIBOSARGS", bytes(32), 1.0), "P")
+        none = bootdump_diff.parse_dump([], "P")
+        for stock, ours in ((empty, none), (none, empty)):
+            out = []
+            self.assertEqual(bootdump_diff.section_libos(out, stock, ours).missing, 1)
+            self.assertIn("  entry count: stock=0 ours=0 MISSING", out)
+
     def test_driver_dump_sites(self):
         kernel = TOOL.parents[1] / "src/nvidia/kernel"
         driver = (kernel / "ga10x_gsp.rs").read_text()
