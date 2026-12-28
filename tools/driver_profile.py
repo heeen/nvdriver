@@ -1241,7 +1241,10 @@ def gb20x_firmware(version: str) -> tuple:
     the release ships those images; None for a path it does not name."""
     path = DATA / version / "gb20x-firmware.json"
     names = json.loads(path.read_text()) if path.is_file() else {}
-    return names.get("bootloader"), names.get("fmc")
+    bootloader, fmc = names.get("bootloader"), names.get("fmc")
+    if bool(bootloader) != bool(fmc):
+        die(f"{path}: GB20x bootloader and FMC must be specified together")
+    return bootloader, fmc
 
 
 def profile_chips(version: str) -> list:

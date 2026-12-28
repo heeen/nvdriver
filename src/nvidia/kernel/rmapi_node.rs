@@ -18878,7 +18878,7 @@ const PROFILE_TU10X: i32 = 16;
 /// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
 /// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GA10x pair is
 /// installed (an installed TU10x pair alone never selects a release: the GPU is not known yet, and an AD10x on the
-/// 580 path would follow it; Turing takes an explicit release). Writes the selected release (NUL-terminated) to
+/// 580 path would follow it; Turing uses the selected release's TU10x pair). Writes the selected release (NUL-terminated) to
 /// `version` and its open report items to `open_items`. With a profile it returns `PROFILE_SELECTED` and the
 /// `PROFILE_*` bits of the firmware that is installed (an explicitly requested profile is selected even without any:
 /// the firmware is loaded at the first open, so the operator may still install it; the caller warns about what is

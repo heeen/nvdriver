@@ -55,8 +55,7 @@ MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored 
 static bool gsp_strict;
 module_param(gsp_strict, bool, 0444);
 MODULE_PARM_DESC(gsp_strict,
-                 "GMCAPI GSP-RM: fail where stock only logs: an OOMRPT region that cannot be set up fails the boot, "
-                 "a failed or refused GMCAPI falcon request stops the transport (default: 0, as stock)");
+                 "GMCAPI GSP-RM: fail the boot if an OOMRPT region cannot be set up (default: 0)");
 
 bool nv_rs_gsp_strict_enabled(void);
 bool nv_rs_gsp_strict_enabled(void)

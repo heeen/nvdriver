@@ -1087,7 +1087,7 @@ pub(crate) struct Ga10xGsp {
     /// A GMCAPI GSP-RM (615.71.09 and later, `ga10x_gsp_rm=<release>`) instead of 580.
     pub gmc: bool,
     /// `gsp_strict=1` (read once when the boot starts) on the GMCAPI path: failures stock RM only logs are fatal
-    /// (an OOMRPT region that cannot be set up, a failed or refused GMCAPI falcon request).
+    /// (an OOMRPT region that cannot be set up).
     strict: bool,
     /// 615: `ucodes_ga10x.bin` under its radix3 table (`GSP_ARGUMENTS_CACHED.bindataArgs`).
     ucodes_radix3: Radix3,
@@ -1096,9 +1096,6 @@ pub(crate) struct Ga10xGsp {
     save: sleep::SaveArea,
     /// 615: GSP-RM sent `GMCAPI_CMD_GSP_RESUME_DONE` since [`Ga10xGsp::sleep_resume`] started it.
     resume_done: bool,
-    /// 615: a falcon request of GSP-RM failed ([`Ga10xGsp::failed_falcon_request`]). GSP-RM may still be suspended for
-    /// it, so the mailbox no longer says whether it suspended for a sleep.
-    falcon_failed: bool,
     /// `fwWprLayoutOffset` of the static info: where the boot firmware put the non-WPR heap and FRTS.
     pub(crate) wpr_offsets: [u64; 2],
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
@@ -1464,8 +1461,9 @@ impl Ga10xGsp {
             kchan::ADDR_SYSMEM,
             kchan::MEMORY_CACHED,
             &gsp_gmc::GenericBl::TU102,
+            false,
         )
-            .map_err(|_| EINVAL)?;
+        .map_err(|_| EINVAL)?;
         self.tu_start(GSP, which, None)
     }
 
@@ -6445,27 +6443,13 @@ impl Ga10xGsp {
         )
     }
 
-    /// A GMCAPI falcon request that failed or was refused: logged, and the transport keeps running, as in stock.
-    /// 620.85.02 `_kgspRpcDrainOneEvent` (`kernel_gsp.c:2116`) prints "GMCAPI event 0x%08x failed" and returns
-    /// `NV_OK`; `kgspLoadAndExecuteGenericBootloader_TU102` returns on a halt timeout before the core resume, and
-    /// neither sets `bFatalError`.
-    ///
-    /// Later RPCs are still sent. If GSP-RM stays suspended, each waits for its own deadline (`RPC_TIMEOUT_MS`) under
-    /// the RM lock. Stock ends that series at the RPC timeout, not here: the third at the latest
-    /// (`RmGspRpcTimeoutGpuResetThreshold`, `kernel_gsp.c:3888`, `:4075`) sets `bFatalError`, and
-    /// `_kgspRpcSanityCheck` then refuses every RPC. Those timeouts count here too ([`Self::rpc_timed_out`]).
-    /// A sleep does not save GSP-RM after this ([`Self::suspend_gmc`]).
-    /// `gsp_strict=1` stops the transport here instead, so every later RPC fails at once with ENODEV.
+    /// Stock logs the failure and relies on RPC timeouts. Stop immediately because the core may still
+    /// be suspended, leaving RPCs waiting under the RM lock and the sleep mailbox bit ambiguous.
     #[cold]
     fn failed_falcon_request(&mut self, what: &'static [u8], value: u32) -> Result<(), i32> {
         self.error(what, u64::from(value), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
         self.dump(b"gmc: GMCAPI falcon request\0");
-        self.falcon_failed = true;
-        if !self.strict {
-            // `running` stays set on purpose: stock does not stop here either (see above)
-            return Ok(());
-        }
-        self.error(b"gmc: gsp_strict: GSP-RM transport stopped after a failed falcon request\0", 0, 0, 0, 0);
+        self.error(b"gmc: GSP-RM transport stopped after a failed falcon request\0", 0, 0, 0, 0);
         self.running = false;
         Err(ENODEV)
     }
@@ -6527,8 +6511,7 @@ impl Ga10xGsp {
     /// `EXEC_GENERIC_BOOTLOADER` (Turing) run; other kernel-side commands are only logged in this boot-only mode;
     /// refusals are logged as the reference does.
     ///
-    /// A failed or refused falcon command, a halt timeout that skips `core_resume` included, is logged and the drain
-    /// continues, as stock ([`Self::failed_falcon_request`], also for what later RPCs then do).
+    /// A failed or refused falcon command stops the transport ([`Self::failed_falcon_request`]).
     #[inline(never)]
     fn gmc_event_gmc(&mut self, command: u32, size: u32) -> Result<(), i32> {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
@@ -7158,7 +7141,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                return sent && !self.falcon_failed;
+                return sent;
             }
             if now_ns() > end {
                 self.error(

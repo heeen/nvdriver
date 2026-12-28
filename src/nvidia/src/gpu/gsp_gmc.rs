@@ -2452,6 +2452,7 @@ pub fn setup_loader(
     addr_space: u32,
     cpu_cache_attrib: u32,
     bl: &GenericBl,
+    wrap_imem: bool,
 ) -> core::result::Result<(), u32> {
     use hs_regs::*;
     let bl_size = bl.code_size.next_multiple_of(BLK);
@@ -2472,7 +2473,12 @@ pub fn setup_loader(
     // larger than IMEM, where this follows `s_setupLoader`, which wraps; the register stream is shared
     // (`falcon_imem::write_words`).
     let imem_blocks = io.rd(FALCON + crate::gpu::falcon_ls_start::HWCFG) & 0x1ff;
-    let dst = imem_blocks.wrapping_sub(bl_size / BLK) << 8;
+    // FWSEC requires the whole image to fit before any IMEM write.
+    let blocks = bl_size / BLK;
+    if !wrap_imem && imem_blocks < blocks {
+        return Err(NvStatus::INVALID_ARGUMENT.0);
+    }
+    let dst = imem_blocks.wrapping_sub(blocks) << 8;
     let tag = bl.start_tag << 8;
     imem_copy_tu102(&mut |o, v| io.wr(FALCON + o, v), dst, code, false, tag)?;
     io.wr(BOOTVEC, tag);
@@ -2512,6 +2518,7 @@ pub fn exec_generic_bootloader(
         p.addr_space,
         p.cpu_cache_attrib,
         bl,
+        true,
     )?;
     io.wr(MAILBOX0, ERR_BINARY_NOT_STARTED);
     io.start_cpu();

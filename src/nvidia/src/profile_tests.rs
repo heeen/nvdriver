@@ -392,8 +392,26 @@ fn the_stated_gb20x_firmware_is_what_each_profile_requests() {
                 |name: &'static [u8]| core::str::from_utf8(name).unwrap().trim_end_matches('\0');
             let fw = &p.firmware;
             let names = [path(fw.gsp_bootloader_gb20x), path(fw.gsp_fmc_gb20x)];
-            let sep = if names[0].is_empty() { "" } else { "," };
-            std::format!("{}:{}", p.version, names.join(sep))
+            use crate::gpu::{gsp_boot::GspFirmwareChipFamily::Gb20x, gsp_ucode};
+            let fallback = [
+                gsp_ucode::bootloader_firmware_name(Gb20x),
+                gsp_ucode::fmc_firmware_name(Gb20x).unwrap(),
+            ];
+            let requested = core::array::from_fn::<_, 2, _>(|i| {
+                if names[i].is_empty() { fallback[i] } else { names[i] }
+            });
+            let entry = if names == ["", ""] {
+                std::string::String::new()
+            } else {
+                names.join(",")
+            };
+            let preflight = if entry.is_empty() {
+                "nvidia/gb202/gsp/bootloader-580.bin,nvidia/gb202/gsp/fmc-580.bin"
+            } else {
+                &entry
+            };
+            assert_eq!(preflight, requested.join(","));
+            std::format!("{}:{}", p.version, entry)
         })
         .collect();
     assert_eq!(stated, requested.join(" "));
