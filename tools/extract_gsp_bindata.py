@@ -13,6 +13,8 @@ same bytes under ucode/<release>/.
 
     python3 tools/extract_gsp_bindata.py --ogkm ~/open-gpu-kernel-modules [--release 580.196.07] [--check]
 """
+from __future__ import annotations
+
 import argparse
 import pathlib
 import re
