@@ -112,6 +112,13 @@ class Capture(unittest.TestCase):
         for old, new in (([SITE, 5, 7, 10], [SITE, 5, 8, 20]), ([m2, 10, 7, m5, 30], [m2, 10, 8, m5, 40])):
             self.assertEqual(self.capture(lambda _: new, qwords=old), (False, []))
 
+    def test_packed_record_crossing_floor(self):
+        m = 3 << 56 | 2 << 48 | SITE
+        old = [0, m, 10, m + (3 << 48), 20] + [m, 30] * 30
+        new = old.copy()
+        new[3:5] = [0, 40]
+        self.assertEqual(self.capture(lambda _: new, qwords=old)[1], [30] * 30)
+
     def test_what_is_left_of_a_marked_packed_record_makes_no_other_record(self):
         m2, m4 = 3 << 56 | 2 << 48 | 0x1000, 3 << 56 | 4 << 48 | 0x2000
         old, new = [m2, 5, m2, 10, m4, 30], [m2, 5, m2, 10, m4 + 8, 40]  # `m2, 10` are the arguments of `m4`

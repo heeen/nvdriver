@@ -220,8 +220,8 @@ class Drain(unittest.TestCase):
             if n == 8 and not booted:  # the first read after the header
                 booted.append(off)
                 packed.restart()
-                packed.record(0x2000, [1])
-                packed.record(0x2000, [2])
+                packed.record(0x2000, [])
+                packed.record(0x2000, [3 << 56 | 2 << 48 | 0x1000, 123])
                 write_stream(self.path, [packed])
             return read(n, off, exact)
         gpu.pread = pread
@@ -369,6 +369,42 @@ class Drain(unittest.TestCase):
         write_stream(self.path, [packed])
         self.assertEqual(parsed(gpu.poll())[0], [("LOGINIT", packed.ts, 0x3000, [3])])
         gpu.close()
+
+    def test_idle_gpu_stays_registered(self):
+        bdf = "0000:01:00.0"
+        debug = os.path.join(self.dir, "debug")
+        os.makedirs(os.path.join(debug, bdf))
+        open(os.path.join(debug, bdf, "gsp_logs"), "w").close()
+        args = ["logd", "--root", self.dir, "--debugfs", debug, "--trace", "--fw", ""]
+        with unittest.mock.patch.object(sys, "argv", args), unittest.mock.patch.object(d, "TraceRecorder") as trace, \
+                unittest.mock.patch.object(d.os, "pread", side_effect=OSError(errno.ENODEV, "idle")), \
+                unittest.mock.patch.object(d.time, "sleep", side_effect=[None, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                d.main()
+            trace.return_value.restart.assert_called_once()
+
+    def test_first_held_loss_survives_restart(self):
+        ring, _ = self.rings()
+        ring.record(0x1000, [])
+        ring.poison(0, ring.put)
+        ring.lost = 2
+        write_stream(self.path, [ring])
+        gpu = self.gpu()
+        gpu.collect()
+        gpu.close()
+        gpu = self.gpu()
+        self.assertEqual(gpu.poll(), [])
+        gpu.close()
+
+    def test_failed_rollback_is_quarantined(self):
+        gpu = self.gpu()
+        with unittest.mock.patch.object(d.os, "write", side_effect=[1, OSError(errno.ENOSPC, "full")]), \
+                unittest.mock.patch.object(d.os, "ftruncate", side_effect=OSError(errno.EIO, "failed")):
+            self.assertFalse(gpu.append(["line"]))
+        self.assertTrue(gpu.append(["line"]))
+        gpu.close()
+        with open(gpu.segs.path) as f:
+            self.assertEqual(f.read(), "line\n")
 
     def test_a_poll_that_cannot_be_written_is_read_again(self):
         packed, _ = self.rings()
@@ -612,13 +648,13 @@ class RotationBudget(unittest.TestCase):
     def test_budget_deletes_oldest_compressed_only(self):
         with tempfile.TemporaryDirectory() as root:
             paths = []
-            for i, rel in enumerate(["gsp/a/gsp-1.log.zst", "trace/trace-2.dat.zst", "gsp/b/gsp-3.log.gz",
-                                     "gsp/a/gsp-4.log.zst"]):
+            for i, rel in enumerate(["gsp/a/gsp-20200101T000001.000000000Z.log.zst", "trace/trace-20200101T000002.000000000Z.dat.zst",
+                                     "gsp/b/gsp-20200101T000003.000000000Z.log.gz", "gsp/a/gsp-20200101T000004.000000000Z.log.zst"]):
                 p = os.path.join(root, rel)
                 os.makedirs(os.path.dirname(p), exist_ok=True)
                 with open(p, "wb") as f:
                     f.write(b"z" * 100)
-                os.utime(p, ns=(i * 10**9, i * 10**9))
+                os.utime(p, ns=((4-i) * 10**9, (4-i) * 10**9))
                 paths.append(p)
             cur = os.path.join(root, "gsp", "a", "current.log")
             with open(cur, "wb") as f:
@@ -631,7 +667,7 @@ class RotationBudget(unittest.TestCase):
 
     def test_leftover_segment_is_compressed_beside_its_stale_temporary(self):
         with tempfile.TemporaryDirectory() as root:
-            src = os.path.join(root, "gsp-1.log")
+            src = os.path.join(root, "gsp-20200101T000001.000000000Z.log")
             tmp = d.compress_tmp(src, ".zst" if d.ZSTD else ".gz")
             for p in (src, tmp):
                 with open(p, "w") as f:
@@ -739,18 +775,18 @@ class RotationBudget(unittest.TestCase):
             self.assertEqual([os.path.exists(p) for p in kept], [False, True])
 
     def test_budget_spares_a_running_recording(self):
-        files = ["trace-1.dat", "trace-2.dat", "trace-2.dat.cpu0", "gsp-1.log", "current.log", "state.json", "gsp-0.log.gz"]
-        self.assertEqual([f for f in files if d.finished_segment(f, files)], ["trace-1.dat", "gsp-1.log", "gsp-0.log.gz"])
+        files = ["trace-20200101T000001.000000000Z.dat", "trace-20200101T000002.000000000Z.dat", "trace-20200101T000002.000000000Z.dat.cpu0", "gsp-20200101T000001.000000000Z.log", "current.log", "state.json", "gsp-20200101T000000.000000000Z.log.gz"]
+        self.assertEqual([f for f in files if d.finished_segment(f, files)], ["trace-20200101T000001.000000000Z.dat", "gsp-20200101T000001.000000000Z.log", "gsp-20200101T000000.000000000Z.log.gz"])
 
     def test_a_directory_that_looks_like_an_option_is_compressed(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.mkdir(os.path.join(tmp, "-root"))
-            with open(os.path.join(tmp, "-root", "gsp-1.log"), "w") as f:
+            with open(os.path.join(tmp, "-root", "gsp-20200101T000001.000000000Z.log"), "w") as f:
                 f.write("hello\n")
             cwd = os.getcwd()
             os.chdir(tmp)
             try:
-                self.assertEqual(list(tl.open_text(d.compress(os.path.join("-root", "gsp-1.log")))), ["hello"])
+                self.assertEqual(list(tl.open_text(d.compress(os.path.join("-root", "gsp-20200101T000001.000000000Z.log")))), ["hello"])
             finally:
                 os.chdir(cwd)
 
@@ -760,7 +796,7 @@ class RotationBudget(unittest.TestCase):
                     unittest.mock.patch.object(d, "ZSTD", zstd):
                 root, outside = os.path.join(tmp, "root"), os.path.join(tmp, "outside")
                 os.mkdir(root)
-                src = os.path.join(root, "gsp-1.log")
+                src = os.path.join(root, "gsp-20200101T000001.000000000Z.log")
                 for path, text in ((src, "hello\n"), (outside, "keep\n")):
                     with open(path, "w") as f:
                         f.write(text)
@@ -778,14 +814,14 @@ class RotationBudget(unittest.TestCase):
             os.mkdir(root)
             with open(outside, "w") as f:
                 f.write("x" * 5000)
-            kept = os.path.join(root, "gsp-1.log.gz")
+            kept = os.path.join(root, "gsp-20200101T000001.000000000Z.log.gz")
             with open(kept, "w") as f:
                 f.write("x" * 100)
-            for name in ("big", "gsp-2.log", "trace-2.dat"):
+            for name in ("big", "gsp-20200101T000002.000000000Z.log", "trace-20200101T000002.000000000Z.dat"):
                 os.symlink(outside, os.path.join(root, name))
             d.finish_leftovers(root)
             d.enforce_budget(root, 500)
-            self.assertEqual(sorted(os.listdir(root)), ["big", "gsp-1.log.gz", "gsp-2.log", "trace-2.dat"])
+            self.assertEqual(sorted(os.listdir(root)), ["big", "gsp-20200101T000001.000000000Z.log.gz", "gsp-20200101T000002.000000000Z.log", "trace-20200101T000002.000000000Z.dat"])
 
     def test_a_state_file_that_is_not_one_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
@@ -929,7 +965,7 @@ class RotationBudget(unittest.TestCase):
 
     def test_budget_goes_on_after_a_file_it_cannot_stat(self):
         with tempfile.TemporaryDirectory() as root:
-            bad, old = (os.path.join(root, n) for n in ("gsp-bad.log.zst", "gsp-old.log.zst"))
+            bad, old = (os.path.join(root, n) for n in ("gsp-bad.log.zst", "gsp-20200101T000000.000000000Z.log.zst"))
             for path in (bad, old):
                 with open(path, "wb") as f:
                     f.write(b"z" * 400)
@@ -945,7 +981,7 @@ class RotationBudget(unittest.TestCase):
 
     def test_a_segment_that_cannot_be_deleted_is_no_failed_write(self):
         with tempfile.TemporaryDirectory() as root:
-            old = os.path.join(root, "gsp-old.log.zst")
+            old = os.path.join(root, "gsp-20200101T000000.000000000Z.log.zst")
             with open(old, "wb") as f:
                 f.write(b"z" * 400)
             segs = d.Segments(root, "gsp", 1, lambda: d.enforce_budget(root, 100))
@@ -997,8 +1033,8 @@ class RotationBudget(unittest.TestCase):
             os.chmod(outside, 0o644)
             for name in ("current.log", "state.json"):
                 os.link(outside, os.path.join(tree, name))
-            os.symlink(outside, os.path.join(tree, "gsp-1.log"))
-            os.symlink(root, os.path.join(tree, "gsp-2.log"))  # to a directory
+            os.symlink(outside, os.path.join(tree, "gsp-20200101T000001.000000000Z.log"))
+            os.symlink(root, os.path.join(tree, "gsp-20200101T000002.000000000Z.log"))  # to a directory
             d.privatize_tree(tree)
             self.assertEqual(os.stat(outside).st_mode & 0o777, 0o644)
             # our own log stays one when a snapshot linked it; the symlinks are set aside
@@ -1006,7 +1042,7 @@ class RotationBudget(unittest.TestCase):
 
     def test_a_log_of_another_user_is_kept_but_not_taken_for_one_of_the_gpu(self):
         with tempfile.TemporaryDirectory() as tree:
-            for name in ("current.log", "gsp-1.log", "gsp-2.log.gz", "state.json"):
+            for name in ("current.log", "gsp-20200101T000001.000000000Z.log", "gsp-20200101T000002.000000000Z.log.gz", "state.json"):
                 with open(os.path.join(tree, name), "w") as f:
                     f.write("keep\n")
                 os.chmod(f.name, 0o644)
@@ -1036,6 +1072,9 @@ class RotationBudget(unittest.TestCase):
             self.assertEqual(os.stat(target).st_mode & 0o777, 0o755)
             self.assertEqual(os.listdir(target), [])
             d.check_ancestors(os.path.join(tree, "not", "there", "yet"))
+            os.chmod(tree, 0o775)
+            with self.assertRaises(SystemExit):
+                d.check_ancestors(os.path.join(tree, "logs"))
             os.chmod(tree, 0o777)
             with self.assertRaises(SystemExit):
                 d.check_ancestors(os.path.join(tree, "logs"))
@@ -1081,7 +1120,7 @@ class Timeline(unittest.TestCase):
                 f.write("\n".join(lines[2:]) + "\n")
             gsp, clock = tl.gsp_events_for_members([gdir])
             self.assertEqual([t for t, _ in gsp], [1_000_000 + i * 10_000_000 + 10**12 + 10**6 for i in range(4)])
-            self.assertEqual(set(clock), {wall_minus_mono})
+            self.assertEqual({offset for offset, _ in clock}, {wall_minus_mono})
             # a trace event between GSP records 1 and 2, in CLOCK_MONOTONIC seconds
             t_trace = 1_000_000 + 15_000_000 + 10**12 + 10**6
             m = t_trace - wall_minus_mono
@@ -1093,12 +1132,12 @@ class Timeline(unittest.TestCase):
             cap = os.path.join(root, "cap.jsonl")
             with open(cap, "w") as f:
                 for seq in range(3):
-                    f.write(json.dumps({"seq": seq, "tid": 1, "dur_ns": 10_000_000, "dev": "/dev/nvidiactl",
+                    f.write(json.dumps({"seq": seq, "tid": 1, "t_ns": [100, 8_000_100, 21_000_100][seq], "dur_ns": 10_000_000, "dev": "/dev/nvidiactl",
                                         "nr": "0x2a", "rc": 0, "errno": 0}) + "\n")
             ioctl = tl.ioctl_events(f"{cap}@{(10**12 + 6_000_000) / 1e9}")
             out = tl.merge([gsp, trace, ioctl])
             kinds = [line.split(" ")[1] for line in out]
-            self.assertEqual(kinds, ["gsp", "ioctl~", "gsp", "ioctl~", "trace", "gsp", "ioctl~", "gsp"])
+            self.assertEqual(kinds, ["gsp", "ioctl", "gsp", "ioctl", "trace", "gsp", "ioctl", "gsp"])
             self.assertEqual(out, sorted(out))
             window = tl.merge([gsp, trace, ioctl], since=t_trace, until=t_trace)
             self.assertEqual(len(window), 1)
@@ -1132,16 +1171,19 @@ class Timeline(unittest.TestCase):
                     f.write(f"{d.iso_ns(wall)} {mono} - - # note\n")
             _, clock = tl.gsp_events_for_members([p])
             with self.assertRaises(SystemExit):
-                tl.trace_offset(clock)
+                tl.trace_offset([clock])
             # one boot, slewed by NTP: its median
-            self.assertEqual(tl.trace_offset(clock[:2] + [clock[0] + 10**6]), clock[0])
+            self.assertEqual(tl.trace_offset([clock[:2] + [(clock[0][0] + 10**6, 2 * 10**12)]]), clock[0][0])
             self.assertIsNone(tl.trace_offset([]))
+            with self.assertRaises(SystemExit):
+                tl.trace_offset([[(100, 50), (101, 2)]])
+            self.assertEqual(tl.trace_offset([[(100, 50)], [(101, 2)]]), 100)
 
     def test_segment_deleted_while_reading(self):
         with tempfile.TemporaryDirectory() as root:
             with open(os.path.join(root, "current.log"), "w") as f:
                 f.write(f"{d.iso_ns(10**15)} 1 5 LOGRM site 0x1\n")
-            with unittest.mock.patch.object(tl, "_list_gsp_dir", lambda path: [os.path.join(root, "gsp-1.log")]):
+            with unittest.mock.patch.object(tl, "_list_gsp_dir", lambda path: [os.path.join(root, "gsp-20200101T000001.000000000Z.log")]):
                 events, _ = tl.gsp_events_for_members([root])
             self.assertEqual(len(events), 1)
 

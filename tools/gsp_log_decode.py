@@ -291,8 +291,8 @@ def _whole_packed_records(q, q_again, end, floor, bad):
         n = (q(end - 2) >> 48) & 0xFF
         if not 2 <= n <= RECORD_MAX_QWORDS:
             n = (q_again(end - 2) >> 48) & 0xFF
-        if 2 <= n <= RECORD_MAX_QWORDS and end - n >= floor:
-            record = range(end - n, end)
+        if 2 <= n <= RECORD_MAX_QWORDS:
+            record = range(max(floor, end - n), end)
             if not bad.isdisjoint(record):
                 out.update(record)
             end -= n

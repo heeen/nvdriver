@@ -5,10 +5,8 @@ Sources:
   --gsp DIR|FILE   tools/nv_rs_logd.py output: a <root>/gsp/<bdf> directory (gsp-*.log.zst/.gz, then
                    current.log) or single files. Columns: host UTC, host CLOCK_MONOTONIC ns, GSP ns, ring, text.
   --trace FILE     `trace-cmd report` text of a recording made with `-C mono` (as nv_rs_logd.py --trace does).
-  --ioctl FILE@START  tools/ioctl_capture/nv_ioctl_capture.c jsonl. Its records carry seq, tid and dur_ns but no
-                   absolute time, so START (UTC ISO or epoch seconds) is when the capture began, and each
-                   record is placed at START + the summed dur_ns of the records before it: an estimate that
-                   keeps the capture's own order (marked '~').
+  --ioctl FILE@START  tools/ioctl_capture/nv_ioctl_capture.c jsonl. START anchors the earliest t_ns (UTC ISO or epoch seconds).
+                   Older captures use summed durations (marked '~').
 
 Clocks: a GSP timestamp is GSP ns, not host time. The daemon stamps each record with the end of the poll that
 read it, so host - GSP is an upper bound of the true offset at every line; the offset used is its minimum,
@@ -142,7 +140,7 @@ def gsp_rows(f, text, label):
         except ValueError as e:
             print(f"nv_rs_timeline: {f}:{n}: skipped ({e})", file=sys.stderr)
             continue
-        clock.append(wall - mono)
+        clock.append((wall - mono, mono))
         rows.append((wall, gsp, mono, f"gsp    {label} {cols[3]} " + (f"gsp={gsp} " if gsp is not None else "")
                      + (cols[4] if len(cols) > 4 else "")))
     return rows, clock
@@ -223,6 +221,7 @@ def ioctl_events(spec):
     if not sep:
         raise SystemExit(f"nv_rs_timeline: --ioctl {spec}: the capture has no absolute time, give FILE@START")
     t, out = parse_time_ns(start), []
+    calls = []
     with open(path) as f:
         for n, line in enumerate(f, 1):
             if not line.strip():
@@ -232,9 +231,16 @@ def ioctl_events(spec):
             except ValueError as e:
                 print(f"nv_rs_timeline: {path}:{n}: skipped ({e})", file=sys.stderr)
                 continue
-            out.append((t, f"ioctl~ seq={r.get('seq')} tid={r.get('tid')} {r.get('dev')} nr={r.get('nr')} "
-                           f"rc={r.get('rc')} errno={r.get('errno')} dur={r.get('dur_ns')}ns"))
-            t += int(r.get("dur_ns") or 0)
+            calls.append(r)
+    first = min((r["t_ns"] for r in calls if "t_ns" in r), default=0)
+    start = t
+    for r in calls:
+        timed = "t_ns" in r
+        if timed:
+            t = start + r["t_ns"] - first
+        out.append((t, f"ioctl{'' if timed else '~'} seq={r.get('seq')} tid={r.get('tid')} {r.get('dev')} nr={r.get('nr')} "
+                       f"rc={r.get('rc')} errno={r.get('errno')} dur={r.get('dur_ns')}ns"))
+        t += int(r.get("dur_ns") or 0)
     return out
 
 
@@ -242,7 +248,15 @@ def trace_offset(samples):
     """The median (wall - monotonic) of `samples` when they come from one host boot (no gap over a second
     between sorted values: NTP slews by less), None for none; SystemExit when they span several."""
     boots = []
-    for x in sorted(samples):
+    offsets = []
+    for group in samples:
+        prev = None
+        for offset, mono in group:
+            if prev is not None and mono < prev:
+                raise SystemExit("nv_rs_timeline: host monotonic clock reset, give --trace-offset")
+            prev = mono
+            offsets.append(offset)
+    for x in sorted(offsets):
         if boots and x - boots[-1][-1] <= CLOCK_STEP_NS:
             boots[-1].append(x)
         else:
@@ -275,7 +289,7 @@ def main():
     for members in gsp_gpu_groups(a.gsp).values():
         events, samples = gsp_events_for_members(members)
         sources.append(events)
-        clock += samples
+        clock.append(samples)
     if a.trace:
         offset = a.trace_offset if a.trace_offset is not None else trace_offset(clock)
         if offset is None:

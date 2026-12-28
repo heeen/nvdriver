@@ -85,10 +85,13 @@ def segment_name(directory, prefix, ext):
     set back, the time in the name is the newest name's, not the wall clock's."""
     t = time.time_ns()
     stamps = (re.match(re.escape(prefix) + r"-(\d{8}T\d{6})\.(\d{9})Z\.", n) for n in os.listdir(directory))
-    newest = max((m.groups() for m in stamps if m), default=None)
-    if newest:
-        s = calendar.timegm(time.strptime(newest[0], "%Y%m%dT%H%M%S"))
-        t = max(t, s * 1_000_000_000 + int(newest[1]) + 1)
+    for m in stamps:
+        if m:
+            try:
+                sec = calendar.timegm(time.strptime(m[1], "%Y%m%dT%H%M%S"))
+            except ValueError:
+                continue
+            t = max(t, sec * 1_000_000_000 + int(m[2]) + 1)
     while True:
         s, ns = divmod(t, 1_000_000_000)
         path = os.path.join(directory, f"{prefix}-{time.strftime('%Y%m%dT%H%M%S', time.gmtime(s))}.{ns:09d}Z{ext}")
@@ -99,27 +102,43 @@ def segment_name(directory, prefix, ext):
 
 def check_ancestors(path):
     """Refuse a --root below a directory where another user could swap a path component under the daemon."""
-    d = os.path.dirname(os.path.realpath(path))
-    while True:
-        if os.path.exists(d):
-            st = os.stat(d)
-            # group-writable is accepted: Ubuntu's /var/log is root:syslog 0775
-            if st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o002 and not st.st_mode & stat.S_ISVTX:
-                raise SystemExit(f"nv_rs_logd: {path}: any user can write {d}, or it belongs to another user; choose another --root")
-        if d == os.path.dirname(d):
-            return
-        d = os.path.dirname(d)
+    try:
+        private_directory(path, False)
+    except OSError as e:
+        raise SystemExit(f"nv_rs_logd: {e}") from e
 
 
 def make_private_dir(path):
-    """Create `path` (and parents) as 0700, and tighten an existing directory that is more open. A symlink or a
-    directory of another user is an error: with every directory ours and 0700, nobody else can plant a name."""
-    os.makedirs(path, exist_ok=True)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    private_directory(path, True)
+
+
+def private_directory(path, create):
+    parts = os.fspath(path).split(os.sep)
+    if ".." in parts:
+        raise PermissionError(errno.EPERM, "parent traversal", path)
+    parts = [part for part in parts if part and part != "."]
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/" if os.path.isabs(path) else ".", flags)
     try:
-        if os.fstat(fd).st_uid != os.geteuid():
-            raise PermissionError(errno.EPERM, "directory of another user", path)
-        os.fchmod(fd, DIR_MODE)
+        for i, part in enumerate(parts):
+            st = os.fstat(fd)
+            if st.st_uid not in (0, os.geteuid()) or st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX:
+                raise PermissionError(errno.EPERM, "replaceable ancestor", path)
+            if not create and i == len(parts) - 1:
+                return
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    return
+                os.mkdir(part, DIR_MODE, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if create:
+            if not parts or os.fstat(fd).st_uid != os.geteuid():
+                raise PermissionError(errno.EPERM, "unsafe directory", path)
+            os.fchmod(fd, DIR_MODE)
     finally:
         os.close(fd)
 
@@ -170,7 +189,10 @@ def privatize_tree(root):
                     log(f"{p}: a link or a file of another user: renamed to {kept}")
                 if foreign or st.st_nlink != 1:
                     continue
-                os.chmod(p, FILE_MODE)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                with os.fdopen(open_regular(p, os.O_RDONLY)) as fobj:
+                    os.fchmod(fobj.fileno(), FILE_MODE)
                 if f == "current.log" and st.st_mode & 0o077:
                     os.rename(p, segment_name(d, "gsp", ".log"))
             except FileNotFoundError:
@@ -194,7 +216,7 @@ def load_state(path):
     with os.fdopen(open_regular(path, os.O_RDONLY)) as f:
         state = json.load(f)
     if not isinstance(state, dict) or not all(
-            isinstance(v, list) and len(v) == 3 and all(type(n) is int and 0 <= n < 1 << 64 for n in v) for v in state.values()):
+            isinstance(v, list) and len(v) in (3, 5) and all(type(n) is int and 0 <= n < 1 << 64 for n in v) for v in state.values()):
         raise ValueError("not a saved state")
     return state
 
@@ -214,15 +236,18 @@ def compress(path):
     try:
         if os.path.lexists(tmp):
             os.unlink(tmp)  # a link there would be written through
-        if ZSTD:
-            subprocess.run([ZSTD, "-q", "-f", path, "-o", tmp], check=True)
-        else:
-            with open(path, "rb") as src, gzip.open(tmp, "wb") as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
-        os.chmod(tmp, FILE_MODE)
-        age = os.stat(path)
-        os.utime(tmp, ns=(age.st_atime_ns, age.st_mtime_ns))  # the budget deletes the oldest first
-        os.replace(tmp, final)
+        with os.fdopen(open_regular(path, os.O_RDONLY), "rb") as src:
+            with os.fdopen(open_regular(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as out:
+                os.fchmod(out.fileno(), FILE_MODE)
+                if ZSTD:
+                    subprocess.run([ZSTD, "-q", "-c"], stdin=src, stdout=out, check=True)
+                else:
+                    with gzip.open(out, "wb") as dst:
+                        shutil.copyfileobj(src, dst, 1 << 20)
+                out.flush()
+                age = os.fstat(src.fileno())
+                os.utime(out.fileno(), ns=(age.st_atime_ns, age.st_mtime_ns))
+                os.replace(tmp, final)
     except Exception:
         try:
             os.unlink(tmp)
@@ -243,8 +268,16 @@ def try_compress(path):
 
 def finished_segment(f, files):
     """Whether `f`, one of its directory's `files`, is a segment nothing writes to any more, compressed or not."""
-    return (f.endswith(COMPRESSED) or f.startswith("gsp-") and f.endswith(".log")
-            or f.startswith("trace-") and f.endswith(".dat") and not any(x.startswith(f + ".cpu") for x in files))
+    match = re.fullmatch(r"(gsp|trace)-(\d{8}T\d{6}\.\d{9}Z)\.(log|dat)(?:\.gz|\.zst)?", f)
+    if not match or (match[1], match[3]) not in (("gsp", "log"), ("trace", "dat")):
+        return None
+    try:
+        time.strptime(match[2][:15], "%Y%m%dT%H%M%S")
+    except ValueError:
+        return None
+    if match[1] == "trace" and any(x.startswith(f + ".cpu") for x in files):
+        return None
+    return match[2]
 
 
 def enforce_budget(root, budget):
@@ -263,8 +296,12 @@ def enforce_budget(root, budget):
             if not stat.S_ISREG(st.st_mode) or f.endswith(KEPT):
                 continue  # a symlink's target is not in the archive, and neither is what privatize_tree set aside
             total += st.st_size
-            if finished_segment(f, files):
-                segs.append((st.st_mtime_ns, p, st.st_size))
+            stamp = finished_segment(f, files)
+            parts = os.path.relpath(d, root).split(os.sep)
+            managed = (parts == ["."] or parts == ["trace"] and f.startswith("trace-")
+                       or len(parts) == 2 and parts[0] == "gsp" and f.startswith("gsp-"))
+            if stamp and managed and st.st_uid == os.geteuid() and st.st_nlink == 1:
+                segs.append((stamp, p, st.st_size))
     for _, p, size in sorted(segs):
         if total <= budget:
             break
@@ -288,7 +325,7 @@ def finish_leftovers(root):
             p = os.path.join(d, f)
             if os.path.islink(p) or not os.path.isfile(p):
                 continue  # not ours: a link's target must not end up in the archive, and a named pipe would block
-            if f.startswith("gsp-") and f.endswith(".log") or f.startswith("trace-") and f.endswith(".dat"):
+            if finished_segment(f, files) and not f.endswith(COMPRESSED):
                 log(f"compressing leftover {p}")
                 try_compress(p)
             elif f.startswith("trace-") and ".dat.cpu" in f:
@@ -307,12 +344,18 @@ class Segments:
         self.dir, self.prefix, self.rotate_at, self.on_rotate = directory, prefix, rotate, on_rotate
         self.path = os.path.join(directory, "current.log")
         self.f = open_private(self.path, "a")
+        self.damaged = False
         self.unrotated = None  # errno of the last failed rotation
 
     def write(self, lines):
         """Append all lines, or none and raise OSError."""
         if not lines:
             return
+        if self.damaged:
+            if os.path.lexists(self.path):
+                os.rename(self.path, segment_name(self.dir, "partial", KEPT))
+            self.f = open_private(self.path)
+            self.damaged = False
         fd, data = self.f.fileno(), "".join(line + "\n" for line in lines).encode()
         size = os.fstat(fd).st_size
         try:
@@ -320,7 +363,12 @@ class Segments:
             while done < len(data):
                 done += os.write(fd, data[done:])
         except OSError:
-            os.ftruncate(fd, size)
+            try:
+                os.ftruncate(fd, size)
+            except OSError:
+                self.f.close()
+                self.damaged = True
+                os.rename(self.path, segment_name(self.dir, "partial", KEPT))
             raise
         if size + len(data) < self.rotate_at:
             return
@@ -412,7 +460,7 @@ class Gpu:
 
     def same_boot(self, then, ring_off, size, put):
         """Whether the ring still goes on from its state `then`."""
-        if then[0] > put:
+        if not then[0] or then[0] > put:
             return False
         # the timestamp slot must still be intact after it was read; if not, nothing speaks against it
         ts = struct.unpack("<Q", self.pread(8, ring_off + g.slot(then[0] - 1, size // 8 - 1)))[0]
@@ -456,10 +504,31 @@ class Gpu:
             lap = g.log_intact_from(size, put, put_after)
             if put_after < put or (lap < put and self.pread(8, last) != anchor):
                 continue  # GSP-RM booted again while we read; the next poll starts over
+            if put_after > put and lap < put and put_after - put <= cap:
+                # A stale put can point at arguments. Prove the boundary from the later tail.
+                end = put_after
+                meta = 0
+                while end >= put + 2:
+                    meta = struct.unpack("<Q", self.pread(8, ring_off + g.slot(end - 2, cap)))[0]
+                    n = (meta >> 48) & 255
+                    if not 2 <= n <= g.RECORD_MAX_QWORDS:
+                        break
+                    end -= n
+                packed = 2 <= (struct.unpack_from("<Q", data, len(data) - 16)[0] >> 48) & 255 <= g.RECORD_MAX_QWORDS if len(data) >= 16 else False
+                if end != put and (packed or not g.META_LO <= meta < g.META_HI):
+                    continue
+                if struct.unpack("<Q", self.pread(8, ring_off))[0] != put_after:
+                    continue
+            saved = self.last(name)
+            if seen and not self.same_boot(saved, ring_off, size, put):
+                continue
             # what was reported of this boot's losses: the driver counts from 0 again at each boot
-            told = self.held.get(name)
-            if not (told and self.same_boot(told, ring_off, size, put)):
-                told = self.last(name) if seen else None
+            told = saved if seen else None
+            if saved and not saved[0] and len(saved) == 5 and saved[3] > lap:
+                if self.same_boot(saved[3:], ring_off, size, put):
+                    told = saved
+            if seen and seen <= lap:
+                told = None  # the counter epoch is no longer verifiable
             known = told[2] if told else 0
             if lost > known:
                 notes.append(f"{name} # {lost - known} qwords lost: GSP-RM overwrote them before the driver copied them")
@@ -478,6 +547,8 @@ class Gpu:
                 self.held[name] = done
                 if seen:  # the loss is reported: a daemon started before the retry must not report it again
                     self.state[name] = [*self.last(name)[:2], lost]
+                elif lost:
+                    self.state[name] = [0, 0, lost, put, done[1]]
                 continue  # no record of it was logged or saved, so the next poll reads the same qwords again
             self.held.pop(name, None)
             self.state[name] = done
@@ -691,6 +762,8 @@ def main():
                 try:
                     gpu.collect()
                 except (OSError, EOFError) as e:
+                    if isinstance(e, OSError) and e.errno == errno.ENODEV:
+                        continue
                     log(f"{bdf}: read {gpu.path}: {e!r}; closing, will rescan")
                     gpus.pop(bdf).close()
             budget()
