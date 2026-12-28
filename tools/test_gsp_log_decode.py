@@ -184,23 +184,20 @@ class CaptureAcrossTeardown(unittest.TestCase):
 
     def test_rings_read_before_a_teardown_are_kept(self):
         whole = self.stream((b"LOGINIT", ring(8, [SITE, 1])))
-        chunks = [whole, self.stream((b"LOGRM", ring(8, [SITE, 2])))[:40]]
-
-        def read(_):
-            if chunks:
-                return chunks.pop(0)
-            raise OSError(19, "No such device")
-
+        cut = self.stream((b"LOGRM", ring(8, [SITE, 2])))[:40]
         gone = unittest.mock.MagicMock()
         gone.__enter__.return_value = gone
-        gone.read.side_effect = read
-        out, err = io.StringIO(), io.StringIO()
-        with unittest.mock.patch.object(g, "open", lambda *a, **k: gone, create=True), \
-                unittest.mock.patch.object(sys, "argv", ["gsp_log_decode.py", "gsp_logs", "--fw", ""]), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            self.assertEqual(g.main(), 1)  # incomplete, and said so
-        self.assertIn("== LOGINIT: 1 records", out.getvalue())
-        self.assertIn("incomplete capture: LOGRM", err.getvalue())
+        # the read fails inside the second ring, and between the two
+        for chunks, said in ([whole, cut], "incomplete capture: LOGRM"), ([whole], "read stopped after"):
+            with self.subTest(said=said):
+                gone.read.side_effect = [*chunks, *[OSError(19, "No such device")] * 2]
+                out, err = io.StringIO(), io.StringIO()
+                with unittest.mock.patch.object(g, "open", lambda *a, **k: gone, create=True), \
+                        unittest.mock.patch.object(sys, "argv", ["gsp_log_decode.py", "gsp_logs", "--fw", ""]), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(g.main(), 1)  # incomplete, and said so
+                self.assertIn("== LOGINIT: 1 records", out.getvalue())
+                self.assertIn(said, err.getvalue())
         gone.read.side_effect = OSError(19, "No such device")  # nothing at all was read
         with unittest.mock.patch.object(g, "open", lambda *a, **k: gone, create=True), self.assertRaises(OSError):
             g.capture("gsp_logs")
