@@ -86,8 +86,9 @@ fn tu104_class_list_is_turing() {
     let mut valid = [false; 64];
     valid[1] = true;
     valid[9..=13].fill(true);
-    // NVDEC0 and NVENC0 occupy RM bits 29 and 37, with NV2080 bits 19 and 27 clear.
-    let caps = [1 << 29, 1 << (37 - 32), 0];
+    // The words an RTX 2080 (TU104) reports with 580.178.04 and 620.73.04 firmware: NV2080 numbering, so NVDEC0 is bit
+    // 19 and NVENC0 bit 27.
+    let caps = [0x0808_3e02, 0x44, 0];
     let topology = crate::gpu::gsp_engine_topology::EngineTopology::new(&[0; 64], &valid, &caps);
     let profile = crate::profile::PROFILES
         .iter()
