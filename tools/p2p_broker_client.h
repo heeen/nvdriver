@@ -10,7 +10,9 @@
  *
  * p2p_broker_connect() returns a socket or -errno, the other calls 0 or -errno. After an error the target range is
  * undefined; read it the normal way (through system memory). Errors are expected: the file may be sparse, encrypted,
- * on another drive or a read-only mount of a writable file system, or open for writing.
+ * on another drive or a read-only mount, open for writing, or belong to another user.
+ *
+ * During a read the file is immutable (chattr +i): opening it for writing, renaming or deleting it fails with EPERM.
  *
  * -EPIPE is different: the connection is lost and with it the answer. The drive may still be writing to the target
  * range, so do not put anything else there. Close the socket and use new video memory.

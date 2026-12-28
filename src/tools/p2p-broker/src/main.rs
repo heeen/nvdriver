@@ -1,23 +1,36 @@
 //! NVMe -> VRAM peer-to-peer reads for unprivileged clients.
 //!
-//! Raw reads are refused until block ownership can be guaranteed through DMA completion.
+//! Linux 7.4 can DMA from an NVMe drive into a dma-buf only through the raw block device, which needs root. This
+//! helper owns that device. A client passes it (over a Unix seqpacket socket, `tools/p2p_broker_client.h`) a dma-buf
+//! of its video memory and files of its own user that it has opened itself: opening the file is the permission check.
+//! The helper looks up where a file's blocks are (FIEMAP, metadata only) and has the drive DMA them into the dma-buf.
+//! File data never passes through this process, and the block device fd never leaves it.
 //!
 //! One process serves one connection, which is its stdin (systemd `Accept=yes`, see `systemd/`).
 //! To install: the binary to /usr/local/sbin, the units to /etc/systemd/system, `P2P_BROKER_DEVICE=/dev/disk/by-uuid/<uuid>`
 //! to /etc/default/p2p-broker, then `systemctl enable --now p2p-broker.socket`.
 //! To remove it, or to serve another device: `systemctl disable --now p2p-broker.socket`, stop `p2p-broker@*.service`,
 //! then `systemctl start p2p-broker-cleanup.service`: once that succeeds, every file with a marker is cleared. Only
-//! then remove or change the files. A power cut while a drive hung can have lost a marker: the journal names each inode
-//! that was made immutable; `chattr -i` clears it.
+//! then remove or change the files.
+//!
+//! What keeps a client from reading someone else's blocks:
+//! - its fd must be open for reading, on the file system that lives directly on our block device;
+//! - the file is made immutable (as `chattr +i` does) before its blocks are looked up, and stays so until the last read
+//!   has landed, whatever becomes of this process or the drive (`immutable.rs`). So nobody can free or move the blocks;
+//! - the file belongs to the client's user. That is not about reading: nobody can write to an immutable file, and a client
+//!   must not do that to the files of others by reading them all the time;
+//! - a read lease, taken before that, shows that nobody has the file open for writing;
+//! - the lease is on our own open of the file. A lease belongs to the open file description, which a passed fd shares
+//!   with the client: the client could drop a lease taken on that one;
+//! - extents and files whose on-disk bytes are not the file's data are refused.
 //!
 //! Every refusal is a `-errno` reply; the client then reads the file the normal way.
 
-#[cfg(test)]
 mod extents;
 mod file;
+mod immutable;
 mod ring;
 mod socket;
-mod stuck;
 mod sys;
 
 use std::fs::{File, OpenOptions};
@@ -26,11 +39,10 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::process::ExitCode;
 
+use extents::BLOCK;
 use file::{Device, LeasedFile};
 use ring::Ring;
 use socket::{Op, Request};
-
-const BLOCK: u64 = 4096;
 
 /// A failed request: the errno the client gets and the reason for the journal.
 #[derive(Debug)]
@@ -54,6 +66,8 @@ impl Refusal {
 }
 
 struct Broker {
+    /// The user the client runs as.
+    client: u32,
     device: Device,
     ring: Ring,
     /// Size of the registered dma-buf, which bounds a request. The kernel refuses more than 4 GiB.
@@ -61,7 +75,7 @@ struct Broker {
 }
 
 impl Broker {
-    fn open(path: &str) -> Result<Self, Refusal> {
+    fn open(path: &str, client: u32) -> Result<Self, Refusal> {
         let raw = OpenOptions::new()
             .read(true)
             .custom_flags(sys::O_DIRECT)
@@ -76,6 +90,7 @@ impl Broker {
         }
         let ring = Ring::new(raw).map_err(Refusal::call("io_uring setup"))?;
         Ok(Self {
+            client,
             device: Device::new(meta.rdev())?,
             ring,
             buffer: None,
@@ -122,7 +137,7 @@ impl Broker {
             return Err(Refusal::new(sys::EINVAL, "range is outside the dma-buf"));
         }
 
-        let file = LeasedFile::open(fd, &self.device)?;
+        let file = LeasedFile::open(fd, &self.device, self.client)?;
         // Bytes past the end of the file in its last block are not the file's data.
         if file_off.checked_add(len).is_none_or(|end| end > file.size) {
             return Err(Refusal::new(
@@ -130,35 +145,45 @@ impl Broker {
                 "range is outside the file's whole blocks",
             ));
         }
-        stuck::announce(file.file(), self.ring.device()).map_err(Refusal::call("lock device"))?;
-        // A delegation can expire or disappear on exit, and setting immutable can fail.
-        // Refuse before submission, even if FIEMAP would still show the same blocks.
-        let result = refuse_raw_read();
-        if let Err(e) = stuck::release(file.file(), self.ring.device()) {
+        immutable::protect(file.file(), self.ring.device())
+            .map_err(Refusal::call("make the file immutable"))?;
+        let result = self.read_protected(&file, file_off, buf_off, len);
+        if let Err(e) = immutable::release(file.file(), self.ring.device()) {
+            // Exiting starts the cleanup service, which tries again.
             eprintln!("cannot undo the immutable flag: {e}");
             std::process::exit(1);
         }
         result
     }
-}
 
-fn refuse_raw_read() -> Result<(), Refusal> {
-    Err(Refusal::new(
-        sys::EOPNOTSUPP,
-        "cannot guarantee block ownership until raw reads complete",
-    ))
-}
-
-#[test]
-fn refuses_reads_without_a_block_lifetime_guarantee() {
-    assert_eq!(refuse_raw_read().unwrap_err().errno, sys::EOPNOTSUPP);
+    fn read_protected(
+        &self,
+        file: &LeasedFile,
+        file_off: u64,
+        buf_off: u64,
+        len: u64,
+    ) -> Result<(), Refusal> {
+        file.check_settled()?;
+        let segments = file.segments(file_off, buf_off, len)?;
+        self.ring.read_all(&segments, || file.lease_held())?;
+        if file.segments(file_off, buf_off, len)? != segments {
+            return Err(Refusal::new(
+                sys::ESTALE,
+                "the file's blocks moved during the read",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn serve(device: &str) -> Result<(), Refusal> {
     file::check_lease_break_time()?;
     sys::ignore_lease_signal();
-    let mut broker = Broker::open(device)?;
     let connection = socket::Connection::from_stdin().map_err(Refusal::call("stdin"))?;
+    let client = connection
+        .peer_uid()
+        .map_err(Refusal::call("SO_PEERCRED"))?;
+    let mut broker = Broker::open(device, client)?;
     while let Some(message) = connection.receive().map_err(Refusal::call("recvmsg"))? {
         let result = message.and_then(|(request, fd)| broker.handle(request, fd));
         let status = match result {
@@ -177,7 +202,7 @@ fn serve(device: &str) -> Result<(), Refusal> {
 fn cleanup(path: &str) -> Result<(), Refusal> {
     let device = File::open(path).map_err(Refusal::call(path))?;
     let dev = device.metadata().map_err(Refusal::call("fstat"))?.rdev();
-    match stuck::cleanup(&device, dev).map_err(Refusal::call("cleanup"))? {
+    match immutable::cleanup(&device, dev).map_err(Refusal::call("cleanup"))? {
         true => Ok(()),
         false => Err(Refusal::new(
             sys::EIO,

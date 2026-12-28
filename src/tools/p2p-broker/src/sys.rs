@@ -5,27 +5,24 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
-#[cfg(test)]
 use std::sync::atomic::AtomicU32;
-#[cfg(test)]
 use std::time::Duration;
 
-#[cfg(test)]
 pub(crate) const EPERM: i32 = 1;
+#[cfg(test)]
+pub(crate) const ENOENT: i32 = 2;
 const EINTR: i32 = 4;
 pub(crate) const EIO: i32 = 5;
 pub(crate) const EAGAIN: i32 = 11;
 pub(crate) const EACCES: i32 = 13;
 #[cfg(test)]
 pub(crate) const EFAULT: i32 = 14;
-#[cfg(test)]
 const EBUSY: i32 = 16;
 pub(crate) const EXDEV: i32 = 18;
 pub(crate) const EINVAL: i32 = 22;
 pub(crate) const EROFS: i32 = 30;
 #[cfg(test)]
 pub(crate) const ENOSYS: i32 = 38;
-#[cfg(test)]
 const ETIME: i32 = 62;
 pub(crate) const EOPNOTSUPP: i32 = 95;
 pub(crate) const ESTALE: i32 = 116;
@@ -43,7 +40,6 @@ pub(crate) const O_DIRECT: c_int = 0o200000;
 const O_PATH: c_int = 0o10000000;
 
 const F_GETFL: c_int = 3;
-#[cfg(test)]
 const F_GETDELEG: c_int = 1039;
 const F_SETDELEG: c_int = 1040;
 const F_OFD_GETLK: c_int = 36;
@@ -59,11 +55,8 @@ const SIG_IGN: usize = 1;
 
 const FS_IOC_GETFLAGS: c_ulong = 0x8008_6601;
 const FS_IOC_SETFLAGS: c_ulong = 0x4008_6602;
-#[cfg(test)]
 const FS_IOC_FIEMAP: c_ulong = 0xc020_660b;
-#[cfg(test)]
 const FIEMAP_FLAG_SYNC: u32 = 1;
-#[cfg(test)]
 const FIEMAP_BATCH: usize = 256;
 
 const SOL_SOCKET: c_int = 1;
@@ -72,17 +65,13 @@ const MSG_NOSIGNAL: c_int = 0x4000;
 const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
 
 const SYS_IO_URING_SETUP: c_long = 425;
-#[cfg(test)]
 const SYS_IO_URING_ENTER: c_long = 426;
 const SYS_IO_URING_REGISTER: c_long = 427;
 pub(crate) const IORING_OFF_SQ_RING: i64 = 0;
 pub(crate) const IORING_OFF_CQ_RING: i64 = 0x800_0000;
 pub(crate) const IORING_OFF_SQES: i64 = 0x1000_0000;
-#[cfg(test)]
 const IORING_OP_READ_FIXED: u8 = 4;
-#[cfg(test)]
 const IORING_ENTER_GETEVENTS: c_uint = 1;
-#[cfg(test)]
 const IORING_ENTER_EXT_ARG: c_uint = 8;
 const IORING_REGISTER_BUFFERS2: c_uint = 15;
 const IORING_REGISTER_BUFFERS_UPDATE: c_uint = 16;
@@ -116,6 +105,13 @@ unsafe extern "C" {
         off: i64,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn getsockopt(
+        fd: c_int,
+        level: c_int,
+        name: c_int,
+        value: *mut c_void,
+        len: *mut c_uint,
+    ) -> c_int;
     fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
     #[link_name = "send"]
     fn c_send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
@@ -128,7 +124,6 @@ fn check(result: impl Into<i64>) -> io::Result<i64> {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn is_transient(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(EINTR | EAGAIN | EBUSY | ETIME))
 }
@@ -191,7 +186,6 @@ pub(crate) fn drop_delegation(fd: &impl AsRawFd) -> io::Result<()> {
 }
 
 /// F_GETDELEG already reports F_UNLCK while a break is pending.
-#[cfg(test)]
 pub(crate) fn read_delegation_held(fd: &impl AsRawFd) -> bool {
     let mut held = Delegation::new(F_UNLCK);
     // SAFETY: F_GETDELEG fills in a struct delegation.
@@ -352,7 +346,6 @@ impl FileHandle {
     }
 }
 
-#[cfg(test)]
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct FiemapExtent {
@@ -365,7 +358,6 @@ pub(crate) struct FiemapExtent {
 }
 
 #[repr(C)]
-#[cfg(test)]
 struct Fiemap {
     start: u64,
     length: u64,
@@ -377,7 +369,6 @@ struct Fiemap {
 }
 
 /// The first extents of `[start, start + length)`, after writing back dirty pages.
-#[cfg(test)]
 pub(crate) fn fiemap(fd: &impl AsRawFd, start: u64, length: u64) -> io::Result<Vec<FiemapExtent>> {
     let mut map = Fiemap {
         start,
@@ -404,6 +395,25 @@ pub(crate) fn fiemap(fd: &impl AsRawFd, start: u64, length: u64) -> io::Result<V
 struct IoVec {
     base: *mut c_void,
     len: usize,
+}
+
+/// The user who connected the Unix socket.
+pub(crate) fn peer_uid(socket: &impl AsRawFd) -> io::Result<u32> {
+    const SO_PEERCRED: c_int = 17;
+    let mut credentials = [0u32; 3]; // struct ucred: pid, uid, gid
+    let mut len = size_of_val(&credentials) as c_uint;
+    // SAFETY: the kernel writes at most `len` bytes.
+    check(unsafe {
+        getsockopt(
+            socket.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    })?;
+    let [_, uid, _] = credentials;
+    Ok(uid)
 }
 
 #[repr(C)]
@@ -607,7 +617,6 @@ pub(crate) struct Sqe {
     pad: u64,
 }
 
-#[cfg(test)]
 impl Sqe {
     /// A read into registered buffer 0.
     pub(crate) fn read_fixed(
@@ -671,7 +680,6 @@ struct RegbufDesc {
 }
 
 const _: () = {
-    #[cfg(test)]
     assert!(size_of::<FiemapExtent>() == 56);
     assert!(size_of::<MsgHdr>() == 56 && CONTROL_HEADER == 16);
     assert!(size_of::<UringParams>() == 120);
@@ -699,7 +707,6 @@ struct GeteventsArg {
 
 /// Submits `submit` queued entries and waits up to `timeout` for a completion; returns how many it submitted. A
 /// timeout with nothing submitted is a transient error.
-#[cfg(test)]
 pub(crate) fn uring_enter(ring: &OwnedFd, submit: u32, timeout: Duration) -> io::Result<u32> {
     let time = [timeout.as_secs(), u64::from(timeout.subsec_nanos())]; // struct __kernel_timespec
     let arg = GeteventsArg {
@@ -813,7 +820,6 @@ impl Mapping {
         })
     }
 
-    #[cfg(test)]
     fn at<T>(&self, offset: usize) -> *mut T {
         assert!(
             offset
@@ -825,19 +831,16 @@ impl Mapping {
         unsafe { self.base.add(offset).cast() }
     }
 
-    #[cfg(test)]
     pub(crate) fn atomic(&self, offset: usize) -> &AtomicU32 {
         // SAFETY: in bounds and aligned (`at`); the kernel accesses these words atomically too.
         unsafe { AtomicU32::from_ptr(self.at(offset)) }
     }
 
-    #[cfg(test)]
     pub(crate) fn write(&self, offset: usize, sqe: Sqe) {
         // SAFETY: in bounds and aligned; the kernel does not read an entry before the tail passes it.
         unsafe { self.at::<Sqe>(offset).write(sqe) }
     }
 
-    #[cfg(test)]
     pub(crate) fn read(&self, offset: usize) -> Cqe {
         // SAFETY: in bounds and aligned; the kernel does not reuse an entry before the head passes it.
         unsafe { self.at::<Cqe>(offset).read() }

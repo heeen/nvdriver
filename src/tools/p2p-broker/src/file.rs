@@ -7,14 +7,16 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::thread;
 use std::time::Duration;
 
-#[cfg(test)]
 use crate::extents::{self, Segment};
-use crate::{Refusal, sys};
+use crate::{sys, Refusal};
 
 /// Encrypted, verity (reading the device skips its check), data journalled (the newest data may still be in the
 /// journal) and inline-data inodes, `FS_*_FL`. ext4 reports encrypted files' extents without any flag.
 const UNREADABLE_INODE_FLAGS: u32 = 0x800 | 0x10_0000 | 0x4000 | 0x1000_0000;
 
+/// The immutable flag stops everybody who opens the file for writing after it is set, and `check_settled` finds those
+/// who are further. Between the two is an open that has passed the kernel's look at the flag and has not yet counted as a
+/// writer: a few instructions. The lease holds that one up for this long at least.
 const MIN_LEASE_BREAK_SECONDS: u64 = 45;
 
 pub(crate) fn check_lease_break_time() -> Result<(), Refusal> {
@@ -55,13 +57,11 @@ impl Device {
 
     /// Only ext4 in ordered mode: there, FIEMAP offsets are offsets in this device, and a mapped, written extent
     /// holds the file's data. (XFS realtime files, for one, name another device's offsets.)
-    /// Returns whether the whole file system is read-only.
-    fn check_file_system(&self) -> Result<bool, Refusal> {
+    fn check_file_system(&self) -> Result<(), Refusal> {
         let options =
             fs::read_to_string(&self.ext4_options).map_err(Refusal::call(&self.ext4_options))?;
-        let has = |option| options.lines().any(|o| o == option);
-        if has("data=ordered") {
-            Ok(has("ro"))
+        if options.lines().any(|o| o == "data=ordered") {
+            Ok(())
         } else {
             Err(Refusal::new(
                 sys::EOPNOTSUPP,
@@ -79,7 +79,7 @@ pub(crate) struct LeasedFile {
 }
 
 impl LeasedFile {
-    pub(crate) fn open(client: OwnedFd, device: &Device) -> Result<Self, Refusal> {
+    pub(crate) fn open(client: OwnedFd, device: &Device, user: u32) -> Result<Self, Refusal> {
         // Before anything that could block or have side effects: is it a file of the served file system?
         let client = File::from(client);
         let meta = client.metadata().map_err(Refusal::call("fstat"))?;
@@ -89,12 +89,17 @@ impl LeasedFile {
                 "not a regular file on the served device",
             ));
         }
-        let read_only_fs = device.check_file_system()?;
-        // `stuck::protect` cannot work through a read-only mount, while a writer may use another one. If the whole file
-        // system is read-only there is no writer.
+        // While we read, nobody can write to the file: only its owner, or root, may ask for that.
+        if user != 0 && user != meta.uid() {
+            return Err(Refusal::new(sys::EPERM, "the file belongs to another user"));
+        }
+        device.check_file_system()?;
         let mount = sys::mount_of(&client).map_err(Refusal::call("fstatfs"))?;
-        if mount.read_only && !read_only_fs {
-            return Err(Refusal::new(sys::EROFS, "file is on a read-only mount"));
+        if mount.read_only {
+            return Err(Refusal::new(
+                sys::EROFS,
+                "cannot make a file on a read-only mount immutable",
+            ));
         }
         Self::lease(&client)
     }
@@ -127,13 +132,27 @@ impl LeasedFile {
         &self.file
     }
 
-    #[cfg(test)]
     /// False once a writer or truncate waits for the lease. It cannot come back.
     pub(crate) fn lease_held(&self) -> bool {
         sys::read_delegation_held(&self.file)
     }
 
-    #[cfg(test)]
+    /// To be called once the file is immutable: finds those whom the flag came too late for.
+    pub(crate) fn check_settled(&self) -> Result<(), Refusal> {
+        // Taking the lease again fails if the file is open for writing, also if that open still waits for the lease.
+        take_lease(&self.file).map_err(Refusal::call("a writer came first"))?;
+        // A deleted file loses its blocks when it is closed for the last time, immutable or not.
+        match self
+            .file
+            .metadata()
+            .map_err(Refusal::call("fstat"))?
+            .nlink()
+        {
+            0 => Err(Refusal::new(sys::ESTALE, "the file is deleted")),
+            _ => Ok(()),
+        }
+    }
+
     /// The reads that bring `[file_off, file_off + len)` to `buf_off`.
     pub(crate) fn segments(
         &self,
@@ -195,15 +214,19 @@ pub(crate) fn delegations_supported(file: &File) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
 
-    /// A file of ours (a lease needs the owner or CAP_LEASE), removed at the end of the test.
+    /// A file of ours (a lease needs the owner or CAP_LEASE) in a new directory that is removed at the end of the test.
     struct TempFile(PathBuf);
 
     impl TempFile {
         fn new(name: &str) -> Self {
-            let path =
+            let dir =
                 std::env::temp_dir().join(format!("p2p-broker-{}-{name}", std::process::id()));
+            // Fails if anything has that name, a symlink included.
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let path = dir.join("file");
             fs::write(&path, vec![7u8; 8192]).unwrap();
             Self(path)
         }
@@ -211,7 +234,7 @@ mod tests {
 
     impl Drop for TempFile {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_dir_all(self.0.parent().unwrap());
         }
     }
 
@@ -229,6 +252,9 @@ mod tests {
         let client = File::open(&temp.0).unwrap();
         if !delegations_supported(&client) {
             return;
+        }
+        if sys::fiemap(&client, 0, 8192).is_err_and(|e| e.raw_os_error() == Some(sys::EOPNOTSUPP)) {
+            return; // tmpfs
         }
         let leased = LeasedFile::lease(&client).unwrap();
         let refusal = leased.segments(0, 0, 8192).unwrap_err();
@@ -297,23 +323,66 @@ mod tests {
             ext4_options: String::new(),
         };
         let fd = File::open(&temp.0).unwrap().into();
-        assert_eq!(LeasedFile::open(fd, &device).unwrap_err().errno, sys::EXDEV);
+        assert_eq!(
+            LeasedFile::open(fd, &device, 0).unwrap_err().errno,
+            sys::EXDEV
+        );
+    }
+
+    #[test]
+    fn refuses_files_of_another_user() {
+        let temp = TempFile::new("owner");
+        let meta = fs::metadata(&temp.0).unwrap();
+        let device = Device {
+            dev: meta.dev(),
+            ext4_options: "/nonexistent".into(),
+        };
+        let open = |user| {
+            let fd = File::open(&temp.0).unwrap().into();
+            LeasedFile::open(fd, &device, user).unwrap_err().errno
+        };
+        assert_eq!(open(meta.uid() + 1), sys::EPERM);
+        // The owner and root get as far as the next check.
+        assert_eq!([open(meta.uid()), open(0)], [sys::ENOENT; 2]);
+    }
+
+    #[test]
+    fn finds_a_waiting_writer_and_a_deleted_file() {
+        let temp = TempFile::new("settled");
+        if !delegations_supported(&File::open(&temp.0).unwrap()) {
+            return;
+        }
+        let leased = LeasedFile::lease(&File::open(&temp.0).unwrap()).unwrap();
+        leased.check_settled().unwrap();
+        thread::scope(|scope| {
+            // Waits for the lease.
+            let writer = scope.spawn(|| OpenOptions::new().write(true).open(&temp.0));
+            while leased.lease_held() {
+                thread::yield_now();
+            }
+            let errno = leased.check_settled().map_err(|refusal| refusal.errno);
+            drop(leased);
+            writer.join().unwrap().unwrap();
+            assert_eq!(errno, Err(sys::EAGAIN));
+        });
+
+        let client = File::open(&temp.0).unwrap();
+        fs::remove_file(&temp.0).unwrap();
+        let leased = LeasedFile::lease(&client).unwrap();
+        assert_eq!(leased.check_settled().unwrap_err().errno, sys::ESTALE);
     }
 
     /// Run as root with TEST_RO_FS a file on an ext4 that is mounted read-only, and TEST_RO_MOUNT a file on a read-only
     /// bind mount of a writable ext4.
     #[test]
     #[ignore = "needs root and mounts"]
-    fn accepts_a_read_only_file_system_but_not_a_read_only_mount() {
+    fn refuses_read_only_file_systems_and_mounts() {
         let open = |name| {
             let file = File::open(std::env::var_os(name).unwrap()).unwrap();
             let device = Device::new(file.metadata().unwrap().dev())?;
-            LeasedFile::open(file.into(), &device).map(drop)
+            LeasedFile::open(file.into(), &device, 0).map(drop)
         };
-        if !delegations_supported(&File::open(std::env::var_os("TEST_RO_FS").unwrap()).unwrap()) {
-            return;
-        }
-        open("TEST_RO_FS").unwrap();
+        assert_eq!(open("TEST_RO_FS").unwrap_err().errno, sys::EROFS);
         assert_eq!(open("TEST_RO_MOUNT").unwrap_err().errno, sys::EROFS);
     }
 }

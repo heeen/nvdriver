@@ -16,7 +16,7 @@ StandardError=journal
 
 StateDirectory=p2p-broker
 
-# Lease files of other users, reopen files the client has open, and make a file immutable if the drive hangs.
+# Lease files of other users, reopen files the client has open, and make a file immutable while it is read.
 CapabilityBoundingSet=CAP_LEASE CAP_DAC_READ_SEARCH CAP_LINUX_IMMUTABLE CAP_FOWNER
 NoNewPrivileges=yes
 DevicePolicy=closed

@@ -4,7 +4,7 @@
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 
-use crate::{Refusal, sys};
+use crate::{sys, Refusal};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -50,6 +50,10 @@ pub(crate) struct Connection(OwnedFd);
 impl Connection {
     pub(crate) fn from_stdin() -> io::Result<Self> {
         io::stdin().as_fd().try_clone_to_owned().map(Self)
+    }
+
+    pub(crate) fn peer_uid(&self) -> io::Result<u32> {
+        sys::peer_uid(&self.0)
     }
 
     /// The next request, or `None` when the client has hung up. The inner error is a malformed packet.

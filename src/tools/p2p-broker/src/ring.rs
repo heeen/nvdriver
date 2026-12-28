@@ -3,34 +3,25 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
-#[cfg(test)]
 use std::sync::atomic::{AtomicU32, Ordering};
-#[cfg(test)]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-#[cfg(test)]
 use crate::extents::Segment;
-#[cfg(test)]
-use crate::Refusal;
 use crate::sys::{self, Cqe, Mapping, Sqe};
+use crate::Refusal;
 
 /// Reads in flight: 8 x 4 MiB reached the drive's limit on a Samsung 970 EVO Plus (3.2 GB/s).
 const DEPTH: u32 = 8;
 
-/// How often a wait for the drive looks at the lease.
-#[cfg(test)]
+/// How long one wait for the drive lasts.
 const POLL: Duration = Duration::from_secs(1);
 
 pub(crate) struct Ring {
     fd: OwnedFd,
     device: File,
-    #[cfg(test)]
     params: sys::UringParams,
-    #[cfg(test)]
     sq: Mapping,
-    #[cfg(test)]
     cq: Mapping,
-    #[cfg(test)]
     sqes: Mapping,
 }
 
@@ -38,17 +29,17 @@ impl Ring {
     pub(crate) fn new(device: File) -> io::Result<Self> {
         let mut params = sys::UringParams::default();
         let fd = sys::uring_setup(DEPTH, &mut params)?;
-        let _sq = Mapping::new(
+        let sq = Mapping::new(
             &fd,
             sys::IORING_OFF_SQ_RING,
             params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>(),
         )?;
-        let _cq = Mapping::new(
+        let cq = Mapping::new(
             &fd,
             sys::IORING_OFF_CQ_RING,
             params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<Cqe>(),
         )?;
-        let _sqes = Mapping::new(
+        let sqes = Mapping::new(
             &fd,
             sys::IORING_OFF_SQES,
             params.sq_entries as usize * size_of::<Sqe>(),
@@ -57,14 +48,10 @@ impl Ring {
         Ok(Self {
             fd,
             device,
-            #[cfg(test)]
             params,
-            #[cfg(test)]
-            sq: _sq,
-            #[cfg(test)]
-            cq: _cq,
-            #[cfg(test)]
-            sqes: _sqes,
+            sq,
+            cq,
+            sqes,
         })
     }
 
@@ -77,17 +64,14 @@ impl Ring {
         &self.device
     }
 
-    #[cfg(test)]
     fn sq_u32(&self, offset: u32) -> &AtomicU32 {
         self.sq.atomic(offset as usize)
     }
 
-    #[cfg(test)]
     fn cq_u32(&self, offset: u32) -> &AtomicU32 {
         self.cq.atomic(offset as usize)
     }
 
-    #[cfg(test)]
     fn push(&self, segment: &Segment) {
         let tail = self.sq_u32(self.params.sq_off.tail);
         let position = tail.load(Ordering::Relaxed);
@@ -106,7 +90,6 @@ impl Ring {
         tail.store(position.wrapping_add(1), Ordering::Release);
     }
 
-    #[cfg(test)]
     fn pop(&self) -> Option<Cqe> {
         let head = self.cq_u32(self.params.cq_off.head);
         let position = head.load(Ordering::Relaxed);
@@ -123,7 +106,6 @@ impl Ring {
 
     /// Takes back the last `count` entries, which the kernel has not seen: it reads the queue only in
     /// `io_uring_enter`.
-    #[cfg(test)]
     fn unpush(&self, count: u32) {
         let tail = self.sq_u32(self.params.sq_off.tail);
         tail.store(
@@ -133,22 +115,17 @@ impl Ring {
     }
 
     /// Reads all `segments`, `DEPTH` at a time, as long as `may_read` holds before each submission. On an error it
-    /// starts no more and still waits for those in flight: the caller's lease must outlive them. If some are still in
-    /// flight `patience` after `may_read` last held, it calls `stuck` about every second until they are over. (Not after
-    /// it was first seen false: if this process was held up, the kernel's own time limit has been running meanwhile.)
-    #[cfg(test)]
+    /// starts no more and still waits for those in flight, however long that takes: until then the caller has to keep
+    /// the file's blocks where they are.
     pub(crate) fn read_all(
         &self,
         segments: &[Segment],
         may_read: impl Fn() -> bool,
-        patience: Duration,
-        mut stuck: impl FnMut(),
     ) -> Result<(), Refusal> {
         let mut todo = segments.iter();
         let mut result = Ok(());
         let mut in_flight = 0;
         let mut unsubmitted = 0;
-        let mut last_allowed = Instant::now();
         loop {
             while result.is_ok()
                 && in_flight < DEPTH
@@ -182,13 +159,6 @@ impl Ring {
                     result = Err(Refusal::new(errno, format!("device read: res {}", cqe.res)));
                 }
             }
-            // The time before the check: the lease may be contested right after it.
-            let now = Instant::now();
-            if may_read() {
-                last_allowed = now;
-            } else if in_flight > 0 && last_allowed.elapsed() >= patience {
-                stuck();
-            }
         }
     }
 }
@@ -214,16 +184,12 @@ mod tests {
         }; 20];
         for _ in 0..3 {
             assert_eq!(
-                ring.read_all(&segments, || true, POLL, || unreachable!())
-                    .unwrap_err()
-                    .errno,
+                ring.read_all(&segments, || true).unwrap_err().errno,
                 sys::EFAULT
             );
         }
         assert_eq!(
-            ring.read_all(&segments, || false, POLL, || unreachable!())
-                .unwrap_err()
-                .errno,
+            ring.read_all(&segments, || false).unwrap_err().errno,
             sys::EAGAIN
         );
         assert!(ring.pop().is_none());
@@ -236,7 +202,7 @@ mod tests {
 
     /// A pipe stands in for a drive that hangs.
     #[test]
-    fn reports_stuck_reads_and_still_waits_for_them() {
+    fn waits_for_stuck_reads_after_the_lease_is_gone() {
         let (reader, mut writer) = std::io::pipe().unwrap();
         let ring = match Ring::new(File::from(OwnedFd::from(reader))) {
             Ok(ring) => ring,
@@ -253,33 +219,29 @@ mod tests {
             dev_off: 0,
             len: 4096,
         };
+        let answered = std::sync::atomic::AtomicBool::new(false);
         let asked = std::cell::Cell::new(0);
-        let mut calls = 0;
-        let result = ring.read_all(
-            &[segment],
-            || {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(POLL + POLL / 2);
+                answered.store(true, Ordering::SeqCst);
+                std::io::Write::write_all(&mut writer, &[1; 4096 * DEPTH as usize]).unwrap();
+            });
+            // The first `DEPTH` go out together, then the lease is gone.
+            let result = ring.read_all(&[segment; DEPTH as usize + 1], || {
                 asked.set(asked.get() + 1);
-                if asked.get() == 2 {
-                    std::thread::sleep(Duration::from_millis(1500)); // this process is held up
-                }
-                asked.get() == 1 // a writer comes once the read is in flight
-            },
-            Duration::from_millis(1500),
-            || {
-                calls += 1;
-                if calls == 1 {
-                    assert_eq!(asked.get(), 2, "the delay counts as waiting");
-                }
-                if calls == 2 {
-                    std::io::Write::write_all(&mut writer, &[1; 4096]).unwrap();
-                }
-            },
-        );
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(calls, 2);
+                asked.get() == 1
+            });
+            assert!(
+                answered.load(Ordering::SeqCst),
+                "returned with reads in flight"
+            );
+            assert!(result.is_err());
+        });
+        assert!(ring.pop().is_none());
     }
 
-    /// What `stuck` relies on to know that a dead broker's reads are over.
+    /// What `immutable` relies on to know that a dead broker's reads are over.
     #[test]
     fn a_read_in_flight_keeps_the_lock_on_the_device() {
         let (reader, mut writer) = std::io::pipe().unwrap();

@@ -1,10 +1,22 @@
-//! Cleanup of immutable flags left by earlier brokers.
+//! Keeps a file's blocks where they are while the drive reads them: the file is immutable from before the first read
+//! until after the last one.
 //!
-//! The flag is on disk and outlives us. Each file we flag therefore has a marker in the state directory, and
-//! `cleanup` clears what a killed broker or a reboot left behind. A flag without a marker is the administrator's, or
-//! ours if the marker could not be written; the journal then names the inode, and somebody has to clear it. The
-//! reverse is not certain: if a broker dies between changing the flag and the marker, and the administrator sets the
-//! flag before the cleanup has run, the cleanup clears it. File systems offer nothing to tell the two apart.
+//! A read that the drive has cannot be cancelled, and a drive can hang for any length of time. A lease does not outlast
+//! that, because the kernel takes a contested one away after a while. The flag has no timeout, and it outlives this
+//! process. Under it nobody can write, truncate or delete the file, or open it for writing, which swapping its blocks
+//! into another file (`EXT4_IOC_MOVE_EXT`) takes.
+//!
+//! Not covered: an administrator who clears the flag while the drive hangs, and the open described at
+//! `MIN_LEASE_BREAK_SECONDS`, if the drive also hangs for longer than that.
+//!
+//! The flag is on disk. So that `cleanup` can clear what a killed broker or a power cut left behind, each file has a
+//! marker in the state directory. The marker is on disk before the flag is set for the first time, and goes only after
+//! the flag is gone from the disk. That takes a few milliseconds, so it is not done for each request: between requests
+//! the marker stays, and the cleanup after the connection removes it. Its content says whose the flag is. While a broker
+//! has set it, the marker says `OURS`. After that it holds the boot ID: a flag seen then is the administrator's, unless
+//! the machine has been restarted since, because a power cut can bring our flag back.
+//! That leaves two cases in which an administrator's `chattr +i` is undone: during a read, when the flag is set already,
+//! and if a broker or the machine died and the cleanup has not run yet.
 //!
 //! How `cleanup` knows that a dead broker's reads are over: the broker locks a byte of its open block device, at the
 //! file's inode number. Such a lock lasts as long as the open file description. io_uring takes a reference to
@@ -14,17 +26,24 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io;
-use std::os::fd::AsRawFd;
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::sys::{self, FileHandle};
 
 const IMMUTABLE: u32 = 0x10;
+
+/// A marker's content: `OURS` or a boot ID. One length, so that a change overwrites it in place.
+type Content = [u8; 36];
+const OURS: Content = [b'-'; 36];
+
+/// How long a request waits for a file's lock. Others hold it for microseconds, or milliseconds if they sync a marker,
+/// unless the drive hangs.
+const LOCK_PATIENCE: Duration = Duration::from_secs(1);
 
 fn state_directory() -> PathBuf {
     std::env::var_os("STATE_DIRECTORY")
@@ -40,8 +59,24 @@ fn markers() -> PathBuf {
 struct FileLock(#[expect(dead_code, reason = "closing it releases the lock")] File);
 
 impl FileLock {
+    /// Waits for the lock.
     fn new(dev: u64, inode: u64) -> io::Result<Self> {
         Self::acquire(dev, inode, true)
+    }
+
+    /// Gives up with EAGAIN after `LOCK_PATIENCE`.
+    fn soon(dev: u64, inode: u64) -> io::Result<Self> {
+        let start = Instant::now();
+        loop {
+            match Self::acquire(dev, inode, false) {
+                Err(e)
+                    if e.raw_os_error() == Some(sys::EAGAIN) && start.elapsed() < LOCK_PATIENCE =>
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn acquire(dev: u64, inode: u64, wait: bool) -> io::Result<Self> {
@@ -106,120 +141,107 @@ impl FileId {
     }
 }
 
-/// Announces reads of `file` on `device`, before the first is submitted and until `release`. Whoever wants to clear the
-/// flag sees them, or has the file's lock already: then this returns EAGAIN.
-pub(crate) fn announce(file: &File, device: &File) -> io::Result<()> {
-    let meta = file.metadata()?;
-    let (dev, inode) = (meta.dev(), meta.ino());
-    sys::lock_byte(device, inode)?;
-    if let Err(e) = FileLock::acquire(dev, inode, false) {
-        sys::unlock_byte(device, inode)?;
-        return Err(e);
+fn boot_id() -> io::Result<Content> {
+    let mut id = OURS;
+    File::open("/proc/sys/kernel/random/boot_id")?.read_exact(&mut id)?;
+    Ok(id)
+}
+
+/// Whether the file's immutable flag, if it is set, comes from a broker. False without a marker.
+fn is_ours(marker: &Path) -> io::Result<bool> {
+    match fs::read(marker) {
+        // Also if a power cut has damaged the content.
+        Ok(content) => Ok(content != boot_id()?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
-/// Whether a broker made `file` immutable. New reads would only prolong that.
-#[cfg(test)]
-pub(crate) fn is_protected(file: &File) -> io::Result<bool> {
-    Ok(sys::inode_flags(file)? & IMMUTABLE != 0 && marker_of(file)?.try_exists()?)
+fn set_content(marker: &Path, content: &Content) -> io::Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(marker)?
+        .write_all_at(content, 0)
 }
 
-/// Makes `file` immutable until `release`. To be repeated while reads are stuck: the flag may be the administrator's,
-/// who can clear it at any time.
-#[cfg(test)]
-pub(crate) fn protect(file: &File) -> io::Result<()> {
+/// Makes sure that the marker exists, also after a power cut.
+fn create_marker(marker: &Path) -> io::Result<()> {
+    // It gets its content only when it is safely on disk: we may be killed in between.
+    if fs::metadata(marker).is_ok_and(|meta| meta.len() == OURS.len() as u64) {
+        return Ok(());
+    }
+    fs::create_dir_all(markers())?;
+    let mut file = File::create(marker)?;
+    file.sync_all()?;
+    sync_directory(&markers())?;
+    sync_directory(&state_directory())?;
+    file.write_all(&OURS)
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Makes `file` immutable for reads of it on `device`, until `release`. After an error the caller must not read; if the flag could
+/// not be cleared again either, the marker leaves it to the cleanup.
+pub(crate) fn protect(file: &File, device: &File) -> io::Result<()> {
     let meta = file.metadata()?;
     let (dev, inode) = (meta.dev(), meta.ino());
-    let lock = FileLock::new(dev, inode)?;
+    // Before the file's lock: whoever clears the flag has that lock, and then looks at this one.
+    sys::lock_byte(device, inode)?;
+    let result = FileLock::soon(dev, inode).and_then(|_lock| set_flag(file));
+    if result.is_err() {
+        sys::unlock_byte(device, inode)?;
+    }
+    result
+}
+
+/// The caller has the file's lock.
+fn set_flag(file: &File) -> io::Result<()> {
     let flags = sys::inode_flags(file)?;
     if flags & IMMUTABLE != 0 {
+        // Another broker's, whose `release` sees our reads, or the administrator's.
         return Ok(());
     }
     let marker = marker_of(file)?;
-    let marked = fs::create_dir_all(markers()).and_then(|()| File::create(&marker));
-    if let Err(e) = sys::set_inode_flags(file, flags | IMMUTABLE) {
-        // It may have failed after setting the flag. Then the marker has to stay.
-        if marked.is_ok() && sys::inode_flags(file).is_ok_and(|now| now & IMMUTABLE == 0) {
-            fs::remove_file(&marker)?;
-        }
-        return Err(e);
-    }
-    if let Err(e) = marked {
-        // The state directory is full, for example. A file that stays immutable is better than reads of reused blocks.
-        eprintln!(
-            "the drive hangs and a writer waits: made inode {inode} immutable. It stays so until somebody runs \
-             chattr -i, because there is no marker: {}: {e}",
-            marker.display()
-        );
-        return Ok(());
-    }
-    eprintln!(
-        "the drive hangs and a writer waits: made inode {inode} immutable until the reads are over \
-         (if it stays so after that: chattr -i, and remove {})",
-        marker.display()
-    );
-    drop(lock);
-    // Only now, because it can hang on the same drive and the file must be safe first; and in a thread, because the caller
-    // has to see when the reads are over. A power cut before this is done can leave the flag without its marker.
-    if let Err(e) = thread::Builder::new().spawn(sync_markers) {
-        eprintln!("cannot sync the markers: {e}");
-    }
-    Ok(())
+    create_marker(&marker)?;
+    set_content(&marker, &OURS)?;
+    sys::set_inode_flags(file, flags | IMMUTABLE).inspect_err(|_| {
+        // It may have failed after setting the flag.
+        let _ = clear(file)
+            .and_then(|()| boot_id())
+            .and_then(|id| set_content(&marker, &id));
+    })
 }
 
-#[cfg(test)]
-fn sync_markers() {
-    for dir in [markers(), state_directory()] {
-        if let Err(e) = File::open(&dir).and_then(|dir| dir.sync_all()) {
-            eprintln!("cannot sync {}: {e}", dir.display());
-        }
-    }
-}
-
-/// Ends `announce` once the reads on `device` are over, and undoes `protect`, no matter which broker's, unless another
-/// one still has reads.
+/// Undoes `protect` once the reads on `device` are over, no matter which broker set the flag, unless another one still
+/// has reads.
 pub(crate) fn release(file: &File, device: &File) -> io::Result<()> {
     let meta = file.metadata()?;
     let (dev, inode) = (meta.dev(), meta.ino());
     sys::unlock_byte(device, inode)?;
-    // After the unlock: a broker that leaves the flag to us has seen our lock. By the marker, not the flag: if the
-    // administrator has cleared the flag, the marker must go too.
-    let marker = marker_of(file)?;
-    if !marker.try_exists()? {
-        return Ok(());
-    }
-    let lock = match FileLock::acquire(dev, inode, false) {
-        Err(e) if e.raw_os_error() == Some(sys::EAGAIN) => return Ok(()), // cleanup retries
-        result => result?,
+    let _lock = match FileLock::soon(dev, inode) {
+        Err(e) if e.raw_os_error() == Some(sys::EAGAIN) => {
+            eprintln!("inode {inode} is busy: leaving its immutable flag to the cleanup service");
+            return Ok(());
+        }
+        lock => lock?,
     };
-    if !marker.try_exists()? || sys::byte_is_locked(device, inode)? {
+    let marker = marker_of(file)?;
+    if !is_ours(&marker)? || sys::byte_is_locked(device, inode)? {
         return Ok(());
     }
     clear(file)?;
-    // In a thread, because it can hang and the client waits for its answer. If it fails or the broker exits first, the
-    // marker stays for the cleanup. With its own open of the file: a clone would keep the lease, and writers waiting.
-    let file = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    thread::Builder::new().spawn(move || {
-        let _lock = lock;
-        if let Err(e) = forget(&file, &marker) {
-            eprintln!("cannot remove {} for good: {e}", marker.display());
-        }
-    })?;
-    Ok(())
+    set_content(&marker, &boot_id()?)
 }
 
 /// Like chattr, this reads all flags and writes them back; the kernel has no call that changes only one.
 fn clear(file: &File) -> io::Result<()> {
-    sys::set_inode_flags(file, sys::inode_flags(file)? & !IMMUTABLE)?;
-    eprintln!(
-        "the reads are over: inode {} is no longer immutable",
-        file.metadata()?.ino()
-    );
-    Ok(())
+    sys::set_inode_flags(file, sys::inode_flags(file)? & !IMMUTABLE)
 }
 
-/// Removes the marker after `clear`. Without the sync, a power cut could bring back the flag, but not the marker.
+/// Removes the marker of a file whose flag is not ours any more. Without the sync, a power cut could bring back the flag,
+/// but not the marker.
 fn forget(file: &File, marker: &Path) -> io::Result<()> {
     file.sync_all()?;
     fs::remove_file(marker)?;
@@ -228,13 +250,13 @@ fn forget(file: &File, marker: &Path) -> io::Result<()> {
 
 /// Else a power cut brings markers back, and a later cleanup would clear flags that the administrator has set since.
 fn sync_removals() -> io::Result<()> {
-    match File::open(markers()) {
+    match sync_directory(&markers()) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        dir => dir?.sync_all(),
+        result => result,
     }
 }
 
-/// Clears the flags that brokers left behind, each as soon as the reads of its file are over. `dev` is the device number
+/// Clears the flags that brokers left behind and removes the markers, each as soon as the reads of its file are over. `dev` is the device number
 /// of the file system on `device`. Returns false if some could not be cleared.
 pub(crate) fn cleanup(device: &File, dev: u64) -> io::Result<bool> {
     let mut failed = HashSet::new();
@@ -298,7 +320,10 @@ fn cleanup_one(device: &File, dev: u64, id: &FileId) -> io::Result<bool> {
     match id.handle.open(&mount) {
         // One after the other: all files are on one file system, so a sync that hangs would stop the others as well.
         Ok(file) => {
-            clear(&file)?;
+            if is_ours(&marker)? {
+                clear(&file)?;
+                eprintln!("inode {} is no longer immutable", id.inode);
+            }
             forget(&file, &marker)?;
         }
         // Somebody cleared the flag and deleted the file.
@@ -398,7 +423,7 @@ mod tests {
     #[ignore = "needs root and ext4"]
     fn protects_until_all_brokers_are_done() {
         let dir = PathBuf::from(std::env::var_os("TEST_DIR").unwrap());
-        let path = dir.join("p2p-broker-stuck-test");
+        let path = dir.join("p2p-broker-immutable-test");
         fs::write(&path, "data").unwrap();
         let file = File::open(&path).unwrap();
         let dev = file.metadata().unwrap().dev();
@@ -409,24 +434,54 @@ mod tests {
         let immutable = || sys::inode_flags(&file).unwrap() & IMMUTABLE != 0;
         let (a, b) = (open_device(), open_device());
 
-        announce(&file, &a).unwrap();
-        protect(&file).unwrap();
-        announce(&file, &b).unwrap();
-        protect(&file).unwrap();
+        let marker = marker_of(&file).unwrap();
+        let set_admin_flag = |on| {
+            let others = sys::inode_flags(&file).unwrap() & !IMMUTABLE;
+            sys::set_inode_flags(&file, others | if on { IMMUTABLE } else { 0 }).unwrap();
+        };
+
+        protect(&file, &a).unwrap();
+        protect(&file, &b).unwrap();
         assert!(immutable());
         assert_eq!(
             writer.set_len(0).unwrap_err().raw_os_error(),
             Some(sys::EPERM)
         );
+        let refused = OpenOptions::new().write(true).open(&path);
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(sys::EPERM));
+        assert!(fs::remove_file(&path).is_err());
         release(&file, &a).unwrap();
         assert!(immutable(), "b still has reads");
         release(&file, &b).unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
         assert!(!immutable());
 
+        // The marker stays until the cleanup. Meanwhile a flag is the administrator's, and neither a read nor the cleanup
+        // clears it.
+        assert!(marker.exists() && !is_ours(&marker).unwrap());
+        set_admin_flag(true);
+        protect(&file, &a).unwrap();
+        release(&file, &a).unwrap();
+        assert!(immutable());
+        assert!(cleanup(&open_device(), dev).unwrap() && immutable() && !marker.exists());
+        // Nor without a marker.
+        protect(&file, &a).unwrap();
+        release(&file, &a).unwrap();
+        assert!(cleanup(&open_device(), dev).unwrap() && immutable() && !marker.exists());
+        set_admin_flag(false);
+
+        // But a power cut can bring our flag back: a boot ID of another boot means ours.
+        protect(&file, &a).unwrap();
+        release(&file, &a).unwrap();
+        for content in [&b"00000000-0000-0000-0000-000000000000"[..], b""] {
+            fs::write(&marker, content).unwrap();
+            set_admin_flag(true);
+            assert!(cleanup(&open_device(), dev).unwrap() && !immutable() && !marker.exists());
+            protect(&file, &a).unwrap();
+            release(&file, &a).unwrap();
+        }
+
         // A killed broker with a read in flight: cleanup has to wait for it.
-        announce(&file, &a).unwrap();
-        protect(&file).unwrap();
+        protect(&file, &a).unwrap();
         let in_flight = a.try_clone().unwrap();
         drop(a);
         let cleaner = thread::spawn(move || cleanup(&open_device(), dev).unwrap());
@@ -437,52 +492,55 @@ mod tests {
         assert!(!immutable());
 
         // A file whose reads go on does not keep another one waiting.
-        let other_path = dir.join("p2p-broker-stuck-test-2");
+        let other_path = dir.join("p2p-broker-immutable-test-2");
         fs::write(&other_path, "data").unwrap();
         let other = File::open(&other_path).unwrap();
         let (dead, alive) = (open_device(), open_device());
-        announce(&other, &dead).unwrap();
-        protect(&other).unwrap();
-        announce(&file, &alive).unwrap();
-        protect(&file).unwrap();
+        protect(&other, &dead).unwrap();
+        protect(&file, &alive).unwrap();
         drop(dead);
         let cleaner = thread::spawn(move || cleanup(&open_device(), dev).unwrap());
-        thread::sleep(Duration::from_millis(500));
-        assert!(sys::inode_flags(&other).unwrap() & IMMUTABLE == 0 && immutable());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while sys::inode_flags(&other).unwrap() & IMMUTABLE != 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(immutable() && !cleaner.is_finished());
         drop(alive);
         assert!(cleaner.join().unwrap() && !immutable());
         fs::remove_file(&other_path).unwrap();
 
-        // A lock on one file does not stop `protect` of another.
+        // A lock on one file does not hold up another. On the same file, a request gives up after a while.
         let _busy = FileLock::new(dev, 1).unwrap();
-        announce(&file, &b).unwrap();
-        protect(&file).unwrap();
-        release(&file, &b).unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
-
         let busy = FileLock::new(dev, inode).unwrap();
         assert_eq!(
-            announce(&file, &b).unwrap_err().raw_os_error(),
+            protect(&file, &b).unwrap_err().raw_os_error(),
             Some(sys::EAGAIN)
         );
-        assert!(!sys::byte_is_locked(&open_device(), inode).unwrap());
+        assert!(!sys::byte_is_locked(&open_device(), inode).unwrap() && !immutable());
         drop(busy);
 
-        // What a dead broker left behind is undone by the next request too, which is refused itself.
-        protect(&file).unwrap();
-        announce(&file, &b).unwrap();
-        assert!(is_protected(&file).unwrap());
+        // The next request also undoes what a dead broker left behind.
+        let dead = open_device();
+        protect(&file, &dead).unwrap();
+        drop(dead);
+        assert!(immutable());
+        protect(&file, &b).unwrap();
         release(&file, &b).unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
         assert!(!immutable());
 
-        // If the administrator clears our flag, the marker goes with the reads all the same.
-        announce(&file, &b).unwrap();
-        protect(&file).unwrap();
-        sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() & !IMMUTABLE).unwrap();
+        // A marker without content may not be on disk yet: it is made again.
+        fs::write(&marker, "").unwrap();
+        protect(&file, &b).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), OURS);
         release(&file, &b).unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
-        assert!(marker_names().unwrap().is_empty());
+
+        // The administrator clears the flag during a read.
+        protect(&file, &b).unwrap();
+        set_admin_flag(false);
+        release(&file, &b).unwrap();
+        assert!(!immutable() && !is_ours(&marker).unwrap());
+        assert!(cleanup(&b, dev).unwrap() && marker_names().unwrap().is_empty());
 
         // A marker of another file system is left alone.
         let foreign = markers().join("1-2-1-00");
@@ -490,61 +548,14 @@ mod tests {
         assert!(!cleanup(&b, dev).unwrap());
         fs::remove_file(&foreign).unwrap();
 
-        // `release` ends the announcement also if nothing was stuck.
-        sys::lock_byte(&b, file.metadata().unwrap().ino()).unwrap();
-        release(&file, &b).unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
-        assert!(!sys::byte_is_locked(&open_device(), file.metadata().unwrap().ino()).unwrap());
-
-        // The administrator's flag stays.
-        sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() | IMMUTABLE).unwrap();
-        announce(&file, &b).unwrap();
-        protect(&file).unwrap();
-        release(&file, &b).unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
-        assert!(cleanup(&b, dev).unwrap() && immutable());
-        assert!(!is_protected(&file).unwrap());
-        // If he clears it while reads are stuck, the next `protect` sets ours.
-        announce(&file, &b).unwrap();
-        protect(&file).unwrap();
-        sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() & !IMMUTABLE).unwrap();
-        protect(&file).unwrap();
-        assert!(immutable() && is_protected(&file).unwrap());
-        release(&file, &b).unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
-        assert!(!immutable());
-        sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() & !IMMUTABLE).unwrap();
-        writer.set_len(0).unwrap();
-        drop(writer);
-
-        // Without room for a marker the file is protected all the same, and stays so.
+        // Without room for a marker the file is not touched, and the request fails.
         fs::remove_dir(markers()).unwrap();
         fs::write(markers(), "in the way").unwrap();
-        announce(&file, &b).unwrap();
-        protect(&file).unwrap();
+        assert!(protect(&file, &b).is_err());
+        assert!(!immutable() && !sys::byte_is_locked(&open_device(), inode).unwrap());
         fs::remove_file(markers()).unwrap();
-        release(&file, &b).unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
-        assert!(cleanup(&b, dev).unwrap() && immutable());
-        sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() & !IMMUTABLE).unwrap();
 
-        // The lease ends with the caller's file, not with the marker.
-        let leased = File::open(&path).unwrap();
-        if !crate::file::delegations_supported(&leased) {
-            fs::remove_file(&path).unwrap();
-            return;
-        }
-        sys::set_read_delegation(&leased).unwrap();
-        announce(&leased, &b).unwrap();
-        protect(&leased).unwrap();
-        release(&leased, &b).unwrap();
-        drop(leased);
-        OpenOptions::new()
-            .write(true)
-            .custom_flags(sys::O_NONBLOCK)
-            .open(&path)
-            .unwrap();
-        drop(FileLock::new(dev, inode).unwrap());
+        writer.set_len(0).unwrap();
         fs::remove_file(&path).unwrap();
     }
 }
