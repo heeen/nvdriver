@@ -3358,7 +3358,7 @@ pub mod function {
 
 /// Converts a client `NV2080_ENGINE_TYPE_*` value (`cl2080_notification.h`) into GSP-RM's
 /// internal `RM_ENGINE_TYPE_*` enum (`gpu_engine_type.h` / `gpuGetRmEngineType_IMPL`, 580.126.09)
-/// used to index `GspStaticConfigInfo.engineCaps` / `runlist[]`.
+/// used to index `runlist[]`. `GspStaticConfigInfo.engineCaps` has NV2080 bits.
 pub const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
     let rm = match nv2080 {
         0x00..=0x12 => nv2080,                 // NULL, GR0..7, COPY0..9

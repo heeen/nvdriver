@@ -110,8 +110,9 @@ impl Engines for EngineTopology<'_> {
     }
 
     fn in_caps(&self, engine_type: u32) -> bool {
-        // The report is in NV2080 numbering on every firmware: stock converts it before each use
-        // (`gpuGetRmEngineTypeCapMask`, called by `gpuCheckEngineWithOrderList_KERNEL`).
+        // The report is in NV2080 numbering: stock's `gpuCheckEngineWithOrderList_KERNEL` copies it to
+        // `nv2080EngineCaps` and converts that with `gpuGetRmEngineTypeCapMask` (580.178.04 gpu.c:6487, 620.73.04
+        // gpu.c:6934).
         self.reported_capability(engine_type).unwrap_or(false)
     }
 }
