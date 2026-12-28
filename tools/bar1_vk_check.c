@@ -79,19 +79,20 @@ int main(int argc, char **argv)
 {
     uint64_t want_mib = 1024;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--mib") && i + 1 < argc)
-            want_mib = strtoull(argv[++i], NULL, 0);
-        else {
+        if (strcmp(argv[i], "--mib") || i + 1 >= argc) {
             fprintf(stderr, "usage: %s [--mib N]\n", argv[0]);
+            return 2;
+        }
+        const char *arg = argv[++i];
+        char *end;
+        want_mib = strtoull(arg, &end, 0);
+        if (*arg < '0' || *arg > '9' || *end || !want_mib || want_mib > MAX_CHUNKS * MAX_CHUNK / MIB) {
+            fprintf(stderr, "--mib must be 1..%llu\n", (unsigned long long)(MAX_CHUNKS * MAX_CHUNK / MIB));
             return 2;
         }
     }
     const VkDeviceSize CHUNK = want_mib * MIB < MAX_CHUNK ? want_mib * MIB : MAX_CHUNK;
-    uint32_t nchunks = CHUNK ? (uint32_t)((want_mib * MIB + CHUNK - 1) / CHUNK) : 0;
-    if (nchunks == 0 || nchunks > MAX_CHUNKS) {
-        fprintf(stderr, "--mib must be 1..%llu\n", (unsigned long long)(MAX_CHUNKS * MAX_CHUNK / MIB));
-        return 2;
-    }
+    uint32_t nchunks = (uint32_t)((want_mib * MIB + CHUNK - 1) / CHUNK);
 
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };

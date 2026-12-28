@@ -648,6 +648,15 @@ int nv_rs_acpi_power_register(struct pci_dev *p) { (void)p; mock_acpi_reg_calls+
 void nv_rs_acpi_power_unregister(struct pci_dev *p) { (void)p; mock_acpi_unreg_calls++; }
 
 static int mock_hwmon_reg_calls = 0, mock_hwmon_unreg_calls = 0;
+int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed) {
+    struct pci_dev *pdev = pci->pdev;
+    (void)failed;
+    if (enable)
+        return pci_is_enabled(pdev) ? 0 : pci_enable_device_mem(pdev);
+    if (pdev->enabled)
+        pci_disable_device(pdev);
+    return 0;
+}
 /* turing_bar1.c: the option is off */
 int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; return 0; }
 int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev) { (void)pdev; return 0; }

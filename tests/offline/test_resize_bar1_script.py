@@ -152,6 +152,32 @@ class ResizeBar1(unittest.TestCase):
     def run_script(self):
         return subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
 
+    def test_reload_after_another_module_refuses_to_unload(self):
+        driver, _ = self.loaded_driver()
+        with open(self.fake / "bin/lsmod", "a") as f:
+            f.write('\necho "nouveau 1 1"\n')
+        with open(self.fake / "bin/rmmod", "a") as f:
+            f.write('if [ "$1" = nvidia_rs ]; then rm -rf "$FAKE/sys/bus/pci/drivers/nvidia_rs"; fi\n')
+        with open(self.fake / "bin/modprobe", "a") as f:
+            f.write('mkdir "$FAKE/sys/bus/pci/drivers/nvidia_rs"\n')
+        self.assertEqual(self.run_script().returncode, 1)
+        self.assertEqual((self.fake / "modprobe").read_text(), "nvidia_rs\n")
+        self.assertEqual((driver / "bind").read_text(), f"{GPU}\n")
+
+    def test_rollback_uses_the_original_config(self):
+        old = self.config.read_bytes()
+        replacement = bytearray(old)
+        replacement[4] = 5
+        with open(self.fake / "bin/lspci", "a") as f:
+            f.write('echo "0000:01:01.0 VGA compatible controller"\n')
+        text = self.script.read_text().replace("if not ok:", f"""if not ok:
+        os.rename('{self.config}', '{self.fake}/original')
+        open('{self.config}', 'wb').write({bytes(replacement)!r})""")
+        self.script.write_text(text)
+        self.assertEqual(self.run_script().returncode, 1)
+        self.assertEqual(self.config.read_bytes(), replacement)
+        self.assertEqual((self.fake / "original").read_bytes(), old)
+
     def test_a_bound_driver_is_unbound_before_the_unload(self):
         self.loaded_driver()
         r = self.run_script()

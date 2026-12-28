@@ -18,6 +18,7 @@ typedef uint16_t u16;
 #define GENMASK(h, l) ((~0u >> (31 - (h))) & (~0u << (l)))
 #define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctz(m))
 #define FIELD_PREP(m, v) (((u32)(v) << __builtin_ctz(m)) & (m))
+#define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define order_base_2(n) ((n) < 2 ? 0 : 32 - __builtin_clz((n) - 1))
 #define upper_32_bits(v) ((u32)((v) >> 32))
@@ -52,6 +53,7 @@ typedef uint16_t u16;
 
 struct device { int unused; };
 struct pci_dev { struct device dev; u16 device; int enables, cfg_size; };
+static int assigned_size = BAR1_SIZE;
 static u32 config[0x400], mmio[0x101010 / 4];
 static int read_error_at, read_error_skip, write_error_at, errors;
 static bool gone, read_error_once;
@@ -62,6 +64,8 @@ static unsigned int checks;
 #define dev_info(d, ...) ((void)(d), (void)snprintf(NULL, 0, __VA_ARGS__))
 
 static u32 rebar_cap(void);
+static bool fail_final_clear;
+static bool lose_final_clear;
 static bool lose_command; /* command writes succeed and change nothing */
 static int pci_read_config_dword(struct pci_dev *p, int at, u32 *v)
 {
@@ -91,7 +95,11 @@ static int pci_write_config_dword(struct pci_dev *p, int at, u32 v)
         return -EIO;
     /* decode never goes on while BAR1 is larger than its window */
     if (at == PCI_COMMAND && (v & PCI_COMMAND_MEMORY))
-        assert(FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, config[CTRL / 4]) <= BAR1_SIZE);
+        assert(FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, config[CTRL / 4]) <= assigned_size);
+    if (at == PCI_COMMAND && !(v & PCI_COMMAND_MEMORY) && fail_final_clear)
+        return -EIO;
+    if (at == PCI_COMMAND && !(v & PCI_COMMAND_MEMORY) && lose_final_clear)
+        return 0;
     if (at == PCI_COMMAND && lose_command)
         return 0;
     if (at == CTRL || at == BAR1_REG)
@@ -105,7 +113,7 @@ static int pci_write_config_word(struct pci_dev *p, int at, u16 v) { return pci_
 static int nv_rs_pci_bar_index(struct pci_dev *p, unsigned int bar) { (void)p; return (int)bar; }
 static u64 pci_resource_start(struct pci_dev *p, int bar) { (void)p; return bar ? BAR1_START : 0xf0000000; }
 static u64 pci_bus_address(struct pci_dev *p, int bar) { return pci_resource_start(p, bar); }
-static u64 pci_resource_len(struct pci_dev *p, int bar) { (void)p; return bar ? 1ull << (20 + BAR1_SIZE) : 16u << 20; }
+static u64 pci_resource_len(struct pci_dev *p, int bar) { (void)p; return bar ? 1ull << (20 + assigned_size) : 16u << 20; }
 static int unset_bar;
 static unsigned long pci_resource_flags(struct pci_dev *p, int bar) { (void)p; return (bar == unset_bar ? IORESOURCE_UNSET : 0) | IORESOURCE_MEM | (bar ? IORESOURCE_MEM_64 | 0xc : 0); }
 static int pci_rebar_bytes_to_size(u64 bytes) { return __builtin_ctzll(bytes) - 20; }
@@ -121,7 +129,6 @@ static void *ioremap(u64 at, size_t bytes) { (void)at; assert(bytes <= sizeof mm
 static void iounmap(void *at) { assert(at == mmio); }
 static u32 readl(const void *at) { return *(const u32 *)at; }
 static void writel(u32 v, void *at) { *(u32 *)at = v; }
-static bool pci_is_enabled(struct pci_dev *p) { return p->enables > 0; }
 static int pci_enable_device_mem(struct pci_dev *p) { p->enables++; return 0; }
 static void pci_disable_device(struct pci_dev *p) { assert(p->enables > 0); p->enables--; }
 static void pci_clear_master(struct pci_dev *p) { (void)p; config[PCI_COMMAND / 4] &= ~PCI_COMMAND_MASTER; }
@@ -129,7 +136,16 @@ u32 nv_rs_turing_vram_mib(u32 boot0, u32 range) { return boot0 == 0x164000a1 && 
 
 /* What slot_reset needs besides PCI: a healthy GPU with no boot in flight and nothing revoked. */
 struct nv_rs_gpu_owner;
-struct nv_rs_pci;
+struct nv_rs_pci {
+    struct pci_dev *pdev;
+    bool enable_held, recovery_failed;
+    int access;
+};
+static struct nv_rs_pci lease;
+#define READ_ONCE(v) (v)
+#define WRITE_ONCE(v, n) ((v) = (n))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
 typedef enum { PCI_ERS_RESULT_DISCONNECT, PCI_ERS_RESULT_RECOVERED } pci_ers_result_t;
 enum { NV_RS_PM_QUARANTINE_NONE, NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS, NV_RS_PM_QUARANTINE_PERMANENT };
 static bool straps_untouched(void) { return !(mmio[0x10100c / 4] & BIT(31)); }
@@ -145,7 +161,7 @@ static void nv_rs_gpu_pm_retry_retained_cleanup(u32 id) { (void)id; cleanups++; 
 static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
 static bool nv_rs_gpu_is_diagnostic_only(const void *state) { (void)state; return false; }
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; return 0; }
-static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { return (struct nv_rs_pci *)o; }
+static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { lease.pdev = (struct pci_dev *)o; return &lease; }
 static void nv_rs_pci_put(struct nv_rs_pci *l) { (void)l; }
 static bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *l) { (void)l; return false; }
 static bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *l) { (void)l; return false; }
@@ -197,6 +213,26 @@ int main(void)
     mmio[0x10100c / 4] = 0x01734567;
     CHECK(nv_rs_turing_bar1_straps(&gpu) == 0);
     CHECK(mmio[0x101000 / 4] == 0x92349678 && mmio[0x10100c / 4] == 0x81534567);
+
+    after_reset();
+    assigned_size = BAR1_SIZE + 1;
+    CHECK(!nv_rs_turing_bar1_straps(&gpu) && decodes());
+    CHECK(FIELD_GET(PCI_REBAR_CTRL_BAR_SIZE, config[CTRL / 4]) == assigned_size);
+    assigned_size = BAR1_SIZE;
+
+    for (int failure = 0; failure < 3; failure++) {
+        after_reset();
+        config[PCI_COMMAND / 4] = 0;
+        config[CTRL / 4] = 1 << 5 | BAR1_SIZE << 8 | 1;
+        lose_final_clear = failure == 1;
+        fail_final_clear = failure == 0;
+        if (failure == 2) {
+            read_error_at = PCI_COMMAND;
+            read_error_skip = 4;
+        }
+        CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO);
+    }
+    lose_final_clear = fail_final_clear = false;
 
     /* No ReBAR capability: nothing to compare. An unreadable one is a failure, not "no capability". */
     after_reset();
@@ -331,18 +367,23 @@ int main(void)
 
     /* reset_done: a good restore keeps the device enabled; repeated failures disable it exactly once. */
     after_reset();
+    lease.enable_held = true;
     nv_rs_reset_done(&gpu);
     CHECK(gpu.enables == 1 && (config[PCI_COMMAND / 4] & PCI_COMMAND_MASTER));
+    gpu.enables++;
     for (int i = 0; i < 2; i++) {
         after_reset();
         write_error_at = CTRL;
         nv_rs_reset_done(&gpu);
-        CHECK(gpu.enables == 0 && !decodes() && !(config[PCI_COMMAND / 4] & PCI_COMMAND_MASTER));
+        CHECK(lease.recovery_failed && !lease.enable_held);
+        CHECK(gpu.enables == 1 && !decodes() && !(config[PCI_COMMAND / 4] & PCI_COMMAND_MASTER));
     }
 
     /* An AER recovery takes no second enable reference, so the next failed reset still disables the device. */
     for (int suspended = 0; suspended < 2; suspended++) {
         after_reset();
+        lease.recovery_failed = false;
+        lease.enable_held = !suspended;
         gpu.enables = !suspended;
         booting = true;
         CHECK(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_RECOVERED && gpu.enables == 1);
@@ -360,6 +401,8 @@ int main(void)
     quarantined = false;
     /* Neither does a recovery that fails. */
     after_reset();
+    lease.recovery_failed = false;
+    lease.enable_held = true;
     gpu.enables = 1;
     bus_master_error = -EIO;
     CHECK(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT && gpu.enables == 0);

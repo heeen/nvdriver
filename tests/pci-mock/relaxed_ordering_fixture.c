@@ -329,9 +329,14 @@ int main(void)
     p = base_pcie_gpu();
     reset_counters();
     CHECK(!nv_rs_pci_open(&p, &lease));
-    pci_disable_device(&p);
+    CHECK(!pci_enable_device_mem(&p));
+    CHECK(!nv_rs_pci_set_enabled(lease, false, true));
+    CHECK(p.enables == 1 && nv_rs_pci_set_enabled(lease, true, false) == -EIO);
+    CHECK(nv_rs_pci_recovery_error(lease) == -EIO);
+    CHECK(nv_rs_pci_write32(lease, 0, 1) == -EIO);
     nv_rs_pci_put(lease);
-    CHECK(p.enables == 0 && p.references == 1);
+    CHECK(p.enables == 1 && p.references == 1);
+    pci_disable_device(&p);
 
     CHECK(allocations == 0);
     printf("{\"production_relaxed_ordering_checks\":%u,\"physical_device_access\":false}\n", checks);

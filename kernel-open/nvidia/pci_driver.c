@@ -544,6 +544,21 @@ static int nv_rs_sriov_configure(struct pci_dev *pdev, int num_vfs)
 }
 #endif
 
+static int nv_rs_pci_transition(struct pci_dev *pdev, bool enable, bool failed)
+{
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    struct nv_rs_pci *lease = owner ? nv_rs_gpu_owner_pci_get(owner) : NULL;
+    int error;
+
+    if (failed)
+        pci_clear_master(pdev);
+    if (!lease)
+        return -ENODEV;
+    error = nv_rs_pci_set_enabled(lease, enable, failed);
+    nv_rs_pci_put(lease);
+    return error;
+}
+
 #ifdef CONFIG_PM
 static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
 {
@@ -570,8 +585,8 @@ static void nv_rs_pm_return_to_d3hot(struct pci_dev *pdev, bool disable_device)
     pci_clear_master(pdev);
     if (nv_rs_pci_save_state_master_disabled(pdev))
         dev_warn(&pdev->dev, "PM rollback could not save PCI state with Bus Master disabled\n");
-    if (disable_device && pci_is_enabled(pdev))
-        pci_disable_device(pdev);
+    if (disable_device)
+        nv_rs_pci_transition(pdev, false, false);
     pm_err = pci_set_power_state(pdev, PCI_D3hot);
     if (pm_err || READ_ONCE(pdev->current_state) != PCI_D3hot) {
         dev_warn(&pdev->dev,
@@ -641,8 +656,7 @@ static int nv_rs_pm_enter_d3hot(struct pci_dev *pdev, bool runtime)
 
     pci_clear_master(pdev);
     error = nv_rs_pci_save_state_master_disabled(pdev);
-    if (pci_is_enabled(pdev))
-        pci_disable_device(pdev);
+    nv_rs_pci_transition(pdev, false, false);
     if (error)
         return error;
     /* A runtime suspend leaves the power state to the PCI core, as stock's callback does: with the
@@ -786,7 +800,7 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         pci_set_power_state(pdev, PCI_D3hot);
         return -EIO;
     }
-    error = pci_enable_device_mem(pdev);
+    error = nv_rs_pci_transition(pdev, true, false);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
         nv_rs_pm_return_to_d3hot(pdev, false);
@@ -799,7 +813,7 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
      * skip restore when state_saved is clear. */
     if (nv_rs_turing_bar1_straps(pdev)) {
         pdev->state_saved = true;
-        pci_disable_device(pdev);
+        nv_rs_pci_transition(pdev, false, false);
         pci_set_power_state(pdev, PCI_D3hot);
         return -EIO;
     }
@@ -1715,15 +1729,12 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     /* Turns memory decode off for a moment, so only after the open and the boot that may still use BAR0. */
     if (nv_rs_turing_bar1_straps(pdev)) {
-        pci_clear_master(pdev);
-        if (pci_is_enabled(pdev))
-            pci_disable_device(pdev);
+        nv_rs_pci_transition(pdev, false, true);
         return PCI_ERS_RESULT_DISCONNECT;
     }
 
-    /* The probe's enable reference is still held unless the GPU was suspended. A second one would survive the
-     * single disable below and in nv_rs_reset_done(), and opens would still be admitted. */
-    if (!pci_is_enabled(pdev) && pci_enable_device_mem(pdev)) {
+    /* Reacquire only a suspended lease's own enable reference. */
+    if (nv_rs_pci_transition(pdev, true, false)) {
         pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
     }
@@ -1732,7 +1743,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state != NV_RS_PM_QUARANTINE_NONE) {
-        pci_disable_device(pdev);
+        nv_rs_pci_transition(pdev, false, true);
         dev_err(&pdev->dev,
                 "nvidia_rs: AER slot_reset found DMA quarantine (gpu_id=0x%08x, state=%u); disconnecting device\n",
                 gpu_id, quarantine_state);
@@ -1744,9 +1755,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         struct nv_rs_pci *lease;
 
         if (nv_rs_gpu_pm_verify_alive(gpu) != 0) {
-            pci_clear_master(pdev);
-            if (pci_is_enabled(pdev))
-                pci_disable_device(pdev);
+            nv_rs_pci_transition(pdev, false, true);
             dev_err(&pdev->dev,
                     "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed on AER slot_reset (gpu_id=0x%08x); preserving DMA revocation and disconnecting device\n",
                     gpu_id);
@@ -1755,9 +1764,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
         lease = nv_rs_gpu_owner_pci_get(owner);
         if (!lease) {
-            pci_clear_master(pdev);
-            if (pci_is_enabled(pdev))
-                pci_disable_device(pdev);
+            nv_rs_pci_transition(pdev, false, true);
             dev_err(&pdev->dev,
                     "nvidia_rs: PCI lease unavailable on AER slot_reset (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
                     gpu_id);
@@ -1772,9 +1779,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                 if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 0) ||
                     nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
                     nv_rs_pci_put(lease);
-                    pci_clear_master(pdev);
-                    if (pci_is_enabled(pdev))
-                        pci_disable_device(pdev);
+                    nv_rs_pci_transition(pdev, false, true);
                     dev_err(&pdev->dev,
                             "nvidia_rs: AER slot_reset cannot clear suspend DMA revocation (gpu_id=0x%08x); keeping bus mastering disabled and disconnecting device\n",
                             gpu_id);
@@ -1790,9 +1795,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                     if (was_revoked)
                         nv_rs_pci_revoke_bus_master_for_suspend(lease);
                     nv_rs_pci_put(lease);
-                    pci_clear_master(pdev);
-                    if (pci_is_enabled(pdev))
-                        pci_disable_device(pdev);
+                    nv_rs_pci_transition(pdev, false, true);
                     dev_err(&pdev->dev,
                             "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
                             gpu_id, bm_err);
@@ -1821,16 +1824,12 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
 }
 
 /* pci_error_handlers.reset_done: a bound reset whose BAR1 restore fails leaves
- * memory decode off, and the hook cannot return that error. A disabled device
- * fails nv_rs_pci_power_get(), so new opens are refused. Nothing here retries:
- * the reset also dropped the GPU state, which only a new probe builds again. */
+ * the lease unusable until a new probe builds the GPU state again. */
 static void nv_rs_reset_done(struct pci_dev *pdev)
 {
     if (!nv_rs_turing_bar1_straps(pdev))
         return;
-    pci_clear_master(pdev);
-    if (pci_is_enabled(pdev))
-        pci_disable_device(pdev);
+    nv_rs_pci_transition(pdev, false, true);
     dev_err(&pdev->dev, "turing_bar1_straps: BAR1 restore failed after a reset; GPU disabled, unbind it from nvidia_rs and bind it again\n");
 }
 

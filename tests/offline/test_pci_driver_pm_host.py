@@ -667,6 +667,7 @@ static void reset_mock(void)
 
 static void init_test_pdev(struct pci_dev *pdev, struct pci_bus *bus)
 {
+    pm_test_device = pdev;
     memset(pdev, 0, sizeof(*pdev));
     memset(bus, 0, sizeof(*bus));
     bus->domain = 0;
@@ -973,9 +974,20 @@ void nv_rs_rmapi_stop_backing_reclaim(void) {}
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
-/* turing_bar1.c: the option is off */
-int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; return 0; }
-int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev) { (void)pdev; return 0; }
+static struct pci_dev *pm_test_device;
+int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed) {
+    struct pci_dev *pdev = pm_test_device;
+    (void)failed;
+    (void)pci;
+    if (enable)
+        return pci_is_enabled(pdev) ? 0 : pci_enable_device_mem(pdev);
+    if (pdev->enabled)
+        pci_disable_device(pdev);
+    return 0;
+}
+static int prepare_fail, straps_fail, prepare_calls, straps_calls;
+int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; straps_calls++; return straps_fail; }
+int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev) { (void)pdev; prepare_calls++; return prepare_fail; }
 int nv_rs_hwmon_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_hwmon_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_acpi_power_init(void) { return 0; }
@@ -1544,6 +1556,26 @@ static void test_runtime_pm_suspend_resume(void)
     assert(M.runtime_stop_calls == 1);
     assert(M.pci_advance_gen_calls == 1);
     assert(M.diag_unlock_calls == 1);
+
+    for (int fail = 0; fail < 2; fail++) {
+        reset_mock();
+        init_test_pdev(&pdev, &bus);
+        pci_set_drvdata(&pdev, &M.owner_obj);
+        pdev.enabled = false;
+        pdev.state_saved = true;
+        prepare_calls = straps_calls = 0;
+        prepare_fail = fail ? 0 : -EIO;
+        straps_fail = fail ? -EIO : 0;
+        assert(pm->runtime_resume(&pdev.dev) == -EIO);
+        assert(pdev.state_saved && pdev.current_state == PCI_D3hot && !pdev.enabled);
+        assert(prepare_calls == 1 && straps_calls == fail);
+        assert(M.enable_mem_calls == fail && M.disable_dev_calls == fail);
+        assert(M.pci_pm_err_schedule_calls == 1);
+        prepare_fail = straps_fail = 0;
+        assert(pm->runtime_resume(&pdev.dev) == 0);
+        assert(prepare_calls == 2 && straps_calls == fail + 1);
+        assert(pdev.enabled && M.restore_state_calls == 2);
+    }
 
     /* Runtime resume permanent quarantine refuses without scheduling err recovery. */
     reset_mock();

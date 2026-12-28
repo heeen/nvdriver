@@ -5,7 +5,7 @@
 # firmware allocates only 256 MiB bridge windows at boot and needs a root-port
 # remove + rescan so Linux rebuilds fresh bridge apertures.
 #
-# Turing advertises only 64-256 MiB until nvidia_rs has applied its BAR1 strap override: load it with
+# Some Turing boards advertise only 64-256 MiB until nvidia_rs has applied its BAR1 strap override: load it with
 # `turing_bar1_straps=1` (modprobe.d) before this runs. The override survives the unload below; the driver
 # re-applies it after a reset or resume.
 #
@@ -80,10 +80,22 @@ done
 for m in "${DRIVER_MOD}" nvidia nvidia_rs nouveau; do
   lsmod | grep -q "^${m} " || continue
   echo "FATAL: ${m} module still loaded"
+  reloaded=0
+  if [ -n "$unbound" ] && ! lsmod | grep -q '^nvidia_rs '; then
+    if modprobe nvidia_rs; then
+      reloaded=1
+    else
+      echo "WARNING: could not reload nvidia_rs"
+    fi
+  fi
   for dev in $unbound; do
     id=${dev#*=} dev=${dev%%=*}
-    [ -n "$id" ] && [ "$(device_id "$dev")" = "$id" ] && echo "$dev" > "$rs/bind" ||
-      echo "  $dev: not bound to nvidia_rs again"
+    if [ -n "$id" ] && [ "$(device_id "$dev")" = "$id" ]; then
+      # Reloading the module can bind the original GPU automatically.
+      [ "$reloaded" = 1 ] && [ -e "$rs/$dev" ] && continue
+      echo "$dev" > "$rs/bind" && continue
+    fi
+    echo "  $dev: not bound to nvidia_rs again"
   done
   exit 1
 done
@@ -129,6 +141,7 @@ echo "== programming Resizable BAR control (BAR1 -> max supported) =="
 # $gpus: only the GPUs whose root ports were checked above and are removed below
 python3 - $gpus <<'PY'
 import os, struct, sys
+from contextlib import ExitStack
 
 def say(*words):
     # a full /run must neither stop the work nor change the exit status
@@ -148,80 +161,80 @@ gpus = ['/sys/bus/pci/devices/' + bdf for bdf in sys.argv[1:]]
 def open_config(dev):
     return open(dev + '/config', 'r+b', buffering=0)  # unbuffered: each read asks the device
 
-def restore(dev, ident, cmd, bar1, undo):
-    with open_config(dev) as f:
-        if rd32(f, 0) != ident or (undo and rd32(f, 4) & 0x2):
-            raise OSError('not the GPU whose memory decode was turned off')
-        for off, ctrl in undo:
-            wr32(f, off, ctrl)
-        if undo:  # without a size write BAR1 is unchanged, and memory decode may still be on
-            wr32(f, 0x14, bar1[0]); wr32(f, 0x18, bar1[1])
-        # sysfs does not report a write the device refused, and decoding a large BAR1 at the old address is worse than none
-        if (rd32(f, 0x14), rd32(f, 0x18)) != bar1 or any((rd32(f, off) ^ ctrl) & 0x3F00 for off, ctrl in undo):
-            raise OSError('the old BAR1 size or address does not read back')
-        f.seek(4); f.write(struct.pack('<H', cmd))
-        if (rd32(f, 4) ^ cmd) & 0x2:
-            raise OSError('memory decode does not read back as before')
+def restore(dev, f, ident, cmd, bar1, undo):
+    if rd32(f, 0) != ident or (undo and rd32(f, 4) & 0x2):
+        raise OSError('not the GPU whose memory decode was turned off')
+    for off, ctrl in undo:
+        wr32(f, off, ctrl)
+    if undo:  # without a size write BAR1 is unchanged, and memory decode may still be on
+        wr32(f, 0x14, bar1[0]); wr32(f, 0x18, bar1[1])
+    # sysfs does not report a write the device refused, and decoding a large BAR1 at the old address is worse than none
+    if (rd32(f, 0x14), rd32(f, 0x18)) != bar1 or any((rd32(f, off) ^ ctrl) & 0x3F00 for off, ctrl in undo):
+        raise OSError('the old BAR1 size or address does not read back')
+    f.seek(4); f.write(struct.pack('<H', cmd))
+    if (rd32(f, 4) ^ cmd) & 0x2:
+        raise OSError('memory decode does not read back as before')
 
 # A size write leaves BAR1's address undefined, and Linux has no window of the new size yet: memory decode stays off
 # until the rescan assigns one. If any GPU fails there is no rescan, and all get their old size and address back.
 ok, touched = True, []
-def program(dev):
+def program(dev, files):
     name = dev.split('/')[-1]
-    with open_config(dev) as f:
-        if rd32(f, 0) & 0xFFFF != 0x10DE or rd32(f, 8) >> 24 != 0x03:
-            say(name, 'NO NVIDIA DISPLAY DEVICE ANY MORE'); return False
-        off, rebar, seen = 0x100, None, set()
-        while off and off not in seen:
-            seen.add(off)
-            hdr = rd32(f, off)
-            if hdr in (0, 0xFFFFFFFF):
-                break
-            if hdr & 0xFFFF == 0x0015:
-                rebar = off
-                break
-            off = (hdr >> 20) & 0xFFC
-        if rebar is None:
-            say(name, 'NO REBAR CAPABILITY'); return False
-        cmd = rd32(f, 4) & 0xFFFF
-        bar1 = rd32(f, 0x14), rd32(f, 0x18)
-        undo = []
-        touched.append((dev, rd32(f, 0), cmd, bar1, undo))
-        f.seek(4); f.write(struct.pack('<H', cmd & ~0x2))  # memory decode off
-        if rd32(f, 4) & 0x2:
-            say(name, 'MEMORY DECODE STAYS ON'); return False
-        done = False
-        nbars = (rd32(f, rebar + 8) >> 5) & 0x7
-        for i in range(nbars):
-            cap_off = rebar + 4 + 8 * i
-            ctl_off = rebar + 8 + 8 * i
-            ctrl = rd32(f, ctl_off)
-            if ctrl & 0x7 != 1:          # only the BAR1 entry
-                continue
-            sizes = rd32(f, cap_off) >> 4  # bit n = 2^n MiB supported
-            if sizes == 0:
-                say(name, 'EMPTY REBAR SIZE MASK')
-                continue
-            want = min(sizes.bit_length() - 1, 0x3F)  # largest supported size (6-bit field)
-            undo.append((ctl_off, ctrl))
-            wr32(f, ctl_off, (ctrl & ~0x3F00) | (want << 8))
-            back = rd32(f, ctl_off)
-            done = (back >> 8) & 0x3F == want
-            say(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
+    f = files.enter_context(open_config(dev))
+    if rd32(f, 0) & 0xFFFF != 0x10DE or rd32(f, 8) >> 24 != 0x03:
+        say(name, 'NO NVIDIA DISPLAY DEVICE ANY MORE'); return False
+    off, rebar, seen = 0x100, None, set()
+    while off and off not in seen:
+        seen.add(off)
+        hdr = rd32(f, off)
+        if hdr in (0, 0xFFFFFFFF):
+            break
+        if hdr & 0xFFFF == 0x0015:
+            rebar = off
+            break
+        off = (hdr >> 20) & 0xFFC
+    if rebar is None:
+        say(name, 'NO REBAR CAPABILITY'); return False
+    cmd = rd32(f, 4) & 0xFFFF
+    bar1 = rd32(f, 0x14), rd32(f, 0x18)
+    undo = []
+    touched.append((dev, f, rd32(f, 0), cmd, bar1, undo))
+    f.seek(4); f.write(struct.pack('<H', cmd & ~0x2))  # memory decode off
+    if rd32(f, 4) & 0x2:
+        say(name, 'MEMORY DECODE STAYS ON'); return False
+    done = False
+    nbars = (rd32(f, rebar + 8) >> 5) & 0x7
+    for i in range(nbars):
+        cap_off = rebar + 4 + 8 * i
+        ctl_off = rebar + 8 + 8 * i
+        ctrl = rd32(f, ctl_off)
+        if ctrl & 0x7 != 1:          # only the BAR1 entry
+            continue
+        sizes = rd32(f, cap_off) >> 4  # bit n = 2^n MiB supported
+        if sizes == 0:
+            say(name, 'EMPTY REBAR SIZE MASK')
+            continue
+        want = min(sizes.bit_length() - 1, 0x3F)  # largest supported size (6-bit field)
+        undo.append((ctl_off, ctrl))
+        wr32(f, ctl_off, (ctrl & ~0x3F00) | (want << 8))
+        back = rd32(f, ctl_off)
+        done = (back >> 8) & 0x3F == want
+        say(name, f'BAR1 -> {1 << want} MiB:', 'OK' if done else 'WRITE MISMATCH')
     return done
 
-for dev in gpus:
-    try:
-        ok = program(dev) and ok
-    except (OSError, struct.error) as e:
-        say(dev, 'FAILED:', e); ok = False
-restored = True
-if not ok:
-    for gpu in touched:
+with ExitStack() as files:
+    for dev in gpus:
         try:
-            restore(*gpu)
+            ok = program(dev, files) and ok
         except (OSError, struct.error) as e:
-            say(gpu[0], 'NOT RESTORED, memory decode stays off until a reboot:', e); restored = False
+            say(dev, 'FAILED:', e); ok = False
+    restored = True
+    if not ok:
+        for gpu in touched:
+            try:
+                restore(*gpu)
+            except (OSError, struct.error) as e:
+                say(gpu[0], 'NOT RESTORED, memory decode stays off until a reboot:', e); restored = False
 sys.exit(0 if ok else 3 if restored else 4)
 PY
 rc=$?

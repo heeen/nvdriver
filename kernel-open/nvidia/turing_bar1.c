@@ -2,10 +2,10 @@
 /*
  * Turing BAR1 size strap override (opt-in, module parameter turing_bar1_straps).
  *
- * Turing boards advertise ReBAR sizes of 64-256 MiB only. The advertised maximum comes from BAR1 size straps
+ * Some Turing boards advertise ReBAR sizes of 64-256 MiB only. The advertised maximum comes from BAR1 size straps
  * in two BAR0 registers that bit 31 of each lets software override; the encoding follows NvStrapsReBar
- * (https://github.com/terminatorul/NvStrapsReBar, which does the same from UEFI). Stock 580/620 never writes
- * them. With the override the card advertises up to the selected size at once (an RTX 2080 goes from 64-256 MiB
+ * (https://github.com/terminatorul/NvStrapsReBar, which does the same from UEFI). Stock strap writes
+ * are unconfirmed. With the override the card advertises up to the selected size at once (an RTX 2080 goes from 64-256 MiB
  * to 64 MiB-8 GiB), and the existing resize in nv_rs_pci_open() or a root-port rescan can then assign it
  * (stock divergence SD-1916).
  *
@@ -38,7 +38,7 @@ static bool turing_bar1_straps;
 module_param(turing_bar1_straps, bool, 0444);
 MODULE_PARM_DESC(turing_bar1_straps,
                  "Turing: override the BAR1 size straps so the GPU advertises a BAR1 covering its VRAM, and "
-                 "restore it after reset/resume (default: 0, stock never does this)");
+                 "restore it after reset/resume (default: 0)");
 
 /* By PCI device ID (TU10x, TU116/117; GA100 lies between them): the option is for the whole module, and no other GPU may
  * depend on the reads and writes below. PMC_BOOT_0 still decides before a strap is written. */
@@ -378,8 +378,9 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
         goto unmap;
     }
 
-    /* The smallest BAR1 that covers VRAM: 64 MiB << sel. */
-    sel = min_t(u32, order_base_2(vram_mib) - 6, NV_TURING_BAR1_MAX_SELECTOR);
+    /* Cover both VRAM and the assigned aperture: 64 MiB << sel. */
+    sel = max_t(u64, vram_mib, pci_resource_len(pdev, bar1) >> 20);
+    sel = min_t(u32, order_base_2(sel) - 6, NV_TURING_BAR1_MAX_SELECTOR);
     part1 = sel < 3 ? sel : sel < 10 ? 2 : 3;
     part2 = sel < 3 ? 0 : sel < 10 ? sel - 2 : 7;
     s0 = readl(bar0 + NV_TURING_BAR1_STRAPS0);
@@ -407,7 +408,11 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
 unmap:
     iounmap(bar0);
 out:
-    if (!(cmd & PCI_COMMAND_MEMORY) && pci_write_config_word(pdev, PCI_COMMAND, cmd))
-        dev_warn(&pdev->dev, "turing_bar1_straps: cannot turn memory decode back off\n");
+    if (!(cmd & PCI_COMMAND_MEMORY) &&
+        (pci_write_config_word(pdev, PCI_COMMAND, cmd) ||
+         pci_read_config_word(pdev, PCI_COMMAND, &now) || now == U16_MAX || (now & PCI_COMMAND_MEMORY))) {
+        dev_err(&pdev->dev, "turing_bar1_straps: cannot restore memory decode to off\n");
+        return -EIO;
+    }
     return ret;
 }
