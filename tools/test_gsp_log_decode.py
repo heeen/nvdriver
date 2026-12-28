@@ -30,7 +30,19 @@ class LibOS2Split(unittest.TestCase):
 
     def test_argument_pair_between_real_timestamps_is_ambiguous(self):
         recs = g.records(ring(16, [SITE, 100, SITE + 8, 150, SITE + 16, 200]))
-        self.assertEqual([(ts, task) for ts, task, _, _ in recs], [(100, 0), (150, 0xFF), (200, 0xFF)])
+        self.assertEqual([(ts, task) for ts, task, _, _ in recs], [(100, 0xFF), (150, 0xFF), (200, 0xFF)])
+
+    def test_two_records_or_one_with_two_arguments(self):
+        recs = g.records(ring(16, [SITE, 100, SITE + 8, 200]))
+        self.assertEqual([(ts, task) for ts, task, _, _ in recs], [(100, 0xFF), (200, 0xFF)])
+
+    def test_a_shorter_split_makes_the_chosen_one_uncertain(self):
+        recs = g.records(ring(16, [SITE, 100, SITE + 8, 7, SITE + 16, 200]), lost=1)
+        self.assertEqual(recs, [(200, 0xFF, SITE + 16, [SITE + 8, 7])])
+
+    def test_the_vote_keeps_the_task_of_a_packed_record(self):
+        recs = [(1, 3, SITE, []), (2, 3, SITE, []), (3, 0xFF, SITE, [])]
+        self.assertEqual([task for _, task, _, _ in g._vote(recs)], [3, 3, 0])
 
     def test_a_repeated_argument_count_settles_an_ambiguous_record(self):
         recs = g.records(ring(32, [q for ts in range(100, 600, 100) for q in (SITE, ts)] + [SITE + 8, 600]))

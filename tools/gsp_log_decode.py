@@ -185,12 +185,12 @@ def records(ring, lost=0):
             else:
                 if not META_LO <= meta < META_HI:
                     break
-                n, widest = _unpacked_len(q, cur, floor, ts, start)
+                n, widest, unsure = _unpacked_len(q, cur, floor, ts, start)
                 if n is None:
                     break
                 if widest > n:
                     ambiguous_from = min(ambiguous_from, cur - widest)
-                task, site = (0xFF if cur > ambiguous_from else 0), meta
+                task, site = (0xFF if unsure or cur > ambiguous_from else 0), meta
             base = cur - n
             args = [q(base + i) for i in range(n - 2)]
             # A loss gap is marked per qword, so it can end inside a record.
@@ -242,20 +242,20 @@ def _whole_packed_records(q, q_again, end, floor, bad):
 
 
 def _unpacked_len(q, cur, floor, ts, start=None):
-    """Return the chosen and widest plausible record lengths. The newest predecessor wins,
-    but a longer split can absorb apparent records as arguments. The known start counts
-    only without another predecessor. The chosen length is None at an overwritten edge without a predecessor."""
-    found, newest, widest = None, 0, 0
+    """Return the chosen and widest plausible record lengths, and whether a shorter one is plausible too. The newest
+    predecessor wins, but a longer split can absorb apparent records as arguments, and in a shorter one the arguments
+    are records. The chosen length is None at an overwritten edge without a predecessor."""
+    found, newest, widest, shortest = None, 0, 0, 0
     for n in range(2, RECORD_MAX_QWORDS + 1):
         end = cur - n
         pts, pmeta = (q(end - 1), q(end - 2)) if end - 2 >= floor else (0, 0)
         is_site = META_LO <= pmeta < META_HI
         if is_site and 0 < pts <= ts:
-            widest = n
+            widest, shortest = n, shortest or n
             if pts > newest:
                 found, newest = n, pts
         if end == start:
-            return found or n, widest or n
+            return found or n, n, bool(found) and shortest < found
         if end - 2 < floor:
             if start is not None and end > start:
                 continue  # no room for a pair, but the known start is further down
@@ -263,14 +263,14 @@ def _unpacked_len(q, cur, floor, ts, start=None):
         # a newer predecessor: oldest slots were refilled during the capture
         if LOG_LOST_POISON in (pmeta, pts) or is_site and pts > ts:
             break
-    return found, widest
+    return found, widest, bool(found) and shortest < found
 
 
 def _vote(recs):
     """Re-split nothing; flag records whose argument count disagrees with their site's usual one, and clear the flag of
     an ambiguous record whose count is the usual one and was seen more than once."""
     usual = {site: counts.most_common(1)[0] for site, counts in _counts(recs).items()}
-    return [(ts, 0xFF if len(args) != usual[site][0] else 0 if usual[site][1] > 1 else task, site, args)
+    return [(ts, 0xFF if len(args) != usual[site][0] else 0 if task == 0xFF and usual[site][1] > 1 else task, site, args)
             for ts, task, site, args in recs]
 
 
