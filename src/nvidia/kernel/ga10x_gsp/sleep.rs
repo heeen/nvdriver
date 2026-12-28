@@ -492,6 +492,7 @@ mod tests {
         fw::wr32(&mut halted, 8, length).unwrap();
         for records in [
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])],
+            [(NVDM_TYPE_GMCAPI, &refused[..]), (NVDM_TYPE_GMCAPI, &done[..])],
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_RM_RPC, &halted[..])],
             [(NVDM_TYPE_RM_RPC, &halted[..]), (NVDM_TYPE_GMCAPI, &done[..])],
         ] {
@@ -510,8 +511,24 @@ mod tests {
             });
         }
         // without it the refused request is only logged, as in stock, and GSP-RM has resumed
-        with_test_gmc_pci(&[(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])], |gsp| {
-            assert_eq!(gsp.wait_resume_done_gmc(), Ok(()));
+        for records in [
+            [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])],
+            [(NVDM_TYPE_GMCAPI, &refused[..]), (NVDM_TYPE_GMCAPI, &done[..])],
+        ] {
+            with_test_gmc_pci(&records, |gsp| {
+                assert_eq!(gsp.wait_resume_done_gmc(), Ok(()));
+            });
+        }
+    }
+
+    /// GSP-RM that waits for a refused falcon request shows the mailbox bit of a suspend: Booter must not save it.
+    #[test]
+    fn a_615_suspend_is_not_confirmed_after_a_refused_falcon_request() {
+        use nv_rs_core::gpu::gsp_rpc::{gmcapi_cmd::EXEC_HS_BINARY, NVDM_TYPE_GMCAPI};
+        with_test_gmc_pci(&[(NVDM_TYPE_GMCAPI, &gmc_event(EXEC_HS_BINARY))], |gsp| {
+            gsp.fwr(GSP, 0x040, 0x8000_0000);
+            assert!(!gsp.suspend_gmc(0));
+            assert!(gsp.running, "only the save is refused");
         });
     }
 

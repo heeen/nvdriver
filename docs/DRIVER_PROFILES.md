@@ -224,9 +224,13 @@ releases, oldest first), `modinfo -F nv_rs_profile_chips` (the chip families eac
 family need not have booted on hardware yet: `docs/PARITY_AND_UNLOCKS.md` has the runs) and
 `modinfo -F nv_rs_profile_gb20x_fw` (the GB20x bootloader and FMC each of them requests; none: 580's). Install and
 reload refuse a staged `nvidia_rs.ko` that does not list the release, or not this GPU's family for it, or whose GB20x
-files are not installed, before they change anything. Build the bridge for the release first
-(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
-(`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
+files are not installed, before they change anything. Set `NV_RS_PCI_TARGET` to the GPU's PCI address first: the
+default is `0000:01:00.0`, and when no device can be read there, the checks of the family and of the boot files are
+skipped. With `NV_RS_ALLOW_MISSING_FW=1` missing boot files only give a warning, and the GPU may then fail to start.
+Build the bridge for the release first
+(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware in
+`/lib/firmware/nvidia/<release>/` must be installed by its own driver: `gsp_tu10x.bin` and `ucodes_tu10x.bin` for
+Turing and GA100, `gsp_ga10x.bin` and `ucodes_ga10x.bin` for later GPUs.
 
 ## Checklist: a new release, through to evidence
 

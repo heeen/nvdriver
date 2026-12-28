@@ -1096,6 +1096,9 @@ pub(crate) struct Ga10xGsp {
     save: sleep::SaveArea,
     /// 615: GSP-RM sent `GMCAPI_CMD_GSP_RESUME_DONE` since [`Ga10xGsp::sleep_resume`] started it.
     resume_done: bool,
+    /// 615: a falcon request of GSP-RM failed ([`Ga10xGsp::failed_falcon_request`]). GSP-RM may still be suspended for
+    /// it, so the mailbox no longer says whether it suspended for a sleep.
+    falcon_failed: bool,
     /// `fwWprLayoutOffset` of the static info: where the boot firmware put the non-WPR heap and FRTS.
     pub(crate) wpr_offsets: [u64; 2],
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
@@ -6450,12 +6453,14 @@ impl Ga10xGsp {
     /// Later RPCs are still sent. If GSP-RM stays suspended, each waits for its own deadline (`RPC_TIMEOUT_MS`) under
     /// the RM lock. Stock ends that series at the RPC timeout, not here: the third at the latest
     /// (`RmGspRpcTimeoutGpuResetThreshold`, `kernel_gsp.c:3888`, `:4075`) sets `bFatalError`, and
-    /// `_kgspRpcSanityCheck` then refuses every RPC. This path has no such count for any RPC timeout.
+    /// `_kgspRpcSanityCheck` then refuses every RPC. Those timeouts count here too ([`Self::rpc_timed_out`]).
+    /// A sleep does not save GSP-RM after this ([`Self::suspend_gmc`]).
     /// `gsp_strict=1` stops the transport here instead, so every later RPC fails at once with ENODEV.
     #[cold]
     fn failed_falcon_request(&mut self, what: &'static [u8], value: u32) -> Result<(), i32> {
         self.error(what, u64::from(value), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
         self.dump(b"gmc: GMCAPI falcon request\0");
+        self.falcon_failed = true;
         if !self.strict {
             // `running` stays set on purpose: stock does not stop here either (see above)
             return Ok(());
@@ -7075,7 +7080,8 @@ impl Ga10xGsp {
     /// `kgspWaitForProcessorSuspend(TRUE)`: GSP-RM's events are handled until `MAILBOX0 & 0x80000000`. With GSP-RM
     /// marked fatal or the GPU gone the request is not sent ([`Self::lost`]) and the wait ends after one drain
     /// (`kgspRecvPoll`: `_kgspRpcDrainEvents`, then `_kgspRpcSanityCheck`; 615.71.09 kernel_gsp.c:3366-3402).
-    /// Returns whether GSP-RM got the request and suspended.
+    /// Returns whether GSP-RM got the request and suspended for it: not after a failed falcon request, whose mailbox
+    /// bit looks the same. Stock takes it for the suspend and saves (stock divergence SD-311).
     #[inline(never)]
     fn suspend_gmc(&mut self, flags: u64) -> bool {
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
@@ -7152,7 +7158,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                return sent;
+                return sent && !self.falcon_failed;
             }
             if now_ns() > end {
                 self.error(
