@@ -16,6 +16,7 @@
 #   - `fuser -k /dev/nvidia*` terminates EVERY process holding a GPU,
 #     including a display server. For headless servers; on a desktop run from
 #     a text console with the display manager stopped.
+#     It does nothing without `--yes`, which confirms this.
 #   - Refuses to remove any root-port subtree that contains non-NVIDIA devices
 #     (NVMe, NIC, USB, etc.) unless RESIZE_BAR1_FORCE=1 is explicitly set.
 #   - Verifies BAR1 was actually assigned at the new size in sysfs + dmesg
@@ -23,6 +24,13 @@
 #   - Loads only nvidia_rs again, not the display and UVM modules it unloaded
 #     (it says which): how they are loaded depends on the desktop setup.
 set -u
+
+[ "$*" = --yes ] || {
+  echo "usage: $0 --yes"
+  echo "Stops nvidia-persistenced and kills every process that uses a GPU, a display server included, then unloads the"
+  echo "driver and resizes BAR1. --yes confirms this."
+  exit 2
+} >&2
 
 DRIVER_MOD=${NVDRIVER_MODULE:-nvidia_rs}
 

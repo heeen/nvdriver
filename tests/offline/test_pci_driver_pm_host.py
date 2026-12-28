@@ -665,6 +665,8 @@ static void reset_mock(void)
     pm_suspend_target_state = PM_SUSPEND_ON;
 }
 
+static struct pci_dev *pm_test_device;
+
 static void init_test_pdev(struct pci_dev *pdev, struct pci_bus *bus)
 {
     pm_test_device = pdev;
@@ -974,7 +976,6 @@ void nv_rs_rmapi_stop_backing_reclaim(void) {}
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
 
-static struct pci_dev *pm_test_device;
 int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed) {
     struct pci_dev *pdev = pm_test_device;
     (void)failed;

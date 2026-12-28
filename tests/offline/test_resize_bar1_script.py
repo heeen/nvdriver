@@ -53,7 +53,7 @@ class ResizeBar1(unittest.TestCase):
         with open(self.fake / "bin/fuser", "a") as f:
             f.write('until [ -e "$FAKE/full" ]; do /bin/sleep 0.01; done\n')
         r, w = os.pipe()
-        p = subprocess.Popen(["bash", self.script], stdout=w, stderr=w, env=self.env)
+        p = subprocess.Popen(["bash", self.script, "--yes"], stdout=w, stderr=w, env=self.env)
         self.addCleanup(p.kill)
         self.wait("unloading")
         os.set_blocking(w, False)
@@ -76,7 +76,7 @@ class ResizeBar1(unittest.TestCase):
         (self.fake / "bin/rmmod").write_text(
             '#!/bin/sh\n[ "$1" != nvidia_uvm ] || exit 1\nsed -i "/^$1 /d" "$FAKE/loaded"\n')
         (self.fake / "bin/rmmod").chmod(0o755)
-        p = subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=20)
+        p = subprocess.run(["bash", self.script, "--yes"], capture_output=True, text=True, env=self.env, timeout=20)
         self.assertIn("NOTE: unloaded and not loaded again: nvidia_rs_drm nvidia_rs_modeset.", p.stdout)
 
     def test_a_reader_that_stopped_reading_does_not_stop_the_resize(self):
@@ -110,7 +110,7 @@ class ResizeBar1(unittest.TestCase):
 
     def test_without_a_log_the_driver_stays_loaded(self):
         (self.fake / "run/nvidia-rs-resize-bar1.log").mkdir()
-        r = subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
+        r = subprocess.run(["bash", self.script, "--yes"], capture_output=True, text=True, env=self.env, timeout=30)
         self.assertEqual(r.returncode, 1)
         self.assertIn("nothing changed", r.stdout)
         self.assertFalse((self.fake / "unloading").exists())
@@ -124,7 +124,7 @@ class ResizeBar1(unittest.TestCase):
         (other / "config").write_bytes(old[:0x100] + bytes(4096 - 0x100))  # no ReBAR capability
         with open(self.fake / "bin/lspci", "a") as f:
             f.write(f'echo "{other.name} VGA compatible controller"\n')
-        r = subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
+        r = subprocess.run(["bash", self.script, "--yes"], capture_output=True, text=True, env=self.env, timeout=30)
         self.assertEqual(r.returncode, 1)
         self.assertIn("4096 MiB: OK", r.stdout)
         self.assertIn("nothing removed", r.stdout)
@@ -150,7 +150,15 @@ class ResizeBar1(unittest.TestCase):
         return driver, module
 
     def run_script(self):
-        return subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
+        return subprocess.run(["bash", self.script, "--yes"], capture_output=True, text=True, env=self.env, timeout=30)
+
+    def test_nothing_happens_without_confirmation(self):
+        for args in ([], ["--yes", "--no"], ["-y"]):
+            r = subprocess.run(["bash", self.script, *args], capture_output=True, text=True, env=self.env, timeout=30)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("--yes", r.stderr)
+        self.assertFalse((self.fake / "run/nvidia-rs-resize-bar1.log").exists())
+        self.assertFalse((self.fake / "modprobe").exists())
 
     def test_reload_after_another_module_refuses_to_unload(self):
         driver, _ = self.loaded_driver()
@@ -220,7 +228,7 @@ class ResizeBar1(unittest.TestCase):
         deep = self.port.joinpath(*(f"0000:{i:02x}:00.0" for i in range(2, 14)))
         deep.mkdir(parents=True)
         (deep / "vendor").write_text("0x144d\n")
-        r = subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=30)
+        r = subprocess.run(["bash", self.script, "--yes"], capture_output=True, text=True, env=self.env, timeout=30)
         self.assertEqual(r.returncode, 1)
         self.assertIn("non-NVIDIA devices share", r.stdout)
         self.assertFalse((self.port / "remove").exists())
