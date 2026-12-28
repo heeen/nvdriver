@@ -13,8 +13,8 @@ word (`LIBOS_LOG_METADATA_TOTAL_ARGS`, the walk of `gsp_boot::LibosLogCursor::dr
 TU10x) writes the bare metadata VA and keeps the argument count in the stripped metadata
 (`gsp_log_*.bin`, not shipped). For that format the walk finds the previous record's
 (metadata VA, timestamp) pair: timestamps are monotonic ns and metadata VAs lie in the image's logging
-range. Two arguments can look like such a pair; of several pairs in reach the newest one counts, since an
-argument is hardly ever a time between the two records. A call site always has the same argument count, so
+range. Two arguments can look like such a pair. The newest plausible predecessor wins, but
+competing boundaries, including the known start, mark affected records with ?. A call site has a fixed count, so
 each site takes its most frequent count.
 
 Without `gsp_log_*.bin` a record prints as its call site and raw arguments; `--sites` groups them.
@@ -93,7 +93,7 @@ def capture(path, failed=None):
             f.seek(0)
             _read_all(f, after)
         except OSError:
-            after.clear()
+            pass  # compare every complete ring read before the error
     if after == data:
         return bytes(data)
     later = {}
@@ -166,6 +166,7 @@ def records(ring, lost=0):
     packed = False
     out = []
     cur = put
+    ambiguous_from = put
     while True:
         # Format comes from the intact metadata at `cur`, including after a poisoned tail.
         if cur >= floor + 2:
@@ -183,10 +184,12 @@ def records(ring, lost=0):
             else:
                 if not META_LO <= meta < META_HI:
                     break
-                n = _unpacked_len(q, cur, floor, ts, start)
+                n, widest = _unpacked_len(q, cur, floor, ts, start)
                 if n is None:
                     break
-                task, site = 0, meta
+                if widest > n:
+                    ambiguous_from = min(ambiguous_from, cur - widest)
+                task, site = (0xFF if cur > ambiguous_from else 0), meta
             base = cur - n
             args = [q(base + i) for i in range(n - 2)]
             # A loss gap is marked per qword, so it can end inside a record.
@@ -238,18 +241,20 @@ def _whole_packed_records(q, q_again, end, floor, bad):
 
 
 def _unpacked_len(q, cur, floor, ts, start=None):
-    """Record qwords ending at `cur`: the newest earlier (metadata VA, timestamp) pair in reach ends the previous
-    record (the nearest one can be two arguments), or `start`, a qword known to begin a record. None when neither is
-    in reach (the ring's oldest, overwritten edge)."""
-    found, newest = None, 0
+    """Return the chosen and widest plausible record lengths. The newest predecessor wins,
+    but a longer split can absorb apparent records as arguments. The known start is also
+    a candidate. The chosen length is None at an overwritten edge without a predecessor."""
+    found, newest, widest = None, 0, 0
     for n in range(2, RECORD_MAX_QWORDS + 1):
         end = cur - n
         pts, pmeta = (q(end - 1), q(end - 2)) if end - 2 >= floor else (0, 0)
         is_site = META_LO <= pmeta < META_HI
-        if is_site and newest < pts <= ts:
-            found, newest = n, pts
+        if is_site and 0 < pts <= ts:
+            widest = n
+            if pts > newest:
+                found, newest = n, pts
         if end == start:
-            return found or n
+            return found or n, n
         if end - 2 < floor:
             if start is not None and end > start:
                 continue  # no room for a pair, but the known start is further down
@@ -257,7 +262,7 @@ def _unpacked_len(q, cur, floor, ts, start=None):
         # a newer predecessor: oldest slots were refilled during the capture
         if LOG_LOST_POISON in (pmeta, pts) or is_site and pts > ts:
             break
-    return found
+    return found, widest
 
 
 def _vote(recs):
@@ -333,8 +338,8 @@ def main():
     ap.add_argument("--ring", help="only this ring (LOGINIT, LOGRM, ...)")
     ap.add_argument("--last", type=int, default=0, help="only the newest N records per ring")
     ap.add_argument("--sites", action="store_true", help="count records per call site instead of listing")
-    ap.add_argument("--fw", default="/lib/firmware/nvidia/580.178.04/gsp_tu10x.bin",
-                    help="GSP firmware the log came from, to print string arguments ('' to skip)")
+    ap.add_argument("--fw", default=None,
+                    help="GSP firmware the log came from, to print string arguments (default: raw arguments)")
     a = ap.parse_args()
     text = firmware_strings(a.fw) if a.fw else (lambda va: None)
     guess = site_guesses(SITES_DB, firmware_version(a.fw)) if a.fw else {}
@@ -355,6 +360,8 @@ def main():
             recs = recs[-a.last:]
         print(f"== {name}: {len(recs)} records" + (f", {lost} qwords lost" if lost else ""))
         if a.sites:
+            if any(task == 0xFF for _, task, _, _ in recs):
+                print("  ? counts include uncertain records")
             for site, counts in sorted(_counts(recs).items(), key=lambda kv: -sum(kv[1].values())):
                 shape = ", ".join(f"{n} args x{c}" for n, c in counts.most_common())
                 print(f"  site 0x{site:09x}  {shape}  {guess.get(site, '(unidentified)')}")

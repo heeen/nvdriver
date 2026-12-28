@@ -36,7 +36,21 @@ unsafe extern "C" {
     fn nv_rs_gsp_strict_enabled() -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_irq_after(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    ) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_after_unless_suspend_revoked(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    ) -> i32;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -111,6 +125,7 @@ unsafe extern "C" {
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_rmapi_lock_is_contended() -> bool;
+    fn nv_rs_pci_check_bar0_write32(pci: *mut c_void, offset: u64) -> i32;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -127,6 +142,40 @@ impl PciRegIo<'_> {
             rc
         } else {
             unsafe { nv_rs_pci_write32_irq(self.0, offset, value) }
+        }
+    }
+
+    fn write_after<F: FnOnce()>(&self, offset: u32, value: u32, before_write: F) -> i32 {
+        unsafe extern "C" fn invoke<F: FnOnce()>(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to the live stack-allocated `Option<F>` in `write_after`,
+            // invoked at most once synchronously before `write_after` returns.
+            if let Some(cb) = unsafe { (*(ctx as *mut Option<F>)).take() } {
+                cb();
+            }
+        }
+        let mut cb = Some(before_write);
+        let ctx = (&mut cb as *mut Option<F>).cast::<c_void>();
+        let offset = u64::from(offset);
+        if let Some(failed) = self.1 {
+            // SAFETY: `self.0` is the live PCI lease for this GPU session, and `ctx` remains
+            // valid for the synchronous duration of the C helper call.
+            let rc = unsafe {
+                nv_rs_pci_write32_after_unless_suspend_revoked(
+                    self.0,
+                    offset,
+                    value,
+                    Some(invoke::<F>),
+                    ctx,
+                )
+            };
+            if rc != 0 {
+                failed.set(true);
+            }
+            rc
+        } else {
+            // SAFETY: `self.0` is the live PCI lease for this GPU session, and `ctx` remains
+            // valid for the synchronous duration of the C helper call.
+            unsafe { nv_rs_pci_write32_irq_after(self.0, offset, value, Some(invoke::<F>), ctx) }
         }
     }
 }
@@ -424,9 +473,45 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LogSource<'a> {
+    Host(&'a [u8]),
+    // Only constructed for the duration of a live mapping.
+    Dma(*const u8, usize),
+}
+
+impl LogSource<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Host(bytes) => bytes.len(),
+            Self::Dma(_, len) => len,
+        }
+    }
+
+    fn copy(self, offset: usize, dst: &mut [u8]) {
+        match self {
+            Self::Host(bytes) => nv_rs_core::le::idx::copy(dst, &bytes[offset..offset + dst.len()]),
+            Self::Dma(cpu, len) => {
+                assert!(offset <= len && dst.len() <= len - offset);
+                for (i, byte) in dst.iter_mut().enumerate() {
+                    // SAFETY: the mapping stays live and the checked range lies within it.
+                    *byte = unsafe { cpu.add(offset + i).read_volatile() };
+                }
+            }
+        }
+    }
+
+    fn qword(self, i: u64) -> u64 {
+        let offset = (8 + i % (self.len() / 8 - 1) as u64 * 8) as usize;
+        let mut bytes = [0; 8];
+        self.copy(offset, &mut bytes);
+        nv_rs_core::le::idx::u64(&bytes, 0)
+    }
+}
+
 /// Copies log qwords `[from, to)` (absolute ring indices, after each ring's `put` qword) from `ring` into
 /// `mirror`, or fills them with [`LOG_LOST_POISON`] when `ring` is `None`; each side wraps at its own capacity.
-fn mirror_span(mirror: &mut [u8], ring: Option<&[u8]>, mut j: u64, to: u64) {
+fn mirror_span(mirror: &mut [u8], ring: Option<LogSource<'_>>, mut j: u64, to: u64) {
     let mirror_cap = (mirror.len() / 8 - 1) as u64;
     let ring_cap = ring.map_or(u64::MAX, |r| (r.len() / 8 - 1) as u64);
     while j < to {
@@ -434,7 +519,7 @@ fn mirror_span(mirror: &mut [u8], ring: Option<&[u8]>, mut j: u64, to: u64) {
         let n = (to - j).min(mirror_cap - h).min(ring_cap - g);
         let d = &mut mirror[(8 + h * 8) as usize..(8 + (h + n) * 8) as usize];
         match ring {
-            Some(r) => nv_rs_core::le::idx::copy(d, &r[(8 + g * 8) as usize..(8 + (g + n) * 8) as usize]),
+            Some(r) => r.copy((8 + g * 8) as usize, d),
             None => {
                 let mut off = 0usize;
                 while off < d.len() {
@@ -466,10 +551,6 @@ fn log_commit_lost(mirror: &mut [u8], seen: u64, from: u64, put: u64, put_after:
     intact - seen
 }
 
-fn log_qword(ring: &[u8], i: u64) -> u64 {
-    nv_rs_core::le::idx::u64(ring, (8 + i % (ring.len() / 8 - 1) as u64 * 8) as usize)
-}
-
 /// One drain of `ring`, whose cursor reads `put`, into `mirror`. `put_after` reads the cursor again once the slots are
 /// copied; if it cannot (`None`), all that was copied counts as overwritten. When GSP-RM booted again the mirror
 /// starts over, its loss count too. If that shows only after the copy, slots below the mirror's published `put` may
@@ -478,7 +559,7 @@ fn log_qword(ring: &[u8], i: u64) -> u64 {
 /// mirror slot may be marked lost.
 fn drain_log_ring(
     mirror: &mut [u8],
-    ring: &[u8],
+    ring: LogSource<'_>,
     put: u64,
     seen: &mut u64,
     lost: &mut u64,
@@ -492,9 +573,9 @@ fn drain_log_ring(
     let cap = (ring.len() / 8 - 1) as u64;
     let from = (*seen).max(put.saturating_sub(cap));
     mirror_span(mirror, Some(ring), from, put);
-    let changed_at = seen.checked_sub(1).filter(|&i| log_qword(ring, i) != *last);
+    let changed_at = seen.checked_sub(1).filter(|&i| ring.qword(i) != *last);
     if from < put {
-        *last = log_qword(mirror, put - 1);
+        *last = LogSource::Host(mirror).qword(put - 1);
     }
     let after = put_after().unwrap_or(u64::MAX);
     // a slot that GSP-RM lapped, or may have (always so when `put` cannot be read again), changes without a boot
@@ -520,13 +601,13 @@ fn log_ring_name(gmc: bool, tu: bool, i: usize) -> Option<&'static [u8]> {
 }
 
 /// Copies one header+ring segment of the debugfs stream into `dst` at file offset `off`.
-fn copy_log_seg(seg: &[u8], pos: &mut u64, off: u64, done: &mut usize, dst: &mut [u8]) {
-    let end = *pos + seg.len() as u64;
+fn copy_log_seg(seg: LogSource<'_>, skip: usize, pos: &mut u64, off: u64, done: &mut usize, dst: &mut [u8]) {
+    let end = *pos + (seg.len() - skip) as u64;
     let at = off + *done as u64;
     if at >= *pos && at < end && *done < dst.len() {
-        let from = (at - *pos) as usize;
+        let from = skip + (at - *pos) as usize;
         let n = (seg.len() - from).min(dst.len() - *done);
-        nv_rs_core::le::idx::copy(&mut dst[*done..*done + n], &seg[from..from + n]);
+        seg.copy(from, &mut dst[*done..*done + n]);
         *done += n;
     }
     *pos = end;
@@ -544,7 +625,7 @@ unsafe fn live_log_put(cpu: *const u8) -> u64 {
 /// Emits `ring` with `put` in place of its first qword: a live ring's `put` moves on while its slots are copied.
 fn emit_log_ring(
     name: &[u8],
-    ring: &[u8],
+    ring: LogSource<'_>,
     put: u64,
     lost: u64,
     pos: &mut u64,
@@ -557,9 +638,9 @@ fn emit_log_ring(
     if fw::wr64(&mut hdr, 8, ring.len() as u64).is_err() || fw::wr64(&mut hdr, 16, lost).is_err() {
         return;
     }
-    copy_log_seg(&hdr, pos, off, done, dst);
-    copy_log_seg(&put.to_le_bytes(), pos, off, done, dst);
-    copy_log_seg(&ring[8..], pos, off, done, dst);
+    copy_log_seg(LogSource::Host(&hdr), 0, pos, off, done, dst);
+    copy_log_seg(LogSource::Host(&put.to_le_bytes()), 0, pos, off, done, dst);
+    copy_log_seg(ring, 8, pos, off, done, dst);
 }
 
 /// Marks the slots `[from, to)` (absolute indices) of a ring of `cap` qwords as lost in `dst`, which holds the stream
@@ -646,11 +727,25 @@ pub(crate) fn drop_all_retained_logs() {
     }
 }
 
+pub(crate) fn check_log_layout(off: u64, layout: &mut u32, current: u32, n: usize) -> isize {
+    if off != 0 && *layout != 0 && *layout != current {
+        return -116; // -ESTALE: the adapter discards this chunk
+    }
+    *layout = current;
+    n as isize
+}
+
+/// Low bits identify the ring names and sizes. Bits 8..16 and 16..24 identify emitted mirrors and live rings.
+fn log_profile(gmc: bool, tu: bool) -> u32 {
+    1 | (gmc as u32) << 1 | (tu as u32) << 2
+}
+
 /// Serves the capture retained for `gpu_id` after GSP-RM teardown. `None` when none is held.
-pub(crate) fn retained_log_read(gpu_id: u32, off: u64, dst: &mut [u8]) -> Option<usize> {
+pub(crate) fn retained_log_read(gpu_id: u32, off: u64, dst: &mut [u8], layout: &mut u32) -> Option<usize> {
     let slot = retained_logs_mut().iter().find(|s| s.used && s.gpu_id == gpu_id)?;
     let mut pos = 0u64;
     let mut done = 0usize;
+    *layout = log_profile(slot.gmc, slot.tu);
     for i in 0..slot.mirror.len() {
         let Some(name) = log_ring_name(slot.gmc, slot.tu, i) else {
             continue;
@@ -661,7 +756,8 @@ pub(crate) fn retained_log_read(gpu_id: u32, off: u64, dst: &mut [u8]) -> Option
         // SAFETY: the mirror is a live `LOG_MIRROR_BYTES` allocation retained until remove or the next boot;
         // the caller holds the RM API node lock.
         let ring = unsafe { core::slice::from_raw_parts(slot.mirror[i].cast_const(), LOG_MIRROR_BYTES) };
-        emit_log_ring(name, ring, nv_rs_core::le::idx::u64(ring, 0), slot.lost[i], &mut pos, off, &mut done, dst);
+        *layout |= 1 << (8 + i);
+        emit_log_ring(name, LogSource::Host(ring), nv_rs_core::le::idx::u64(ring, 0), slot.lost[i], &mut pos, off, &mut done, dst);
     }
     Some(done)
 }
@@ -1043,11 +1139,16 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
     fn read(&mut self, reg: u32) -> u32 {
         Regs(self.0).rd(reg)
     }
-    fn write(&mut self, reg: u32, value: u32) {
-        let _ = PciRegIo::write(self, reg, value);
-    }
-    fn try_write(&mut self, reg: u32, value: u32) -> bool {
-        PciRegIo::write(self, reg, value) == 0
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32> {
+        match PciRegIo::write_after(self, reg, value, before_write) {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
     }
 }
 
@@ -1576,6 +1677,11 @@ impl Ga10xGsp {
         fw::uses_tu_falcons(self.fw_family)
     }
 
+    #[cfg(test)]
+    fn log_read(&mut self, off: u64, dst: &mut [u8]) -> usize {
+        self.log_read_layout(off, dst, &mut 0)
+    }
+
     fn log_name(&self, i: usize) -> Option<&'static [u8]> {
         log_ring_name(self.gmc, self.tu_falcons(), i)
     }
@@ -1631,10 +1737,9 @@ impl Ga10xGsp {
             // SAFETY: the mapping is `bytes` long and 8-byte aligned (page-aligned DMA allocation); GSP writes it
             // concurrently, so `put` is read volatile and the slots only after a `dma_rmb` (`sync_cpu_shared`).
             let read_put = || unsafe { live_log_put(cpu) };
-            // SAFETY: as above; the mirror is a live `LOG_MIRROR_BYTES` allocation only this GPU's lock reaches.
-            let (ring, mirror) = unsafe {
-                (core::slice::from_raw_parts(cpu.cast_const(), bytes), core::slice::from_raw_parts_mut(m, LOG_MIRROR_BYTES))
-            };
+            let ring = LogSource::Dma(cpu.cast_const(), bytes);
+            // SAFETY: the mirror is a live LOG_MIRROR_BYTES allocation exclusively held under the GPU lock.
+            let mirror = unsafe { core::slice::from_raw_parts_mut(m, LOG_MIRROR_BYTES) };
             // twice when GSP-RM turns out to have booted again: the drain before a teardown has no next one
             for _ in 0..2 {
                 let put = read_put();
@@ -1643,7 +1748,7 @@ impl Ga10xGsp {
                 if put == seen
                     && (seen == 0
                         || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, 8).is_ok()
-                            && log_qword(ring, seen - 1) == self.log_last[i])
+                            && ring.qword(seen - 1) == self.log_last[i])
                     || self.dma.sync_cpu_shared(&log.backing, &log.mapping, 0, bytes as u64).is_err()
                 {
                     break;
@@ -1674,7 +1779,8 @@ impl Ga10xGsp {
     /// `put` the capture read, which alias its oldest ones once a mirror has wrapped. A reader therefore reads `put`
     /// again after its slots and drops those it lapped, as `capture()` in `tools/gsp_log_decode.py` does.
     #[inline(never)]
-    pub(crate) fn log_read(&mut self, off: u64, dst: &mut [u8]) -> usize {
+    pub(crate) fn log_read_layout(&mut self, off: u64, dst: &mut [u8], layout: &mut u32) -> usize {
+        *layout = log_profile(self.gmc, self.tu_falcons());
         if off == 0 {
             self.drain_logs();
         }
@@ -1686,10 +1792,10 @@ impl Ga10xGsp {
             };
             let log = &self.logs[i];
             let mut live = None;
-            let (ring, put): (&[u8], u64) = if !self.log_mirror[i].is_null() {
+            let (ring, put) = if !self.log_mirror[i].is_null() {
                 // SAFETY: the mirror is a live `LOG_MIRROR_BYTES` allocation only this GPU's lock reaches.
                 let mirror = unsafe { core::slice::from_raw_parts(self.log_mirror[i].cast_const(), LOG_MIRROR_BYTES) };
-                (mirror, nv_rs_core::le::idx::u64(mirror, 0))
+                (LogSource::Host(mirror), nv_rs_core::le::idx::u64(mirror, 0))
             } else if log.live
                 // SAFETY: the ring is live (mapped) for the rest of this call, which holds `&mut self`.
                 && let Ok((cpu, bytes)) = (unsafe { self.dma.shared_cpu_ptr(&log.backing, &log.mapping) })
@@ -1701,11 +1807,11 @@ impl Ga10xGsp {
                     continue;
                 }
                 live = Some(cpu.cast_const());
-                // SAFETY: `cpu` maps `bytes` bytes; GSP-RM may still write them, which is checked after the copy.
-                (unsafe { core::slice::from_raw_parts(cpu.cast_const(), bytes) }, put)
+                (LogSource::Dma(cpu.cast_const(), bytes), put)
             } else {
                 continue;
             };
+            *layout |= 1 << (if live.is_some() { 16 + i } else { 8 + i });
             let slots_at = pos + 24 + 8; // after the header and `put`
             emit_log_ring(name, ring, put, self.log_lost[i], &mut pos, off, &mut done, dst);
             if let Some(cpu) = live {
@@ -2531,7 +2637,12 @@ impl Ga10xGsp {
             }
             Err(gsp_image::FirmwareProbeError::Request(failure)) => {
                 let err = failure.errno();
-                self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
+                let message: &'static [u8] = if err == -2 {
+                    b"gsp firmware: matching release image missing; install under nvdriver/<release>/\0"
+                } else {
+                    b"gsp firmware: request_firmware\0"
+                };
+                self.error(message, err as u64, 0, 0, 0);
                 return Err(err);
             }
         };
@@ -6515,15 +6626,17 @@ impl Ga10xGsp {
             fn read(&mut self, reg: u32) -> u32 {
                 msgq_gmc::Regs::read(&mut self.inner, reg)
             }
-            fn write(&mut self, reg: u32, value: u32) {
-                msgq_gmc::Regs::write(&mut self.inner, reg, value);
-            }
-            fn try_write(&mut self, reg: u32, value: u32) -> bool {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                value: u32,
+                before_write: impl FnOnce(),
+            ) -> Result<(), i32> {
                 if self.deadline.is_some_and(|d| now_ns() > d) {
                     self.expired = true;
-                    return false;
+                    return Err(ETIMEDOUT);
                 }
-                msgq_gmc::Regs::try_write(&mut self.inner, reg, value)
+                msgq_gmc::Regs::write_checked(&mut self.inner, reg, value, before_write)
             }
         }
         if deadline.is_some_and(|d| now_ns() > d) {
@@ -6576,7 +6689,7 @@ impl Ga10xGsp {
             },
         );
         if let Err(e) = r {
-            if e == msgq_gmc::QueueError::RegWrite && regs.expired {
+            if matches!(e, msgq_gmc::QueueError::Register(_)) && regs.expired {
                 self.error(
                     b"gmc: command queue: rpc deadline expired before publish (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
@@ -6594,7 +6707,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-            } else if e == msgq_gmc::QueueError::RegWrite {
+            } else if matches!(e, msgq_gmc::QueueError::Register(_)) {
                 self.error(
                     b"gmc: command queue: head register write refused (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
@@ -6616,7 +6729,7 @@ impl Ga10xGsp {
                 msgq_gmc::QueueError::BusyRetry => ETIMEDOUT,
                 msgq_gmc::QueueError::InvalidParamStruct => E2BIG,
                 msgq_gmc::QueueError::Memory => EFAULT,
-                msgq_gmc::QueueError::RegWrite => ENODEV,
+                msgq_gmc::QueueError::Register(_) => ENODEV,
                 _ => EIO,
             });
         }
@@ -6636,8 +6749,55 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), &mut mem, elem);
+        struct DrainRegs<'a>(PciRegIo<'a>);
+        impl msgq_gmc::Regs for DrainRegs<'_> {
+            fn read(&mut self, reg: u32) -> u32 {
+                msgq_gmc::Regs::read(&mut self.0, reg)
+            }
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                value: u32,
+                before_write: impl FnOnce(),
+            ) -> Result<(), i32> {
+                // Validate the target register offset before running the RX seen-mark callback
+                // so `-EINVAL`/`-ERANGE` returns never stamp `MCTP_MAGIC_SEEN` on an unread
+                // status record. Run `before_write()` before `PciRegIo::write` (outside the
+                // PCI access mutex) so `ShmMem::write_status_u32`'s sleepable DMA context
+                // mutex never nests inside a non-sleeping PCI callback, while still retiring
+                // already-buffered sysmem records when BAR0 is removed or suspend-revoked
+                // (`ENODEV` / `EIO`).
+                // SAFETY: `self.0.0` is the live PCI lease for this GPU session (or null in
+                // host unit tests, which the fixture handles explicitly).
+                let check = unsafe { nv_rs_pci_check_bar0_write32(self.0.0, u64::from(reg)) };
+                if check != 0 {
+                    return Err(check);
+                }
+                before_write();
+                match PciRegIo::write(&self.0, reg, value) {
+                    0 | ENODEV | EIO => Ok(()),
+                    rc => Err(rc),
+                }
+            }
+        }
+        let mut seen_ignores = msgq_gmc::MAX_STALE_STATUS_RECORDS;
+        let r = loop {
+            match msgq_gmc::receive_status_whole(
+                &mut self.mq,
+                &mut DrainRegs(PciRegIo(
+                    self.pci,
+                    self.tearing_down.then_some(&self.teardown_write_failed),
+                )),
+                &mut mem,
+                elem,
+            ) {
+                Ok(msgq_gmc::Received::Stale) if seen_ignores != 0 => seen_ignores -= 1,
+                Ok(msgq_gmc::Received::Stale) => break Err(msgq_gmc::QueueError::InvalidData),
+                result => break result,
+            }
+        };
         match r {
+            Ok(msgq_gmc::Received::Stale) => unreachable!(),
             Ok(msgq_gmc::Received::Record(t)) => {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Record(t))
@@ -6676,7 +6836,10 @@ impl Ga10xGsp {
             }
             Err(e) => {
                 // a failed retirement may leave the head record queued: it counts against the deferred passes
-                if e == msgq_gmc::QueueError::Generic {
+                if matches!(
+                    e,
+                    msgq_gmc::QueueError::Generic | msgq_gmc::QueueError::Register(_)
+                ) {
                     self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
                 }
                 self.error(
@@ -8252,6 +8415,99 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
     });
 }
 
+#[cfg(test)]
+#[test]
+fn pci_reg_io_write_checked_skips_before_write_when_refused() {
+    with_test_gmc_pci(&[], |gsp| {
+        let failed = Cell::new(false);
+        {
+            let _lost = TestDmaRevoked::now();
+            let mut regs = PciRegIo(gsp.pci, Some(&failed));
+            let mut called = false;
+            assert_eq!(
+                msgq_gmc::Regs::write_checked(&mut regs, msgq_gmc::gsp_queue_head(0), 0, || {
+                    called = true;
+                }),
+                Err(EIO)
+            );
+            assert!(!called);
+            assert!(failed.get());
+            let mut mq = msgq_gmc::Msgq::new();
+            let tx = mq.prepare_tx(0x2000, 0x1000, 3, 12).unwrap();
+            assert_eq!(
+                tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0)),
+                Err(EIO)
+            );
+            assert!(!mq.tx_linked());
+        }
+        test_pci_remove(gsp.pci);
+        let mut regs = PciRegIo(gsp.pci, None);
+        let mut called = false;
+        assert_eq!(
+            msgq_gmc::Regs::write_checked(&mut regs, msgq_gmc::gsp_queue_head(0), 0, || {
+                called = true;
+            }),
+            Err(ENODEV)
+        );
+        assert!(!called);
+        let mut mq = msgq_gmc::Msgq::new();
+        let tx = mq.prepare_tx(0x2000, 0x1000, 3, 12).unwrap();
+        assert_eq!(
+            tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0)),
+            Err(ENODEV)
+        );
+        assert!(!mq.tx_linked());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn recv_gmc_skips_up_to_max_stale_records_and_rejects_overflow() {
+    use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC_SEEN, NVDM_TYPE_RM_RPC as RM_RPC, RpcHeader};
+
+    let mut rpc = [0u8; 32].to_vec();
+    RpcHeader::request(function::FREE, 0, 1, 0)
+        .encode(&mut rpc)
+        .unwrap();
+    fw::wr32(&mut rpc, 16, 0).unwrap();
+    let stale_limit = msgq_gmc::MAX_STALE_STATUS_RECORDS as usize;
+
+    // Exactly MAX_STALE_STATUS_RECORDS (16) stale records followed by 1 fresh record succeeds.
+    let mut ok_records: std::vec::Vec<(u8, &[u8])> = std::vec::Vec::with_capacity(stale_limit + 1);
+    for _ in 0..=stale_limit {
+        ok_records.push((RM_RPC, &rpc));
+    }
+    with_test_gmc_pci(&ok_records, |gsp| {
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let mut regs = PciRegIo(gsp.pci, None);
+        for i in 0..stale_limit {
+            let off = gsp.mq.rx_read_buffer(&mut regs, i as u32).unwrap();
+            gsp.shm
+                .wr32(&gsp.dma, stat + u64::from(off), MCTP_MAGIC_SEEN)
+                .unwrap();
+        }
+        assert!(matches!(gsp.recv_gmc(), Ok(GmcRx::Record(RM_RPC))));
+    });
+
+    // MAX_STALE_STATUS_RECORDS + 1 (17) stale records fails closed with EIO (InvalidData).
+    let mut overflow_records: std::vec::Vec<(u8, &[u8])> =
+        std::vec::Vec::with_capacity(stale_limit + 1);
+    for _ in 0..=stale_limit {
+        overflow_records.push((RM_RPC, &rpc));
+    }
+    with_test_gmc_pci(&overflow_records, |gsp| {
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let mut regs = PciRegIo(gsp.pci, None);
+        for i in 0..=stale_limit {
+            let off = gsp.mq.rx_read_buffer(&mut regs, i as u32).unwrap();
+            gsp.shm
+                .wr32(&gsp.dma, stat + u64::from(off), MCTP_MAGIC_SEEN)
+                .unwrap();
+        }
+        assert!(matches!(gsp.recv_gmc(), Err(EIO)));
+    });
+}
+
 /// An RM RPC header (`rpc_message_header_v`) for a 615 status record: `function` at 12, `sequence` at 24.
 #[cfg(test)]
 fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
@@ -8593,6 +8849,7 @@ mod log_ring_tests {
         let mut state = alloc_state().unwrap();
         let gsp = state.get();
         gsp.suspend_gen = 1;
+        gsp.pci = pci;
         // SAFETY: `pci` is the live fixture device made above; only this state uses it for DMA.
         gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 47) }.ok().unwrap();
         gsp.dma_open = true;
@@ -8735,6 +8992,28 @@ mod log_ring_tests {
     }
 
     #[test]
+    fn teardown_rejects_a_shifted_mirror_until_rewind() {
+        let (pci, mut state) = open_ring(false);
+        let gsp = state.get();
+        let rm = if gsp.tu_falcons() { 1 } else { 2 };
+        gsp.log_mirror[rm] = alloc_zeroed(LOG_MIRROR_BYTES);
+        assert!(!gsp.log_mirror[rm].is_null());
+        let mut out = [0; 24];
+        let mut layout = 0;
+        assert_eq!(gsp.log_read_layout(0, &mut out, &mut layout), 24);
+        assert_eq!(&out[..7], b"LOGINIT");
+        assert!(gsp.fini().dma_closed);
+        // SAFETY: the fixture lease stays live until close_ring.
+        let id = unsafe { nv_rs_pci_gpu_id(pci) };
+        let mut current = 0;
+        let n = retained_log_read(id, 24, &mut out, &mut current).unwrap();
+        assert_eq!(n, 24);
+        assert_eq!(check_log_layout(24, &mut layout, current, n), -116);
+        assert_eq!(check_log_layout(0, &mut layout, current, n), 24);
+        close_ring(pci, state);
+    }
+
+    #[test]
     fn teardown_keeps_records_logged_after_the_last_drain() {
         // `fini` frees the rings; a skipped teardown (`release_os` alone) leaves them mapped
         for freed in [true, false] {
@@ -8743,6 +9022,7 @@ mod log_ring_tests {
             log(gsp, 1, 0x11);
             gsp.drain_logs();
             log(gsp, 2, 0x22);
+            assert_eq!(gsp.pci, pci);
             if freed {
                 assert!(gsp.fini().dma_closed);
             } else {
@@ -8754,7 +9034,7 @@ mod log_ring_tests {
             let mut out = [0u8; 48];
             // SAFETY: `pci` is the live device of `open_ring`.
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-            assert_eq!(retained_log_read(gpu_id, 0, &mut out), Some(48));
+            assert_eq!(retained_log_read(gpu_id, 0, &mut out, &mut 0), Some(48));
             let qword = |at: usize| u64::from_le_bytes(out[at..at + 8].try_into().unwrap());
             assert_eq!([qword(16), qword(24), qword(32), qword(40)], [0, 2, 0x11, 0x22]);
             close_ring(pci, state);
@@ -9047,7 +9327,7 @@ mod tests {
 
 #[cfg(test)]
 mod log_mirror_tests {
-    use super::mirror_span;
+    use super::{LogSource, mirror_span};
 
     fn ring(cap: usize, words: &[(u64, u64)]) -> std::vec::Vec<u8> {
         let mut r = std::vec![0u8; 8 + cap * 8];
@@ -9069,7 +9349,7 @@ mod log_mirror_tests {
         // GSP ring of 4 qwords holding absolute indices 6..10; mirror of 7 qwords
         let src = ring(4, &[(6, 0x66), (7, 0x77), (8, 0x88), (9, 0x99)]);
         let mut m = std::vec![0u8; 8 + 7 * 8];
-        mirror_span(&mut m, Some(&src), 6, 10);
+        mirror_span(&mut m, Some(LogSource::Host(&src)), 6, 10);
         for (i, w) in [(6, 0x66), (7, 0x77), (8, 0x88), (9, 0x99)] {
             assert_eq!(word(&m, i), w);
         }
@@ -9093,7 +9373,7 @@ mod log_mirror_tests {
         let words: std::vec::Vec<(u64, u64)> = (70..100).map(|i| (i, 0x1000 + i)).collect();
         let src = ring(30, &words);
         let mut m = std::vec![0xffu8; 8 + 40 * 8];
-        mirror_span(&mut m, Some(&src), 70, 100);
+        mirror_span(&mut m, Some(LogSource::Host(&src)), 70, 100);
         assert_eq!(log_commit_lost(&mut m, 0, 70, 100, 100, 30), 92);
         // 70..92 may have been overwritten in flight (one record); 92..100 survive the poison fill
         assert!((60..92).all(|i| word(&m, i) == super::LOG_LOST_POISON));
@@ -9101,7 +9381,7 @@ mod log_mirror_tests {
         // a gap inside the mirror's window: the gap is poisoned, the copy kept
         let mut m = std::vec![0xffu8; 8 + 200 * 8];
         let src = ring(100, &[(150, 0x150), (199, 0x199)]);
-        mirror_span(&mut m, Some(&src), 100, 200);
+        mirror_span(&mut m, Some(LogSource::Host(&src)), 100, 200);
         assert_eq!(log_commit_lost(&mut m, 90, 100, 200, 200, 100), 32);
         // 90 and 121 are in the lost span; 122 was copied from a never-written source slot (0).
         assert_eq!(
@@ -9118,37 +9398,37 @@ mod log_mirror_tests {
         let new = ring(100, &[(0, 0xb0), (1, 0xb1)]);
         let drained = |lost| {
             let (mut m, mut seen, mut lost, mut last) = (std::vec![0u8; 8 + 50 * 8], 0, lost, 0);
-            drain_log_ring(&mut m, &old, 60, &mut seen, &mut lost, &mut last, || Some(60));
+            drain_log_ring(&mut m, LogSource::Host(&old), 60, &mut seen, &mut lost, &mut last, || Some(60));
             (m, seen, lost, last)
         };
         // seen before the copy
         let (mut m, mut seen, mut lost, mut last) = drained(7);
         assert_eq!((seen, lost), (60, 7));
-        drain_log_ring(&mut m, &new, 2, &mut seen, &mut lost, &mut last, || Some(2));
+        drain_log_ring(&mut m, LogSource::Host(&new), 2, &mut seen, &mut lost, &mut last, || Some(2));
         assert_eq!((seen, lost, m[0], word(&m, 0), word(&m, 9)), (2, 0, 2, 0xb0, 0));
         // seen only after it: the copy went over the mirror's oldest slots, so its `put` is gone too
         for after in [0, 5] {
             let (mut m, mut seen, mut lost, mut last) = drained(7);
-            drain_log_ring(&mut m, &new, 70, &mut seen, &mut lost, &mut last, || Some(after));
+            drain_log_ring(&mut m, LogSource::Host(&new), 70, &mut seen, &mut lost, &mut last, || Some(after));
             assert_eq!((seen, lost, m[..8].iter().all(|b| *b == 0)), (0, 0, true));
-            drain_log_ring(&mut m, &new, 2, &mut seen, &mut lost, &mut last, || Some(2));
+            drain_log_ring(&mut m, LogSource::Host(&new), 2, &mut seen, &mut lost, &mut last, || Some(2));
             assert_eq!((seen, lost, m[0], word(&m, 0), word(&m, 1)), (2, 0, 2, 0xb0, 0xb1));
         }
         // the new log is already past the old position
         let (mut m, mut seen, mut lost, mut last) = drained(7);
         let new = ring(100, &[(0, 0xb0), (59, 0xb9), (69, 0xba)]);
-        drain_log_ring(&mut m, &new, 70, &mut seen, &mut lost, &mut last, || Some(70));
+        drain_log_ring(&mut m, LogSource::Host(&new), 70, &mut seen, &mut lost, &mut last, || Some(70));
         assert_eq!((seen, lost, m[0]), (0, 0, 0));
-        drain_log_ring(&mut m, &new, 70, &mut seen, &mut lost, &mut last, || Some(70));
+        drain_log_ring(&mut m, LogSource::Host(&new), 70, &mut seen, &mut lost, &mut last, || Some(70));
         assert_eq!((seen, lost, m[0], word(&m, 59), word(&m, 69)), (70, 0, 70, 0xb9, 0xba));
         // the same slot that GSP-RM may have lapped with a record in flight is no boot
         let (mut m, mut seen, mut lost, mut last) = drained(0);
         let lapped = ring(100, &[(59, 0xc9), (139, 0xca)]);
-        drain_log_ring(&mut m, &lapped, 140, &mut seen, &mut lost, &mut last, || Some(140));
+        drain_log_ring(&mut m, LogSource::Host(&lapped), 140, &mut seen, &mut lost, &mut last, || Some(140));
         assert_eq!((seen, lost, word(&m, 139)), (140, 2, 0xca));
         // not known: only the new qwords are lost, the older ones stay
         let (mut m, mut seen, mut lost, mut last) = drained(7);
-        drain_log_ring(&mut m, &old, 70, &mut seen, &mut lost, &mut last, || None);
+        drain_log_ring(&mut m, LogSource::Host(&old), 70, &mut seen, &mut lost, &mut last, || None);
         assert_eq!((seen, lost, m[0], word(&m, 59)), (70, 17, 70, 0xa9));
         assert!((60..70).all(|i| word(&m, i) == super::LOG_LOST_POISON));
         // that marked the last qword drained as well: a boot past it is still seen

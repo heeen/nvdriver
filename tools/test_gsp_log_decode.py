@@ -28,6 +28,10 @@ class LibOS2Split(unittest.TestCase):
         self.assertEqual(g.records(ring(16, [SITE, 1_000])), [(1_000, 0, SITE, [])])
         self.assertEqual(len(g.records(ring(16, [7, SITE, 1_000, SITE + 8, 2_000]))), 2)
 
+    def test_argument_pair_between_real_timestamps_is_ambiguous(self):
+        recs = g.records(ring(16, [SITE, 100, SITE + 8, 150, SITE + 16, 200]))
+        self.assertEqual([(ts, task) for ts, task, _, _ in recs], [(100, 0), (150, 0xFF), (200, 0xFF)])
+
     def test_lost_qwords_leave_the_start_unknown(self):
         self.assertEqual(g.records(ring(16, [SITE, 1_000]), lost=4), [])
 
@@ -154,6 +158,20 @@ class CaptureAcrossTeardown(unittest.TestCase):
         body = {name: b for name, b, _ in g.rings(got)}
         self.assertEqual(body["LOGINIT"], init)
         self.assertEqual([r[0] for r in g.records(body["LOGRM"])], [30])  # 20 lacks its predecessor
+
+    def test_partial_verification_checks_complete_init_without_firmware(self):
+        rm = (b"LOGRM", ring(8, [SITE, 20]))
+        first, second = (self.stream((b"LOGINIT", ring(8, [arg, SITE, 10])), rm) for arg in (7, 8))
+        stream = unittest.mock.MagicMock()
+        stream.__enter__.return_value = stream
+        stream.read.side_effect = [first, b"", second[:-len(self.stream(rm))], OSError(19, "gone")]
+        out = io.StringIO()
+        with unittest.mock.patch.object(g, "open", return_value=stream, create=True), \
+                unittest.mock.patch.object(sys, "argv", ["gsp_log_decode.py", "gsp_logs"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            g.main()
+        self.assertIn("== LOGINIT: 0 records, 1 qwords lost", out.getvalue())
+        self.assertIn("== LOGRM: 1 records", out.getvalue())
 
     def test_marked_slots_are_counted_as_lost(self):
         old = [g.LOG_LOST_POISON, SITE, 1, SITE, 2]
