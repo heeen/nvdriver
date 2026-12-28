@@ -540,7 +540,7 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
             )
             compile_res = subprocess.run(
                 [*cc_cmd(), "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(bin_path)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(
@@ -548,7 +548,7 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
                 0,
                 f"compile failed:\nSTDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
             )
-            run_res = subprocess.run([str(bin_path)], capture_output=True, text=True)
+            run_res = subprocess.run([str(bin_path)], check=False, capture_output=True, text=True)
             self.assertEqual(
                 run_res.returncode,
                 0,
