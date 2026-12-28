@@ -153,6 +153,11 @@ class BootdumpDiffTest(unittest.TestCase):
         # a pad that is not zero is not padding
         dump = bootdump_diff.parse_dump(blob_lines("P", "GSPARGS", gspargs(1) + b"\0" * 7 + b"\x01", 1.0), "P")
         self.assertEqual(len(bootdump_diff.without_line_padding(dump.blob("GSPARGS"), 200)), 208)
+        ours[-1] = blob_lines("NVRS-OURDUMP", "GSPARGS", gspargs(0xcc000) + b"\0" * 7 + b"\x01", 10.1)[-1]
+        self.ours.write_text("\n".join(ours) + "\n")
+        out = self.run_tool(str(self.stock), str(self.ours)).stdout
+        self.assertIn("ours: 208 bytes reassembled (expected 200)", out)
+        self.assertIn("2 addr differences (expected), 1 DIFF", out)
 
     def test_layout_comes_from_the_release_facts(self):
         wpr, wpr_size = bootdump_diff.wprmeta_table(bootdump_diff.load_facts("620.73.04"))
