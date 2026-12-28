@@ -3438,7 +3438,8 @@ impl Ga10xGsp {
         self.flush_async_with(false);
     }
 
-    /// [`Self::flush_async`]; with `no_wait` each send takes only the command-queue room there is now.
+    /// [`Self::flush_async`]; with `no_wait` each send takes only the command-queue room there is now. An ack never takes
+    /// the last free page: if GSP-RM has stopped reading, the unload request needs it.
     fn flush_async_with(&mut self, no_wait: bool) {
         if !self.ecc_ack_owed() {
             return;
@@ -3448,7 +3449,8 @@ impl Ga10xGsp {
             return;
         };
         while self.ecc_ack_owed() {
-            let Err((e, published)) = self.send_async(f, &[], no_wait) else {
+            let sent = if self.cmdq_has_spare(no_wait) { self.send_async(f, &[]) } else { Err((ETIMEDOUT, false)) };
+            let Err((e, published)) = sent else {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
                 self.ecc_ack_failed = false;
@@ -3509,6 +3511,19 @@ impl Ga10xGsp {
         }
     }
 
+    /// Whether the command queue has a free page beyond the one a request takes, waited for up to 1 s without `no_wait`.
+    /// True as well when nothing can be sent any more: the send then says why.
+    fn cmdq_has_spare(&mut self, no_wait: bool) -> bool {
+        let end = now_ns() + 1_000_000_000;
+        while self.cmdq_free() < 2 && !self.lost() {
+            if no_wait || now_ns() > end {
+                return false;
+            }
+            sleep_us(10);
+        }
+        true
+    }
+
     /// Whether an `ECC_NOTIFIER_WRITE_ACK` is owed and can be sent now ([`Self::flush_async`]).
     pub(crate) fn ecc_ack_owed(&self) -> bool {
         self.ecc_acks_owed != 0 && !self.rpc_refused()
@@ -3519,7 +3534,7 @@ impl Ga10xGsp {
     /// did not reach the queue. On the 580 framing that is every failure: [`Self::push`] publishes the element with the
     /// command queue's write pointer, its last step that can fail.
     #[inline(never)]
-    fn send_async(&mut self, function: u32, tx: &[u8], no_wait: bool) -> Result<(), (i32, bool)> {
+    fn send_async(&mut self, function: u32, tx: &[u8]) -> Result<(), (i32, bool)> {
         if self.rpc_refused() {
             return Err((ENODEV, false));
         }
@@ -3527,9 +3542,9 @@ impl Ga10xGsp {
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         if self.gmc {
             let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
-            self.push_gmc_record(function, tx, seq, max, None, no_wait)?;
+            self.push_gmc_record(function, tx, seq, max, None, true)?;
         } else {
-            self.push_with(function, tx, seq, no_wait).map_err(|e| (e, false))?;
+            self.push_with(function, tx, seq, true).map_err(|e| (e, false))?;
         }
         self.mark_stale(function, seq);
         Ok(())
@@ -7552,6 +7567,30 @@ fn an_ack_that_waited_for_room_in_vain_counts_as_a_timeout() {
 
 #[cfg(test)]
 #[test]
+fn an_owed_ack_leaves_the_last_free_page_to_the_unload_request() {
+    // two free pages: an RPC that GSP-RM never reads takes one, the unload request the other
+    with_test_transport_inner(true, 0, 2, true, |gsp| {
+        let unanswered = gsp.push(function::GSP_RM_CONTROL, &[0; 8], 0);
+        assert_eq!((unanswered, gsp.cmdq_free()), (Ok(()), 1));
+        gsp.ecc_acks_owed = 1;
+        gsp.flush_async_with(true);
+        gsp.flush_async();
+        assert_eq!((gsp.cmdq_free(), gsp.ecc_acks_owed), (1, 1));
+        assert_eq!(gsp.push(function::UNLOADING_GUEST_DRIVER, &[0; 8], 1), Ok(()));
+    });
+    // a driver profile's queue
+    with_test_gmc_pci(&[], |gsp| {
+        let mut regs = PciRegIo(gsp.pci, None);
+        let entries = gsp.mq.tx_free_space(&mut regs);
+        assert_eq!(gsp.mq.tx_submit(&mut regs, entries - 1), 0);
+        gsp.ecc_acks_owed = 1;
+        gsp.flush_async_with(true);
+        assert_eq!((gsp.cmdq_free(), gsp.ecc_acks_owed), (1, 1));
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn rpc_wait_reads_its_reply_when_the_full_ring_has_no_overflow_slot() {
     let post = test_post_event_payload(2, 0x100);
     // GSP-RM answers the request sent with sequence 0, then posts an event
@@ -7801,7 +7840,7 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
             assert_eq!(gsp.rpc_timeouts, 0);
             assert_eq!(gsp.rpc(function::FREE, &[0; 16], &mut []), Err(ENODEV));
             assert_eq!(gsp.rpc_inplace_staged(function::FREE, &mut [0; 16], 16), Err((ENODEV, false)));
-            assert_eq!(gsp.send_async(function::FREE, &[0; 16], false), Err((ENODEV, false)));
+            assert_eq!(gsp.send_async(function::FREE, &[0; 16]), Err((ENODEV, false)));
             gsp.ecc_acks_owed = 1;
             assert!(!gsp.ecc_ack_owed());
             // what the boot queues before GSP-RM runs, and the next record of a large request
