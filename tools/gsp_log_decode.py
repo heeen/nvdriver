@@ -14,8 +14,9 @@ TU10x) writes the bare metadata VA and keeps the argument count in the stripped 
 (`gsp_log_*.bin`, not shipped). For that format the walk finds the previous record's
 (metadata VA, timestamp) pair: timestamps are monotonic ns and metadata VAs lie in the image's logging
 range. Two arguments can look like such a pair. The newest plausible predecessor wins, but
-competing boundaries, including the known start, mark affected records with ?. A call site has a fixed count, so
-each site takes its most frequent count.
+competing boundaries mark the affected records with ?. A call site has a fixed count, so each site takes its most
+frequent count, and a count seen more than once settles an ambiguous record: short records in a row are always
+ambiguous on their own.
 
 Without `gsp_log_*.bin` a record prints as its call site and raw arguments; `--sites` groups them.
 
@@ -242,8 +243,8 @@ def _whole_packed_records(q, q_again, end, floor, bad):
 
 def _unpacked_len(q, cur, floor, ts, start=None):
     """Return the chosen and widest plausible record lengths. The newest predecessor wins,
-    but a longer split can absorb apparent records as arguments. The known start is also
-    a candidate. The chosen length is None at an overwritten edge without a predecessor."""
+    but a longer split can absorb apparent records as arguments. The known start counts
+    only without another predecessor. The chosen length is None at an overwritten edge without a predecessor."""
     found, newest, widest = None, 0, 0
     for n in range(2, RECORD_MAX_QWORDS + 1):
         end = cur - n
@@ -254,7 +255,7 @@ def _unpacked_len(q, cur, floor, ts, start=None):
             if pts > newest:
                 found, newest = n, pts
         if end == start:
-            return found or n, n
+            return found or n, widest or n
         if end - 2 < floor:
             if start is not None and end > start:
                 continue  # no room for a pair, but the known start is further down
@@ -266,11 +267,11 @@ def _unpacked_len(q, cur, floor, ts, start=None):
 
 
 def _vote(recs):
-    """Re-split nothing; only flag records whose argument count disagrees with their site's usual one."""
-    usual = {}
-    for site, counts in _counts(recs).items():
-        usual[site] = counts.most_common(1)[0][0]
-    return [(ts, task if len(args) == usual[site] else 0xFF, site, args) for ts, task, site, args in recs]
+    """Re-split nothing; flag records whose argument count disagrees with their site's usual one, and clear the flag of
+    an ambiguous record whose count is the usual one and was seen more than once."""
+    usual = {site: counts.most_common(1)[0] for site, counts in _counts(recs).items()}
+    return [(ts, 0xFF if len(args) != usual[site][0] else 0 if usual[site][1] > 1 else task, site, args)
+            for ts, task, site, args in recs]
 
 
 def _counts(recs):

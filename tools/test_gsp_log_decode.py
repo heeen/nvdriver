@@ -32,6 +32,10 @@ class LibOS2Split(unittest.TestCase):
         recs = g.records(ring(16, [SITE, 100, SITE + 8, 150, SITE + 16, 200]))
         self.assertEqual([(ts, task) for ts, task, _, _ in recs], [(100, 0), (150, 0xFF), (200, 0xFF)])
 
+    def test_a_repeated_argument_count_settles_an_ambiguous_record(self):
+        recs = g.records(ring(32, [q for ts in range(100, 600, 100) for q in (SITE, ts)] + [SITE + 8, 600]))
+        self.assertEqual([task for _, task, _, _ in recs], [0] * 5 + [0xFF])
+
     def test_lost_qwords_leave_the_start_unknown(self):
         self.assertEqual(g.records(ring(16, [SITE, 1_000]), lost=4), [])
 

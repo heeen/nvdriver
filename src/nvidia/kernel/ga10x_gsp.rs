@@ -9432,7 +9432,7 @@ mod log_mirror_tests {
         assert_eq!((seen, lost, m[0], word(&m, 59)), (70, 17, 70, 0xa9));
         assert!((60..70).all(|i| word(&m, i) == super::LOG_LOST_POISON));
         // that marked the last qword drained as well: a boot past it is still seen
-        drain_log_ring(&mut m, &new, 75, &mut seen, &mut lost, &mut last, || Some(75));
+        drain_log_ring(&mut m, LogSource::Host(&new), 75, &mut seen, &mut lost, &mut last, || Some(75));
         assert_eq!((seen, lost, m[0]), (0, 0, 0));
     }
 
