@@ -41,7 +41,7 @@ class C9CoreDefaults(unittest.TestCase):
 
     def test_only_system_memory_address_zero_is_refused(self):
         body = self.src[self.src.index("static int kms_hw_commit_head("):]
-        check = re.search(r"window_channel_class >= 0xc97eU &&\s*!scanout_vid && commit->primary_dma_addr == 0ULL\)"
+        check = re.search(r"window_channel_class >= 0xc97eU &&\s*!scanout_vid && .*?primary_dma_mapped.*?primary_dma_addr.*?!scanout_addr\)\)"
                           r"\s*return -EINVAL;", body)
         self.assertIsNotNone(check)
         self.assertLess(check.end(), body.index("nvdisp_pb_push1("))

@@ -2126,7 +2126,15 @@ int main(void) {
             mock_nv_dev.caps.window_channel_class = 0xc97eU;
             assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL); /* a dumb buffer: no address at all */
             gem.fbdev_sgt = &sgt;
-            assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL); /* the offset alone is no address */
+            assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0); /* mapped at zero, nonzero offset */
+            gem.kind = NV_RS_GEM_DMABUF;
+            gem.import_sgt = &sgt;
+            assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+            fb.base.offsets[0] = 0;
+            assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+            fb.base.offsets[0] = 0x1000U;
+            gem.kind = NV_RS_GEM_NVKMS;
+            gem.import_sgt = NULL;
             sg.dma = 0x100000U;
             assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0); /* the console */
             gem.fbdev_sgt = NULL;
@@ -2321,7 +2329,6 @@ def detach_head_core(source, detach_window=DETACH_WINDOW_STUB):
         "static u32 latch_waits;",
         "static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit) {",
         "    assert(limit != 0UL); dev->core_put += 56U; latch_waits++; return mock_latch_ok; }",
-        extract_function(source, "static void ca_independent_core_update("),
         extract_function(source, "static bool ca_firmware_head("),
         extract_function(source, "static inline bool nvdisp_core_is_c9_plus("),
         extract_function(source, "static inline u32 nvdisp_head_base("),
@@ -2940,8 +2947,9 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
          &pos->member != (head); \\
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
-struct nv_rs_kms_memory {{ int dummy; }};
+#define NVDISP_LUT_SLOTS 13
+struct nv_rs_kms_memory {{ void *kmap_addr; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; struct nv_rs_kms_memory mem; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
@@ -3054,6 +3062,10 @@ static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{
     (void)d; (void)f; (void)h; (void)a;
+}}
+static void vunmap(void *p) {{ (void)p; }}
+static void kms_retain_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+    list_add_tail(&e->link, &d->retained_mem_list);
 }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
     (void)d; (void)e;
@@ -3683,7 +3695,10 @@ static bool mock_teardown_return = true;
     pthread_mutex_unlock(&(wq)->m); \\
 }} while (0)
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+#define NVDISP_LUT_SLOTS 13
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+struct nv_rs_kms_memory {{ void *kmap_addr; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; struct nv_rs_kms_memory mem; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
@@ -3700,7 +3715,6 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_mem_list;
 }};
-struct nv_rs_kms_memory {{ int dummy; }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
     u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class;
@@ -3825,6 +3839,10 @@ static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
 static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
+static void vunmap(void *p) {{ (void)p; }}
+static void kms_retain_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+    list_add_tail(&e->link, &d->retained_mem_list);
+}}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     if (probe_channels) {{
@@ -4478,7 +4496,7 @@ struct nv_rs_kms_head_state {{
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings mode, hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
-    u8 lut_slot, lut_next;
+    u8 lut_slot, lut_next, lut_used;
     bool lut_pending, olut_dirty, csc_custom;
 }};
 struct nv_rs_kms_device {{
@@ -4509,7 +4527,7 @@ struct nv_rs_kms_head_commit {{
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
-    u8 color_changed;
+    u8 color_changed, primary_dma_mapped;
     const void *degamma, *ctm, *gamma;
 }};
 
@@ -4778,6 +4796,7 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static u32 nvdisp_cursor_size_code(")}
 {extract_function(source, "static void kms_hw_push_cursor_core(")}
 {extract_function(source, "static bool kms_rearm_head_vblank_irq(")}
+{extract_function(source, "static void kms_publish_head_lut(")}
 {commit_fn}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
@@ -5422,7 +5441,12 @@ int main(void) {{
             mock_core_win_mask = 0xffU;
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EINVAL && mock_core_win_mask == 0xffU);
         }}
+        c.primary_dma_mapped = 1U;
+        c.primary_mem = NULL;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
         c.fb_offset = 0U;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EINVAL);
+        c.primary_dma_mapped = 0U;
 
         /* Without the default LUT a C57E+ window is bypassed and the GPU refuses a core update with a cursor:
          * the interlocked window would wait for good, so the cursor stays off. */
@@ -6033,6 +6057,7 @@ int main(void) {{
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
         client_abi = extract_function(src, "static u32 nv_rs_kms_client_abi(")
         next_event = extract_function(src, "static long nv_rs_modeset_get_next_event(")
+        poll = extract_function(src, "static __poll_t nv_rs_modeset_poll(")
         declare_interest = extract_function(src, "static long nv_rs_modeset_declare_event_interest(")
         since_615 = extract_function(src, "static bool nv_rs_kms_client_since_615(")
         cmd_since_615 = extract_function(src, "static bool nv_rs_kms_cmd_since_615(")
@@ -6044,6 +6069,7 @@ int main(void) {{
             "nv_rs_modeset_declare_event_interest",
         })
         other_cmds = "\n".join(f"#define {name}(...) (-EOPNOTSUPP)" for name in others)
+        dpy_change = extract_block(src, "struct nv_rs_kms_dpy_change {", "\n};")
         event_item = extract_block(src, "struct nv_rs_kms_event_item {", "\n};")
         alloc_abi = "\n".join(
             line for line in src.splitlines()
@@ -6053,6 +6079,7 @@ int main(void) {{
                 "#define NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS ",
                 "#define NV_RS_KMS_CLIENT_",
                 "#define NV_RS_KMS_GET_NEXT_EVENT_",
+                "#define NV_RS_KMS_EVENT_QUEUE_CAP ",
                 "#define NV_RS_KMS_CMD_",
                 "#define NV_RS_KMS_SIMPLE_8B_SIZE ",
                 "#define NV_RS_FD_ROLE_",
@@ -6118,11 +6145,11 @@ struct nv_rs_kms_device_slot {{
     bool in_use; bool has_ownership; bool conns_valid;
     u32 handle; u32 rm_device_id; u32 gpu_id; u32 mig_device;
     u32 num_disps; u32 num_heads; u32 num_conns;
-    bool handle_returned; u32 num_early; u32 early_dpy_mask[7];
+    bool handle_returned; u32 num_early; u32 early_dpy_mask[NV_RS_KMS_EVENT_QUEUE_CAP - 1U];
     struct nv_rs_kms_device *kms_dev;
     struct nv_rs_kms_connector_info conns[NV_RS_KMS_MAX_CONNECTORS];
 }};
-#define NV_RS_KMS_EVENT_QUEUE_CAP 8U
+{dpy_change}
 {event_item}
 typedef struct {{ int v; }} atomic_t;
 #define ATOMIC_INIT(n) {{ (n) }}
@@ -6142,7 +6169,8 @@ struct nv_rs_modeset_file {{
     struct nv_rs_modeset_file *open_link;
     int event_wq;
     u32 event_interest_mask, ev_head, ev_tail;
-    struct nv_rs_kms_event_item events[NV_RS_KMS_EVENT_QUEUE_CAP];
+    bool unicast_event_pending;
+    struct nv_rs_kms_dpy_change events[NV_RS_KMS_EVENT_QUEUE_CAP];
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 }};
 static struct nv_rs_modeset_file *nv_rs_modeset_open_files;
@@ -6324,6 +6352,31 @@ static long kms_ioctl(struct nv_rs_modeset_file *f, u32 cmd, void *params, u32 s
     return nv_rs_modeset_ioctl(&file, NV_RS_KMS_IOCTL_IOWR, (unsigned long)(uintptr_t)&p);
 }}
 
+typedef unsigned __poll_t;
+typedef int poll_table;
+#define EPOLLERR 8U
+#define EPOLLIN 1U
+#define EPOLLRDNORM 64U
+#define poll_wait(file, wq, wait) ((void)(wait))
+{poll}
+
+static void expect_event(struct nv_rs_modeset_file *f, u32 handle, u32 id) {{
+    struct file file = {{ .private_data = f }};
+    u32 cmd = f->abi == NV_RS_KMS_CLIENT_580 ? 32U : 31U;
+    u32 ev[12], expected[12] = {{ 0xaaaaaaaaU, 0xaaaaaaaaU }};
+
+    if (handle) {{
+        expected[2] = 1U; /* valid */
+        expected[6] = handle; /* event union at params +24 */
+        expected[7] = f->abi == NV_RS_KMS_CLIENT_620 ? id : 1U;
+        expected[8] = f->abi == NV_RS_KMS_CLIENT_620 ? 0U : id;
+    }}
+    assert(nv_rs_modeset_poll(&file, NULL) == (handle ? EPOLLIN | EPOLLRDNORM : 0U));
+    memset(ev, 0xaa, sizeof(ev));
+    assert(kms_ioctl(f, cmd, ev, sizeof(ev)) == 0);
+    assert(memcmp(ev, expected, sizeof(ev)) == 0);
+}}
+
 static struct nv_rs_modeset_file *race_file;
 static const char *race_version;
 static bool race_copy_fails;
@@ -6343,8 +6396,8 @@ static void race_free_and_alloc(void) {{
     fail_copy_to_user = outer;
 }}
 /* What happens to the displays of the device's GPU while an ALLOC_DEVICE copies its reply: a plug of display 4, the
- * unplug of it, whose mask is empty, and a plug of display 8. */
-static const u32 early_masks[] = {{ 4U, 0U, 8U }};
+ * unplug of it, whose mask is empty, and coalesced plugs of displays 1 and 8. */
+static const u32 early_masks[] = {{ 4U, 0U, 9U }};
 static u32 num_changes;
 static void changes_during_reply(void) {{
     for (u32 i = 0; i < num_changes; i++)
@@ -6532,14 +6585,28 @@ int main(void) {{
             assert(kms_ioctl(&f, next, ev, sizeof(ev)) == 0);
             assert(ev[8] == 1U && memcmp(ev + 16, releases[r].event, 32) == 0);
             assert(f.ev_head == f.ev_tail);
-            assert(kms_ioctl(&f, next, ev, sizeof(ev)) == 0 && ev[8] == 0U);
+            expect_event(&f, 0U, 0U);
+
+            /* A partially read mask still owns its slot. Fill the ring and try one more
+             * plug after the first read. Only that last plug should be dropped. */
+            nv_rs_modeset_broadcast_hotplug_event(0x10U, 0xffffffffU);
+            for (u32 i = 0; i < NV_RS_KMS_EVENT_QUEUE_CAP - 2U; i++)
+                nv_rs_modeset_broadcast_hotplug_event(0x10U, 0U);
+            expect_event(&f, 1U, 1U);
+            nv_rs_modeset_broadcast_hotplug_event(0x10U, 4U);
+            for (u32 i = 1; i < 32U; i++)
+                expect_event(&f, 1U, 1U << i);
+            for (u32 i = 0; i < NV_RS_KMS_EVENT_QUEUE_CAP - 2U; i++)
+                expect_event(&f, 1U, 0U);
+            expect_event(&f, 0U, 0U);
         }}
 
         /* Every change before the reply has reached the client is queued with the reply, in order, and none when the
          * reply fails: no event names a handle that the client never got. Past the queue's end they are dropped, as
          * later ones are. */
         for (r = 0; r < 8U; r++) {{
-            static const u32 changes[] = {{ 1U, 2U, 3U, 9U }};
+            static const u32 changes[] = {{ 1U, 2U, 3U, NV_RS_KMS_EVENT_QUEUE_CAP + 1U }};
+            const u32 capacity = NV_RS_KMS_EVENT_QUEUE_CAP - 1U;
             bool fails = r & 1U;
             u32 queued, i;
 
@@ -6549,14 +6616,21 @@ int main(void) {{
             memset(buf, 0, sizeof(buf));
             strcpy(req->version_string, "620.73.04");
             num_changes = changes[r / 2U];
-            queued = fails ? 0U : num_changes < 7U ? num_changes : 7U;
+            queued = fails ? 0U : num_changes < capacity ? num_changes : capacity;
             during_copy_to_user = changes_during_reply;
             fail_copy_to_user = fails;
             assert(nv_rs_modeset_alloc_device(&f, &p) == (fails ? -EFAULT : 0));
             fail_copy_to_user = 0;
             assert(f.ev_tail == queued);
-            for (i = 0; i < queued; i++)
-                assert(f.events[i].device_handle == 1U && f.events[i].dpy_id == early_masks[i % 3U]);
+            for (i = 0; i < queued; i++) {{
+                if (i % 3U == 2U) {{
+                    expect_event(&f, 1U, 1U);
+                    expect_event(&f, 1U, 8U);
+                }} else {{
+                    expect_event(&f, 1U, early_masks[i % 3U]);
+                }}
+            }}
+            expect_event(&f, 0U, 0U);
         }}
     }}
 
@@ -7396,7 +7470,7 @@ struct nv_rs_kms_head_state {{
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
-    u8 head, lut_slot, lut_next;
+    u8 head, lut_slot, lut_next, lut_used;
     bool lut_pending, olut_dirty, csc_custom;
 }};
 struct nv_rs_kms_device {{
@@ -7419,7 +7493,8 @@ struct nv_rs_kms_head_commit {{
     u32 src_x, src_y, src_w, src_h;
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr;
-    u8 tearing, color_changed;
+    u8 tearing, color_changed, primary_dma_mapped;
+    const void *degamma, *gamma;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -7613,9 +7688,9 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static bool ca_use_rgb8(")}
 {extract_function(source, "static int ca_secondary_tile(")}
 {extract_block(source, "struct ca_boot_state {", "};")}
-{extract_function(source, "static void ca_independent_core_update(")}
 {extract_function(source, "static void ca_restore_boot(")}
 {extract_function(source, "static bool kms_rearm_head_vblank_irq(")}
+{extract_function(source, "static void kms_publish_head_lut(")}
 {commit_fn}
 {find_disp_head_fn}
 {auth_fn}

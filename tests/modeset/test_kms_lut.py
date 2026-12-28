@@ -166,17 +166,20 @@ struct drm_color_ctm { u64 matrix[9]; };
 enum kms_lut_family { KMS_LUT_C37, KMS_LUT_C57, KMS_LUT_C97 };
 struct nv_rs_kms_head_state {
     u32 head;
-    u8 lut_slot, lut_next;
+    u8 lut_slot, lut_next, lut_used;
     bool lut_pending, ilut_custom, olut_custom, olut_dirty, csc_custom;
     s32 csc[12];
 };
 struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; };
 struct nv_rs_kms_device {
-    struct list_head link, mem_list;
-    u32 gpu_id, refcount;
+    struct list_head link, mem_list, retained_mem_list;
+    u32 gpu_id, refcount, h_client;
     u64 bar1_revoke_epoch;
     struct nv_rs_kms_memory *lut_mem[NVDISP_LUT_SLOTS];
-    bool color_ready;
+    bool color_ready, notify_ready, win_ready[4];
+    struct nv_rs_kms_head_state heads[4];
+    void *disp_bar0;
+    u32 core_put, win_put[4];
 };
 static LIST_HEAD(nv_rs_kms_devices);
 static struct mutex nv_rs_kms_lock = { PTHREAD_MUTEX_INITIALIZER };
@@ -187,7 +190,7 @@ static u8 vram[NVDISP_LUT_SLOTS][NVDISP_LUT_SIZE];
 static u32 slots;
 static u64 next_cookie = 1, window[4096]; /* cookie -> vram_offset + 1 while the window is live */
 static int windows, io_maps, vmaps, map_calls, map_rc;
-static bool bar1_live = true, ioremap_fails, retired = true;
+static bool bar1_live = true, ioremap_fails, channels_idle = true;
 static void (*in_map)(void), (*in_store)(void);
 
 static void hook(void (**h)(void)) { void (*f)(void) = *h; *h = NULL; if (f) f(); }
@@ -240,14 +243,26 @@ static void *vmap(struct page **pages, u32 n, int f, int prot) {
     (void)n; (void)f; (void)prot; vmaps++; return pages;
 }
 static void writeq(u64 v, void *p) { assert(io_maps == 1); hook(&in_store); *(u64 *)p = v; }
-static enum kms_lut_family kms_lut_family(const struct nv_rs_kms_device *d) { (void)d; return KMS_LUT_C57; }
-static bool kms_head_lut_retired(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; return retired; }
+static enum kms_lut_family family = KMS_LUT_C57;
+static enum kms_lut_family kms_lut_family(const struct nv_rs_kms_device *d) { (void)d; return family; }
+#define BIT(i) (1U << (i))
+#define NV_UDISP_CHANNEL_STRIDE 4096U
+#define jiffies 0UL
+#define msecs_to_jiffies(ms) (ms)
+static u32 bar0[0x12000 / 4];
+static u32 *const armed_lut = &bar0[(0x10000 + NV_UDISP_CHANNEL_STRIDE + NVDISP_WIN_ARMED) / 4];
+static u32 readl(void *p) { return *(u32 *)p; }
+static bool nvdisp_pb_wait_idle(void *p, u32 put) { (void)p; (void)put; return channels_idle; }
+static bool core_latched;
+static bool kms_core_update_sync(struct nv_rs_kms_device *d, unsigned long limit) {
+    (void)d; (void)limit; return core_latched;
+}
 static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev, u64 size, int a, int b, u32 c) {
     struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
     (void)a; (void)b; (void)c;
     mutex_init(&e->mem.bar1_lock); mutex_init(&e->mem.bar1_revoke_lock);
     INIT_LIST_HEAD(&e->mem.bar1_revokers);
-    e->mem.size = size; e->mem.refcount = 1; e->mem.rm_ctxdma_handle = 1;
+    e->mem.size = size; e->mem.refcount = 1; e->mem.rm_ctxdma_handle = slots + 1;
     e->mem.is_vidmem = backing != SYSMEM;
     e->mem.vram_offset = slots * NVDISP_LUT_SIZE;
     if (backing == SYSMEM) e->mem.pages = (struct page **)vram[slots];
@@ -260,13 +275,25 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev, u
 }
 static void kms_free_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) { (void)d; m->refcount--; }
 static void kms_close_device(struct nv_rs_kms_device *d) { d->refcount--; }
+#define list_for_each_entry_safe(pos, tmp, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member), \
+         tmp = container_of(pos->member.next, __typeof__(*pos), member); &pos->member != (head); \
+         pos = tmp, tmp = container_of(tmp->member.next, __typeof__(*tmp), member))
+static void list_del(struct list_head *n) { n->prev->next = n->next; n->next->prev = n->prev; }
+static void vunmap(void *p) { assert(p); vmaps--; }
+static void kms_retain_mem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {
+    list_add_tail(&e->link, &d->retained_mem_list);
+}
+static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {
+    (void)d; (void)e; abort();
+}
 """
 
 LUT_MAIN = r"""
 static struct nv_rs_kms_device dev;
 static struct drm_color_lut ramp[NV_RS_KMS_LUT_SIZE];
 static u32 ramp_len = NV_RS_KMS_LUT_SIZE;
-static bool revoked, interlock = true;
+static bool revoked, interlock = true, latch = true;
 static pthread_t thread;
 
 static void open_dev(int how) {
@@ -274,6 +301,7 @@ static void open_dev(int how) {
     memset(&dev, 0, sizeof(dev)); memset(vram, 0, sizeof(vram));
     INIT_LIST_HEAD(&nv_rs_kms_devices); INIT_LIST_HEAD(&dev.mem_list);
     dev.gpu_id = 7; dev.refcount = 1;
+    dev.disp_bar0 = bar0; dev.win_ready[1] = true;
     list_add_tail(&dev.link, &nv_rs_kms_devices);
     kms_alloc_luts(&dev);
     assert(dev.color_ready && slots == NVDISP_LUT_SLOTS && windows == 0 && io_maps == 0);
@@ -310,9 +338,9 @@ static int gamma_commit(struct nv_rs_kms_head_state *hs, u16 level) {
         return rc;
     }
     assert(hs->lut_pending && hs->olut_custom);
-    hs->lut_slot = kms_head_program_lut_slot(hs);
-    hs->lut_next = (hs->lut_next + 1U) % 3U;
-    hs->lut_pending = false;
+    kms_publish_head_lut(hs);
+    if (latch)
+        armed_lut[NVDISP_WIN_SET_CONTEXT_DMA_ILUT / 4] = dev.lut_mem[hs->lut_slot]->rm_ctxdma_handle;
     assert(*(u16 *)&vram[hs->lut_slot][NVDISP_LUT_OUTPUT_OFF + 4 * 8] == level);
     return 0;
 }
@@ -364,7 +392,7 @@ int main(void) {
     map_rc = -ENOMEM; assert(gamma_commit(&hs, 300) == -ENOMEM); map_rc = 0;
     ioremap_fails = true; assert(gamma_commit(&hs, 300) == -EIO); ioremap_fails = false;
     calls = map_calls;
-    retired = false; assert(gamma_commit(&hs, 300) == -EBUSY && map_calls == calls); retired = true;
+    channels_idle = false; assert(gamma_commit(&hs, 300) == -EBUSY && map_calls == calls); channels_idle = true;
     assert(warnings == 3 && hs.lut_slot == 5);
     /* no flip to carry the ILUT and CSC: nothing changes, and that is not worth a warning */
     interlock = false; assert(gamma_commit(&hs, 300) == -EAGAIN && map_calls == calls); interlock = true;
@@ -385,6 +413,37 @@ int main(void) {
         assert(gamma_commit(&hs, 400) == 0 && gamma_commit(&hs, 500) == 0 && hs.lut_slot == 5);
     }
 
+    /* GET caught up on both channels, but the first of three updates is still armed. */
+    memset(&hs, 0, sizeof(hs)); hs.head = 1;
+    open_dev(DYNAMIC);
+    assert(gamma_commit(&hs, 10) == 0);
+    latch = false;
+    assert(gamma_commit(&hs, 20) == 0 && gamma_commit(&hs, 30) == 0);
+    calls = map_calls;
+    assert(gamma_commit(&hs, 40) == -EBUSY && map_calls == calls && hs.lut_slot == 6 && hs.lut_next == 0);
+    armed_lut[NVDISP_WIN_SET_CONTEXT_DMA_ILUT / 4] = dev.lut_mem[6]->rm_ctxdma_handle;
+    latch = true;
+    assert(gamma_commit(&hs, 40) == 0 && hs.lut_slot == 4);
+
+    /* C37E needs both the core completion and release of the window ctxdma. */
+    family = KMS_LUT_C37;
+    dev.notify_ready = true;
+    assert(!kms_head_lut_retired(&dev, &hs));
+    core_latched = true;
+    armed[NVDISP_WIN_C37_SET_CONTEXT_DMA_INPUT_LUT / 4] = dev.lut_mem[5]->rm_ctxdma_handle;
+    assert(!kms_head_lut_retired(&dev, &hs));
+    armed[NVDISP_WIN_C37_SET_CONTEXT_DMA_INPUT_LUT / 4] = 0;
+    assert(kms_head_lut_retired(&dev, &hs));
+
+    /* C97E needs the complete physical address of the later armed ILUT. */
+    family = KMS_LUT_C97;
+    dev.lut_mem[4]->vram_offset += 1ULL << 32;
+    armed[NVDISP_WIN_SET_SURF_LO_ILUT / 4] = (u32)dev.lut_mem[4]->vram_offset | 5U;
+    assert(!kms_head_lut_retired(&dev, &hs));
+    armed[NVDISP_WIN_SET_SURF_HI_ILUT / 4] = 1U;
+    assert(kms_head_lut_retired(&dev, &hs));
+    family = KMS_LUT_C57;
+
     /* static BAR1 needs no window and survives a suspend, but not the removal */
     for (calls = STATIC; calls <= STATIC_LATE; calls++) {
         memset(&hs, 0, sizeof(hs)); hs.head = 1;
@@ -401,6 +460,16 @@ int main(void) {
     assert(vmaps == 1);
     for (calls = 0; calls < 6; calls++) assert(gamma_commit(&hs, 100 + calls) == 0);
     assert(vmaps == 4 && map_calls == 0);
+
+    /* A live client must keep all LUTs, even the default and unused slots. */
+    INIT_LIST_HEAD(&dev.retained_mem_list);
+    dev.h_client = 1;
+    kms_release_device_mem_list(&dev);
+    assert(!dev.color_ready && !dev.lut_mem[0] && vmaps == 0 && dev.mem_list.next == &dev.mem_list);
+    calls = 0;
+    for (struct list_head *n = dev.retained_mem_list.next; n != &dev.retained_mem_list; n = n->next)
+        calls++;
+    assert(calls == NVDISP_LUT_SLOTS);
     return 0;
 }
 """
@@ -460,12 +529,13 @@ struct nv_rs_drm_device { struct drm_device drm; u32 num_connectors; struct nv_r
 static int armed, sent, commits, commit_rc_next;
 enum { NV_RS_FLIP_FAIL, NV_RS_FLIP_COMMIT };
 #define nv_rs_trace_kms_flip(kind, head, a, b, status) ((void)(kind), (void)(head), (void)(a), (void)(b), (void)(status))
-static bool sent_color; static const void *sent_gamma; static u32 sent_len;
+static bool sent_color, sent_mapped; static const void *sent_gamma; static u32 sent_len;
 static int drm_crtc_vblank_get(struct drm_crtc *c) { (void)c; return 0; }
 static void drm_crtc_arm_vblank_event(struct drm_crtc *c, void *e) { (void)c; (void)e; armed++; }
 static void drm_crtc_send_vblank_event(struct drm_crtc *c, void *e) { (void)c; (void)e; sent++; }
 static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *n, struct nv_rs_kms_head_commit *c) { (void)n; (void)c; }
 static int mock_commit(struct nv_rs_kms_device *k, const struct nv_rs_kms_head_commit *c) {
+    sent_mapped = c->primary_dma_mapped;
     (void)k; commits++; sent_color = c->color_changed; sent_gamma = c->gamma; sent_len = c->gamma_len; return commit_rc_next;
 }
 static struct nv_rs_kms_ops nv_kms = { .commit_head = mock_commit };
@@ -500,6 +570,20 @@ int main(void) {
     commit_rc_next = -EIO;
     nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
     assert(warnings == 1 && crtc.color_pending);
+
+    struct scatterlist sg = { 0 };
+    struct sg_table sgt = { &sg, 1 };
+    struct nv_rs_gem_object gem = { .kind = NV_RS_GEM_DMABUF, .import_sgt = &sgt };
+    struct nv_rs_drm_fb fb = { .base.offsets = { 4096 }, .nv_gem = &gem };
+    struct drm_plane_state ps = { .fb = &fb.base, .visible = true };
+    struct drm_plane primary = { .state = &ps };
+    crtc.base.primary = &primary;
+    commit_rc_next = 0;
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    assert(sent_mapped);
+    gem.import_sgt = NULL;
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    assert(!sent_mapped);
     return 0;
 }
 """
@@ -586,13 +670,14 @@ def run_harness(code):
 class KmsLutMapping(unittest.TestCase):
     def test_lut_is_mapped_only_while_filled(self):
         source = MODESET_SOURCE.read_text()
-        defines = "".join(re.findall(r"^#define NVDISP_LUT_(?:ENTRIES|OUTPUT_OFF|SIZE|SLOTS) .*\n", source, re.M))
+        defines = "".join(re.findall(r"^#define NVDISP_(?:LUT_(?:ENTRIES|OUTPUT_OFF|SIZE|SLOTS)|WIN_(?:ARMED|C37_SET_CONTEXT_DMA_INPUT_LUT|SET_CONTEXT_DMA_ILUT|SET_SURF_(?:HI|LO)_ILUT)) .*\n", source, re.M))
         csc = re.search(r"^static const s32 kms_identity_csc\[12\] = \{.*?^\};\n", source, re.M | re.S).group(0)
         functions = [cut(source, name) for name in (
             "kms_zap_mem_bar1_revokers", "kms_revoke_bar1", "kms_revoke_dyn_bar1", "kms_sysmem_prot", "kms_kmap_memory",
             "kms_lut_drop_window", "kms_lut_fill_end", "kms_lut_fill_begin", "kms_lut_store", "kms_lut_entry",
-            "kms_windows_compose", "kms_alloc_lut", "kms_alloc_luts", "kms_lut_sample", "kms_set_head_color", "kms_prepare_head_color",
-            "kms_head_program_lut_slot")]
+            "kms_windows_compose", "kms_alloc_lut", "kms_identity_ilut_entry", "kms_alloc_luts", "kms_lut_sample", "kms_set_head_color", "kms_head_lut_retired",
+            "kms_prepare_head_color", "kms_publish_head_lut",
+            "kms_head_program_lut_slot", "kms_release_device_mem_list")]
         abi = HEADER.with_name("nv_rs_kms_abi.h")
         run_harness("#include <linux/types.h>\n" + defines + LUT_MOCKS % (abi, HEADER) + csc
                     + "\n".join(functions) + LUT_MAIN)

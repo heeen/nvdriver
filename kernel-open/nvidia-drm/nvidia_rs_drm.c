@@ -4740,12 +4740,12 @@ static bool nv_rs_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 		    agem->import_sgt &&
 		    agem->import_sgt->nents == 1 &&
 		    agem->import_sgt->sgl)
-			return sg_dma_address(agem->import_sgt->sgl) != 0;
+			return sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0] != 0;
 		if (agem->kms_mem == NULL)
 			return false;
 		return agem->kms_mem->is_vidmem != 0 ||
-		       (agem->fbdev_sgt && agem->fbdev_sgt->sgl &&
-			sg_dma_address(agem->fbdev_sgt->sgl) != 0);
+		       (agem->fbdev_sgt && agem->fbdev_sgt->nents == 1 && agem->fbdev_sgt->sgl &&
+			sg_dma_address(agem->fbdev_sgt->sgl) + ps->fb->offsets[0] != 0);
 	}
 	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
 }
@@ -5088,19 +5088,22 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
 				    nv_fb->nv_gem->import_sgt &&
 				    nv_fb->nv_gem->import_sgt->nents == 1 &&
-				    nv_fb->nv_gem->import_sgt->sgl)
+				    nv_fb->nv_gem->import_sgt->sgl) {
+					commit.primary_dma_mapped = 1;
 					commit.primary_dma_addr =
 						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
-				else if (nv_fb->nv_gem->kms_mem) {
+				} else if (nv_fb->nv_gem->kms_mem) {
 					commit.primary_mem = nv_fb->nv_gem->kms_mem;
 					if (!nv_fb->nv_gem->kms_mem->is_vidmem &&
 					    nv_fb->nv_gem->fbdev_sgt &&
+					    nv_fb->nv_gem->fbdev_sgt->nents == 1 &&
 					    nv_fb->nv_gem->fbdev_sgt->sgl) {
 						if (nv_dev->pdev)
 							dma_sync_sgtable_for_device(
 								&nv_dev->pdev->dev,
 								nv_fb->nv_gem->fbdev_sgt,
 								DMA_TO_DEVICE);
+						commit.primary_dma_mapped = 1;
 						commit.primary_dma_addr =
 							sg_dma_address(nv_fb->nv_gem->fbdev_sgt->sgl);
 					}
@@ -5945,11 +5948,23 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 
 	nv_dev->gpu_id = gpu_id;
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
-	if (ret)
-		goto err_free;
-	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
-	if (ret)
-		goto err_close_kms;
+	if (ret) {
+		/* Stock's render node does not depend on NVKMS: with modeset=0 nv_drm_dev_load() returns before it allocates
+		 * the NVKMS device (580.178.04 nvidia-drm-drv.c:684). Any open error, -ENODEV included, can come from a GPU
+		 * that is there, so ask. nv_rs_drm_reg_lock holds off nv_rs_drm_cb_gpu_remove(), and with it the end of a
+		 * removal that starts now, until the device is on the list (stock divergence SD-3841). */
+		if (modeset || nv_kms.query_bound_gpu(gpu_id, &nv_dev->caps))
+			goto err_free;
+		pr_warn("nvidia_rs_drm: no KMS device for gpu_id=0x%x (%d), registering its render node without one\n",
+			gpu_id, ret);
+		nv_dev->kms_dev = NULL;
+		/* no KMS device to detach: the release of a GEM object must not wait for that */
+		complete_all(&nv_dev->kms_detached);
+	} else {
+		ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
+		if (ret)
+			goto err_close_kms;
+	}
 	nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
 
 	if (nv_dev->caps.os_device_ptr) {
@@ -6029,7 +6044,8 @@ err_parent:
 	if (nv_dev->pdev)
 		pci_dev_put(nv_dev->pdev);
 err_close_kms:
-	nv_kms.close_device(nv_dev->kms_dev);
+	if (nv_dev->kms_dev)
+		nv_kms.close_device(nv_dev->kms_dev);
 err_free:
 	kfree(nv_dev);
 	mutex_unlock(&nv_rs_drm_reg_lock);

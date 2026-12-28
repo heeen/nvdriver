@@ -254,7 +254,8 @@ struct nv_rs_kms_head_commit {
 	/* CRTC colour management (DRM DEGAMMA_LUT / CTM / GAMMA_LUT); the pointers are valid for the
 	 * call only.  A NULL LUT or CTM means identity.  A LUT has 1 to NV_RS_KMS_LUT_SIZE entries. */
 	u8  color_changed;    /* apply those below; otherwise keep the head's current colour */
-	u8  pad2[7];
+	u8  primary_dma_mapped; /* a valid mapping may start at DMA address zero */
+	u8  pad2[6];
 	const struct drm_color_lut *degamma;
 	const struct drm_color_ctm *ctm;
 	const struct drm_color_lut *gamma;
@@ -368,6 +369,9 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	/* 0 and the caps (os_device_ptr set) of a GPU that nvidia_rs has bound and whose removal has not begun, without
+	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
+	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
