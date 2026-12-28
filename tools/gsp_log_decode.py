@@ -74,7 +74,7 @@ def _read_all(f, data):
         data += chunk
 
 
-def capture(path):
+def capture(path, failed=None):
     """The stream in `path`. debugfs serves it in chunks and the driver goes on copying between them, so it is read
     twice: a slot that differs the second time is marked lost, which also finds a GSP-RM boot between two chunks of the
     first read, and so are the slots refilled since each ring's `put` was read. The marked slots are added to the
@@ -83,7 +83,8 @@ def capture(path):
 
     When GSP-RM is torn down between the two reads, a ring can be gone, have another size (the kept mirror instead of
     the live ring) or not be readable any more. Such a ring is kept as first read, with a warning. When it is torn down
-    during the first read, what was read until then is kept: a live ring cannot be read again."""
+    during the first read, what was read until then is kept: a live ring cannot be read again. That error is appended
+    to the list `failed`, as the rings after it are missing even when the cut lies between two rings."""
     data, after = bytearray(), bytearray()
     with open(path, "rb", buffering=0) as f:
         try:
@@ -92,6 +93,8 @@ def capture(path):
             if not data:
                 raise
             print(f"gsp_log_decode: read stopped after {len(data)} bytes: {e}", file=sys.stderr)
+            if failed is not None:
+                failed.append(e)
         if not f.seekable():
             return bytes(data)
         try:
@@ -413,8 +416,9 @@ def main():
                     help="GSP firmware the log came from, to print string arguments ('' to skip)")
     a = ap.parse_args()
     show, guess = annotators(a.fw)
-    data = capture(a.stream)
-    ring_list, rc = [], 0
+    failed = []
+    data = capture(a.stream, failed)
+    ring_list, rc = [], int(bool(failed))
     try:
         ring_list.extend(rings(data))
     except TruncatedRing as e:  # the rings before the cut are complete
