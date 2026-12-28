@@ -7635,6 +7635,11 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 	}
 }
 
+static bool kms_audio_returns(const struct nv_rs_kms_head_state *hs, u32 dpy_id, bool eligible)
+{
+	return eligible && (hs->hw_audio_active ? hs->hw_audio_dpy_id : hs->hw_audio_cleanup_dpy_id) == dpy_id;
+}
+
 /* Turns off `head` and any other head still referencing `new_dpy_id`, if it is on or its
  * prior detach is unconfirmed, before SOR/DP link controls
  * or sink DSC/FEC state are mutated. Returns 0 once safe to proceed. */
@@ -7652,7 +7657,12 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 		 * update of its own first (IsProposedModeSetStateOneApiHeadIncompatible, 620.85.02 nvkms-modeset.c).
 		 * stock divergence SD-2334: here this goes for every output. */
 		if (oh->hw_active || kms_head_needs_quiesce(oh)) {
-			int rc = kms_hw_detach_head_core(dev, h, h == head && audio_returns);
+			int rc;
+
+			/* Core idle only confirms consumption, so require a latch notifier. */
+			if (!kms_core_has_notifier(dev))
+				return -EBUSY;
+			rc = kms_hw_detach_head_core(dev, h, kms_audio_returns(oh, new_dpy_id, audio_returns));
 
 			if (rc) {
 				oh->hw_detach_pending = true;
@@ -7662,9 +7672,6 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 								oh->hw_dpy_id);
 				return rc;
 			}
-			/* Without a notifier the engine has only taken the methods: give the head time to go off. */
-			if (oh->hw_active && !kms_core_has_notifier(dev))
-				msleep(40);
 			oh->hw_active = false;
 			oh->hw_detach_pending = false;
 			if (oh->hw_dsc_enabled && oh->hw_dpy_id != 0) {
@@ -8497,9 +8504,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (secondary_tile < 0)
 				return secondary_tile;
 		}
-		audio_returns = (hs->hw_audio_active ? hs->hw_audio_dpy_id : hs->hw_audio_cleanup_dpy_id) ==
-					commit->dpy_id &&
-				commit->audio_eld_len > 0U &&
+		audio_returns = commit->audio_eld_len > 0U &&
 				(commit->connector_type == NV_RS_KMS_CONN_HDMI ||
 				 commit->connector_type == NV_RS_KMS_CONN_DP);
 		quiesce_rc = kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id, audio_returns);
@@ -8515,7 +8520,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* The quiesce above stopped the audio of a running head. This retries what a failed RM control left, and
 		 * sends the PRE_MODESET ELD once more when the audio returns: its cleanup bit stays set until then. */
 		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U)
-			kms_audio_disable_head(dev, hs, audio_returns);
+			kms_audio_disable_head(dev, hs, kms_audio_returns(hs, commit->dpy_id, audio_returns));
 		/* Reusing commit->dpy_id invalidates any prior disconnect observation. */
 		if (commit->dpy_id != 0U)
 			kms_dp_clear_disconnected(dev, commit->dpy_id);
