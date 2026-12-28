@@ -110,7 +110,9 @@ impl Engines for EngineTopology<'_> {
     }
 
     fn in_caps(&self, engine_type: u32) -> bool {
-        self.reported_capability(engine_type).unwrap_or(false)
+        nv2080_to_rm_engine_type(engine_type)
+            .and_then(|slot| self.reported_capability(slot as u32))
+            .unwrap_or(false)
     }
 }
 
@@ -167,7 +169,8 @@ mod tests {
                 assert_eq!(t.in_fifo(client), client < 64 && valid[client as usize]);
                 assert_eq!(
                     t.in_caps(client),
-                    client < 96 && caps[(client / 32) as usize] >> (client % 32) & 1 != 0
+                    nv2080_to_rm_engine_type(client)
+                        .is_some_and(|slot| caps[slot / 32] >> (slot % 32) & 1 != 0)
                 );
                 for policy in [DoorbellPolicy::Legacy, DoorbellPolicy::Runlist] {
                     for chid in [0, 1, 0xfff, 0x1000, u32::MAX] {
