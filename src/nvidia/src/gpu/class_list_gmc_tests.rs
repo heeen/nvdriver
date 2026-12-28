@@ -83,17 +83,12 @@ fn every_ad10x_chip_has_a_database() {
 
 #[test]
 fn tu104_class_list_is_turing() {
-    // engines of a TU104 GeForce under GSP-RM: GR0, COPY0..COPY4 in FIFO, NVDEC0 (NV2080 type 19) and NVENC0
-    // (type 27) in the caps; illustrative until a stock 615 capture on the card exists
-    struct Tu104;
-    impl Engines for Tu104 {
-        fn in_fifo(&self, t: u32) -> bool {
-            matches!(t, 1 | 9..=13)
-        }
-        fn in_caps(&self, t: u32) -> bool {
-            matches!(t, 1 | 9..=13 | 19 | 27)
-        }
-    }
+    let mut valid = [false; 64];
+    valid[1] = true;
+    valid[9..=13].fill(true);
+    // NVDEC0 and NVENC0 occupy RM bits 29 and 37, with NV2080 bits 19 and 27 clear.
+    let caps = [1 << 29, 1 << (37 - 32), 0];
+    let topology = crate::gpu::gsp_engine_topology::EngineTopology::new(&[0; 64], &valid, &caps);
     let profile = crate::profile::PROFILES
         .iter()
         .find(|p| p.version == "615.71.09")
@@ -101,7 +96,7 @@ fn tu104_class_list_is_turing() {
         .unwrap();
     let db = local_class_db(profile, 0x160, 4).expect("TU104 admitted");
     let mut out = [0u32; CLASSLIST_MAX];
-    let n = class_list(db, &Tu104, &mut out).unwrap();
+    let n = class_list(db, &topology, &mut out).unwrap();
     let list = &out[..n];
     for turing in [
         0xc597, 0xc5c0, 0xc5b5, 0xc46f, 0xc57d, 0xc57e, 0xc570, 0xc4b0, 0xc4b7,

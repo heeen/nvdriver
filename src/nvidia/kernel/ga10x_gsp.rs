@@ -1091,7 +1091,7 @@ pub(crate) struct Ga10xGsp {
     /// A GMCAPI GSP-RM (615.71.09 and later, `ga10x_gsp_rm=<release>`) instead of 580.
     pub gmc: bool,
     /// `gsp_strict=1` (read once when the boot starts) on the GMCAPI path: failures stock RM only logs are fatal
-    /// (an OOMRPT region that cannot be set up, a failed or refused GMCAPI falcon request).
+    /// (an OOMRPT region that cannot be set up).
     strict: bool,
     /// `gsp_boot_dump=1` (read once when the boot starts) on the GMCAPI path: `NVRS-OURDUMP` lines, see
     /// [`gsp_boot_dump`].
@@ -1103,9 +1103,6 @@ pub(crate) struct Ga10xGsp {
     save: sleep::SaveArea,
     /// 615: GSP-RM sent `GMCAPI_CMD_GSP_RESUME_DONE` since [`Ga10xGsp::sleep_resume`] started it.
     resume_done: bool,
-    /// 615: a falcon request of GSP-RM failed ([`Ga10xGsp::failed_falcon_request`]). GSP-RM may still be suspended for
-    /// it, so the mailbox no longer says whether it suspended for a sleep.
-    falcon_failed: bool,
     /// `fwWprLayoutOffset` of the static info: where the boot firmware put the non-WPR heap and FRTS.
     pub(crate) wpr_offsets: [u64; 2],
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
@@ -1471,8 +1468,9 @@ impl Ga10xGsp {
             kchan::ADDR_SYSMEM,
             kchan::MEMORY_CACHED,
             &gsp_gmc::GenericBl::TU102,
+            false,
         )
-            .map_err(|_| EINVAL)?;
+        .map_err(|_| EINVAL)?;
         self.tu_start(GSP, which, None)
     }
 
@@ -4475,7 +4473,6 @@ impl Ga10xGsp {
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
         // SAFETY: no arguments; reads a module parameter.
         self.strict = self.gmc && unsafe { nv_rs_gsp_strict_enabled() };
-        self.boot_dump = self.gmc && gsp_boot_dump::param_enabled();
         if self.gmc {
             // GMCAPI: Booters follow the profile's [`BooterSet`]. GSP-RM still comes from the
             // profile's FirmwareSet paths.
@@ -5221,9 +5218,9 @@ impl Ga10xGsp {
     /// The part of `kgspBootstrap_TU102` that a boot and a resume share: Booter Load with the address of `GspFwWprMeta`
     /// or `GspFwSRMeta`, then the check that GSP-RM runs.
     #[inline(never)]
-    fn booter_load(&mut self, meta: u64) -> Result<(), i32> {
+    fn booter_load(&mut self, meta: u64, phase: gsp_boot_dump::BooterPhase) -> Result<(), i32> {
         let (m0, m1) = self.run(0, SEC2, meta as u32, Some((meta >> 32) as u32))?;
-        self.boot_dump_booter_result(m0, m1);
+        self.boot_dump_booter_result(phase, m0, m1);
         if m0 != 0 {
             self.error(
                 b"booter-load: mailbox (mbox0, mbox1)\0",
@@ -5252,7 +5249,6 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
-        self.boot_dump_start();
         if !self.turing() {
             self.setup_sysmem_flush()?;
         }
@@ -5512,7 +5508,7 @@ impl Ga10xGsp {
             })?;
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-            self.booter_load(meta_dma)?;
+            self.booter_load(meta_dma, gsp_boot_dump::BooterPhase::Cold)?;
         }
         self.running = true;
         if self.gmc {
@@ -6456,27 +6452,13 @@ impl Ga10xGsp {
         )
     }
 
-    /// A GMCAPI falcon request that failed or was refused: logged, and the transport keeps running, as in stock.
-    /// 620.85.02 `_kgspRpcDrainOneEvent` (`kernel_gsp.c:2116`) prints "GMCAPI event 0x%08x failed" and returns
-    /// `NV_OK`; `kgspLoadAndExecuteGenericBootloader_TU102` returns on a halt timeout before the core resume, and
-    /// neither sets `bFatalError`.
-    ///
-    /// Later RPCs are still sent. If GSP-RM stays suspended, each waits for its own deadline (`RPC_TIMEOUT_MS`) under
-    /// the RM lock. Stock ends that series at the RPC timeout, not here: the third at the latest
-    /// (`RmGspRpcTimeoutGpuResetThreshold`, `kernel_gsp.c:3888`, `:4075`) sets `bFatalError`, and
-    /// `_kgspRpcSanityCheck` then refuses every RPC. Those timeouts count here too ([`Self::rpc_timed_out`]).
-    /// A sleep does not save GSP-RM after this ([`Self::suspend_gmc`]).
-    /// `gsp_strict=1` stops the transport here instead, so every later RPC fails at once with ENODEV.
+    /// stock divergence SD-1818: stock logs the failure and relies on RPC timeouts. Stop immediately because the core
+    /// may still be suspended, leaving RPCs waiting under the RM lock and the sleep mailbox bit ambiguous.
     #[cold]
     fn failed_falcon_request(&mut self, what: &'static [u8], value: u32) -> Result<(), i32> {
         self.error(what, u64::from(value), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
         self.dump(b"gmc: GMCAPI falcon request\0");
-        self.falcon_failed = true;
-        if !self.strict {
-            // `running` stays set on purpose: stock does not stop here either (see above)
-            return Ok(());
-        }
-        self.error(b"gmc: gsp_strict: GSP-RM transport stopped after a failed falcon request\0", 0, 0, 0, 0);
+        self.error(b"gmc: GSP-RM transport stopped after a failed falcon request\0", 0, 0, 0, 0);
         self.running = false;
         Err(ENODEV)
     }
@@ -6538,8 +6520,7 @@ impl Ga10xGsp {
     /// `EXEC_GENERIC_BOOTLOADER` (Turing) run; other kernel-side commands are only logged in this boot-only mode;
     /// refusals are logged as the reference does.
     ///
-    /// A failed or refused falcon command, a halt timeout that skips `core_resume` included, is logged and the drain
-    /// continues, as stock ([`Self::failed_falcon_request`], also for what later RPCs then do).
+    /// A failed or refused falcon command stops the transport ([`Self::failed_falcon_request`]).
     #[inline(never)]
     fn gmc_event_gmc(&mut self, command: u32, size: u32) -> Result<(), i32> {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
@@ -6927,6 +6908,7 @@ impl Ga10xGsp {
         let end = now_ns() + STATUS_LINK_TIMEOUT_US * 1000;
         let mut hdr = [0u8; msgq_gmc::TX_HEADER_BYTES];
         // once a second from here: a slow pre-Booter phase must not show as time spent waiting
+        self.boot_dump_scalar(c"INITDONE.t0_ns", t0);
         let mut last_wait_dump = now_ns();
         loop {
             self.shm.read(&mut self.dma, stat, &mut hdr)?;
@@ -7177,7 +7159,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                return sent && !self.falcon_failed;
+                return sent;
             }
             if now_ns() > end {
                 self.error(
@@ -8291,6 +8273,8 @@ pub(crate) fn boot(
             0,
         );
     }
+    g.boot_dump = g.gmc && gsp_boot_dump::param_enabled();
+    g.boot_dump_start();
     // refused before the DMA context and bus mastering, so the refusal leaves the device as it was
     let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot0, boot42);

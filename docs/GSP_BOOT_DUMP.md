@@ -30,6 +30,7 @@ What the dump covers:
 - `BOOTERLOAD_RESULT.mailbox0/1` are SEC2's, which decide the boot; stock's patch prints GSP's. `.status` is what
   stock's `s_executeBooterUcode_TU102` returns for them (`0`, or `NV_ERR_GENERIC` `0xffff` when SEC2 mailbox0 is not
   0); stock prints it only after `NV_OK`, this dump also on a rejected boot.
+- Resume logs Booter results under `RESUME_BOOTERLOAD_RESULT.*`. The comparison skips these records.
 - Physical and DMA addresses are printed as they are (`addr` fields, `LIBOSLOG pa=`). The parameter is root-set,
   read-only after load and off by default, as stock's registry key is; do not share a capture you would not share a
   kernel log of.
