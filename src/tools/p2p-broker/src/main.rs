@@ -1,10 +1,6 @@
 //! NVMe -> VRAM peer-to-peer reads for unprivileged clients.
 //!
-//! Linux 7.4 can DMA from an NVMe drive into a dma-buf only through the raw block device, which needs root. This
-//! helper owns that device. A client passes it (over a Unix seqpacket socket, `tools/p2p_broker_client.h`) a dma-buf
-//! of its video memory and files it has opened itself: opening the file is the permission check. The helper looks up
-//! where a file's blocks are (FIEMAP, metadata only) and has the drive DMA them into the dma-buf. File data never
-//! passes through this process, and the block device fd never leaves it.
+//! Raw reads are refused until block ownership can be guaranteed through DMA completion.
 //!
 //! One process serves one connection, which is its stdin (systemd `Accept=yes`, see `systemd/`).
 //! To install: the binary to /usr/local/sbin, the units to /etc/systemd/system, `P2P_BROKER_DEVICE=/dev/disk/by-uuid/<uuid>`
@@ -14,16 +10,9 @@
 //! then remove or change the files. A power cut while a drive hung can have lost a marker: the journal names each inode
 //! that was made immutable; `chattr -i` clears it.
 //!
-//! What keeps a client from reading someone else's blocks:
-//! - its fd must be open for reading, on the file system that lives directly on our block device;
-//! - a read lease is held from before the FIEMAP until the last read has landed. A writer or a truncate has to wait
-//!   for it or fails, so the blocks cannot be freed and reused meanwhile (`stuck.rs` deals with a drive that hangs);
-//! - the lease is on our own open of the file. A lease belongs to the open file description, which a passed fd shares
-//!   with the client: the client could drop a lease taken on that one;
-//! - extents and files whose on-disk bytes are not the file's data are refused.
-//!
 //! Every refusal is a `-errno` reply; the client then reads the file the normal way.
 
+#[cfg(test)]
 mod extents;
 mod file;
 mod ring;
@@ -36,12 +25,12 @@ use std::io::{self, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::process::ExitCode;
-use std::time::Duration;
 
-use extents::BLOCK;
 use file::{Device, LeasedFile};
 use ring::Ring;
 use socket::{Op, Request};
+
+const BLOCK: u64 = 4096;
 
 /// A failed request: the errno the client gets and the reason for the journal.
 #[derive(Debug)]
@@ -63,10 +52,6 @@ impl Refusal {
         move |e| Self::new(e.raw_os_error().unwrap_or(sys::EIO), format!("{what}: {e}"))
     }
 }
-
-/// How long reads may stay in flight once a writer waits, before the file is made immutable. They normally take
-/// milliseconds; the kernel drops the lease after `MIN_LEASE_BREAK_SECONDS` at the earliest.
-const PATIENCE: Duration = Duration::from_secs(10);
 
 struct Broker {
     device: Device,
@@ -146,52 +131,27 @@ impl Broker {
             ));
         }
         stuck::announce(file.file(), self.ring.device()).map_err(Refusal::call("lock device"))?;
-        let result = self.read_announced(&file, file_off, buf_off, len);
+        // A delegation can expire or disappear on exit, and setting immutable can fail.
+        // Refuse before submission, even if FIEMAP would still show the same blocks.
+        let result = refuse_raw_read();
         if let Err(e) = stuck::release(file.file(), self.ring.device()) {
-            // Exiting starts the cleanup service, which tries again.
             eprintln!("cannot undo the immutable flag: {e}");
             std::process::exit(1);
         }
         result
     }
+}
 
-    fn read_announced(
-        &self,
-        file: &LeasedFile,
-        file_off: u64,
-        buf_off: u64,
-        len: u64,
-    ) -> Result<(), Refusal> {
-        if stuck::is_protected(file.file()).map_err(Refusal::call("immutable flag"))? {
-            return Err(Refusal::new(
-                sys::EAGAIN,
-                "the drive hangs on other reads of the file",
-            ));
-        }
-        let segments = file.segments(file_off, buf_off, len)?;
-        let mut last_error = None;
-        self.ring.read_all(
-            &segments,
-            || file.lease_held(),
-            PATIENCE,
-            || {
-                let error = stuck::protect(file.file()).err().map(|e| e.to_string());
-                if error != last_error
-                    && let Some(e) = &error
-                {
-                    eprintln!("cannot make the file immutable, trying on: {e}");
-                }
-                last_error = error;
-            },
-        )?;
-        if file.segments(file_off, buf_off, len)? != segments {
-            return Err(Refusal::new(
-                sys::ESTALE,
-                "the file's blocks moved during the read",
-            ));
-        }
-        Ok(())
-    }
+fn refuse_raw_read() -> Result<(), Refusal> {
+    Err(Refusal::new(
+        sys::EOPNOTSUPP,
+        "cannot guarantee block ownership until raw reads complete",
+    ))
+}
+
+#[test]
+fn refuses_reads_without_a_block_lifetime_guarantee() {
+    assert_eq!(refuse_raw_read().unwrap_err().errno, sys::EOPNOTSUPP);
 }
 
 fn serve(device: &str) -> Result<(), Refusal> {

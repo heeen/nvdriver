@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(test)]
 use crate::extents::{self, Segment};
 use crate::{sys, Refusal};
 
@@ -14,8 +15,6 @@ use crate::{sys, Refusal};
 /// journal) and inline-data inodes, `FS_*_FL`. ext4 reports encrypted files' extents without any flag.
 const UNREADABLE_INODE_FLAGS: u32 = 0x800 | 0x10_0000 | 0x4000 | 0x1000_0000;
 
-/// A writer that breaks the lease waits this long at most, then the kernel drops the lease under us. By then the reads
-/// in flight must have landed, or `stuck::protect` must have made the file immutable.
 const MIN_LEASE_BREAK_SECONDS: u64 = 45;
 
 pub(crate) fn check_lease_break_time() -> Result<(), Refusal> {
@@ -128,11 +127,13 @@ impl LeasedFile {
         &self.file
     }
 
+    #[cfg(test)]
     /// False once a writer or truncate waits for the lease. It cannot come back.
     pub(crate) fn lease_held(&self) -> bool {
         sys::read_delegation_held(&self.file)
     }
 
+    #[cfg(test)]
     /// The reads that bring `[file_off, file_off + len)` to `buf_off`.
     pub(crate) fn segments(
         &self,
@@ -179,6 +180,19 @@ fn take_lease(file: &File) -> io::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn delegations_supported(file: &File) -> bool {
+    sys::ignore_lease_signal();
+    match take_lease(file) {
+        Ok(()) => {
+            sys::drop_delegation(file).unwrap();
+            true
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(sys::EINVAL | sys::EOPNOTSUPP)) => false,
+        Err(e) => panic!("delegation probe: {e}"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -210,8 +224,10 @@ mod tests {
 
     #[test]
     fn client_cannot_drop_the_lease_and_a_writer_breaks_it() {
-        sys::ignore_lease_signal();
         let temp = TempFile::new("lease");
+        if !delegations_supported(&File::open(&temp.0).unwrap()) {
+            return;
+        }
         let client = File::open(&temp.0).unwrap();
         let leased = LeasedFile::lease(&client).unwrap();
         assert_eq!(leased.size, 8192);
@@ -230,12 +246,14 @@ mod tests {
     /// It is not an open for writing, but frees the blocks.
     #[test]
     fn read_only_open_with_truncate_breaks_the_lease() {
-        sys::ignore_lease_signal();
         let temp = TempFile::new("truncate");
+        if !delegations_supported(&File::open(&temp.0).unwrap()) {
+            return;
+        }
         let leased = LeasedFile::lease(&File::open(&temp.0).unwrap()).unwrap();
         let truncated = OpenOptions::new()
             .read(true)
-            .custom_flags(sys::O_TRUNC)
+            .custom_flags(sys::O_TRUNC | sys::O_NONBLOCK)
             .open(&temp.0);
         assert_eq!(truncated.unwrap_err().raw_os_error(), Some(sys::EAGAIN));
         assert!(!leased.lease_held());
@@ -245,6 +263,9 @@ mod tests {
     #[test]
     fn refuses_files_open_for_writing_or_not_readable() {
         let temp = TempFile::new("modes");
+        if !delegations_supported(&File::open(&temp.0).unwrap()) {
+            return;
+        }
         let write_only = try_write(&temp.0).unwrap();
         assert_eq!(
             LeasedFile::lease(&write_only).unwrap_err().errno,
@@ -275,6 +296,9 @@ mod tests {
             let device = Device::new(file.metadata().unwrap().dev())?;
             LeasedFile::open(file.into(), &device).map(drop)
         };
+        if !delegations_supported(&File::open(std::env::var_os("TEST_RO_FS").unwrap()).unwrap()) {
+            return;
+        }
         open("TEST_RO_FS").unwrap();
         assert_eq!(open("TEST_RO_MOUNT").unwrap_err().errno, sys::EROFS);
     }

@@ -3,25 +3,34 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use crate::extents::Segment;
-use crate::sys::{self, Cqe, Sqe};
-use crate::{sys::Mapping, Refusal};
+use crate::sys::{self, Cqe, Mapping, Sqe};
+#[cfg(test)]
+use crate::Refusal;
 
 /// Reads in flight: 8 x 4 MiB reached the drive's limit on a Samsung 970 EVO Plus (3.2 GB/s).
 const DEPTH: u32 = 8;
 
 /// How often a wait for the drive looks at the lease.
+#[cfg(test)]
 const POLL: Duration = Duration::from_secs(1);
 
 pub(crate) struct Ring {
     fd: OwnedFd,
     device: File,
+    #[cfg(test)]
     params: sys::UringParams,
+    #[cfg(test)]
     sq: Mapping,
+    #[cfg(test)]
     cq: Mapping,
+    #[cfg(test)]
     sqes: Mapping,
 }
 
@@ -29,17 +38,17 @@ impl Ring {
     pub(crate) fn new(device: File) -> io::Result<Self> {
         let mut params = sys::UringParams::default();
         let fd = sys::uring_setup(DEPTH, &mut params)?;
-        let sq = Mapping::new(
+        let _sq = Mapping::new(
             &fd,
             sys::IORING_OFF_SQ_RING,
             params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>(),
         )?;
-        let cq = Mapping::new(
+        let _cq = Mapping::new(
             &fd,
             sys::IORING_OFF_CQ_RING,
             params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<Cqe>(),
         )?;
-        let sqes = Mapping::new(
+        let _sqes = Mapping::new(
             &fd,
             sys::IORING_OFF_SQES,
             params.sq_entries as usize * size_of::<Sqe>(),
@@ -48,10 +57,14 @@ impl Ring {
         Ok(Self {
             fd,
             device,
+            #[cfg(test)]
             params,
-            sq,
-            cq,
-            sqes,
+            #[cfg(test)]
+            sq: _sq,
+            #[cfg(test)]
+            cq: _cq,
+            #[cfg(test)]
+            sqes: _sqes,
         })
     }
 
@@ -64,14 +77,17 @@ impl Ring {
         &self.device
     }
 
+    #[cfg(test)]
     fn sq_u32(&self, offset: u32) -> &AtomicU32 {
         self.sq.atomic(offset as usize)
     }
 
+    #[cfg(test)]
     fn cq_u32(&self, offset: u32) -> &AtomicU32 {
         self.cq.atomic(offset as usize)
     }
 
+    #[cfg(test)]
     fn push(&self, segment: &Segment) {
         let tail = self.sq_u32(self.params.sq_off.tail);
         let position = tail.load(Ordering::Relaxed);
@@ -90,6 +106,7 @@ impl Ring {
         tail.store(position.wrapping_add(1), Ordering::Release);
     }
 
+    #[cfg(test)]
     fn pop(&self) -> Option<Cqe> {
         let head = self.cq_u32(self.params.cq_off.head);
         let position = head.load(Ordering::Relaxed);
@@ -106,6 +123,7 @@ impl Ring {
 
     /// Takes back the last `count` entries, which the kernel has not seen: it reads the queue only in
     /// `io_uring_enter`.
+    #[cfg(test)]
     fn unpush(&self, count: u32) {
         let tail = self.sq_u32(self.params.sq_off.tail);
         tail.store(
@@ -118,6 +136,7 @@ impl Ring {
     /// starts no more and still waits for those in flight: the caller's lease must outlive them. If some are still in
     /// flight `patience` after `may_read` last held, it calls `stuck` about every second until they are over. (Not after
     /// it was first seen false: if this process was held up, the kernel's own time limit has been running meanwhile.)
+    #[cfg(test)]
     pub(crate) fn read_all(
         &self,
         segments: &[Segment],
@@ -224,10 +243,13 @@ mod tests {
             Err(e) if matches!(e.raw_os_error(), Some(sys::EPERM | sys::ENOSYS)) => return,
             Err(e) => panic!("{e}"),
         };
-        let buffer = [0u8; 4096];
-        sys::uring_register_memory(&ring.fd, &buffer).unwrap();
+        let buffer = Box::leak(Box::new([0u8; 4096]));
+        let address = buffer.as_mut_ptr().expose_provenance() as u64;
+        // SAFETY: the test reserves this writable allocation for the kernel for the
+        // process lifetime, including unwinding with a read still outstanding.
+        unsafe { sys::uring_register_memory(&ring.fd, buffer) }.unwrap();
         let segment = Segment {
-            buf_off: buffer.as_ptr().expose_provenance() as u64,
+            buf_off: address,
             dev_off: 0,
             len: 4096,
         };
@@ -268,11 +290,14 @@ mod tests {
             Err(e) if matches!(e.raw_os_error(), Some(sys::EPERM | sys::ENOSYS)) => return,
             Err(e) => panic!("{e}"),
         };
-        let buffer = [0u8; 4096];
-        sys::uring_register_memory(&ring.fd, &buffer).unwrap();
+        let buffer = Box::leak(Box::new([0u8; 4096]));
+        let address = buffer.as_mut_ptr().expose_provenance() as u64;
+        // SAFETY: the test reserves this writable allocation for the kernel for the
+        // process lifetime, including unwinding with a read still outstanding.
+        unsafe { sys::uring_register_memory(&ring.fd, buffer) }.unwrap();
         sys::lock_byte(&ring.device, 7).unwrap();
         ring.push(&Segment {
-            buf_off: buffer.as_ptr().expose_provenance() as u64,
+            buf_off: address,
             dev_off: 0,
             len: 4096,
         });

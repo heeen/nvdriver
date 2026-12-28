@@ -2,8 +2,7 @@
 
 use crate::sys::FiemapExtent;
 
-/// Granularity of a request: the NVMe controller page and the VRAM page a dma-buf is made of.
-pub(crate) const BLOCK: u64 = 4096;
+pub(crate) use crate::BLOCK;
 /// Largest single read.
 const CHUNK: u64 = 4 << 20;
 
