@@ -4147,7 +4147,8 @@ Existing entries keep their original numbers.
 
 ### SD-1916: opt-in override of Turing's BAR1 size straps
 - **Stock:** neither register is in the open 580.178.04 and 620.73.04 sources, so stock probably never writes the
-  straps (the closed binaries were not searched), and a Turing board offers a BAR1 of 64 to 256 MiB.
+  straps (the closed binaries were not searched), and many Turing boards offer a BAR1 of only 64 to 256 MiB (seen on
+  the RTX 2080). Not all: the CMP 50HX (TU102) has 16 GiB with stock.
 - **nvdriver:** with `turing_bar1_straps=1` the driver overrides them at probe and after every reset or resume, so the
   board offers BAR1 sizes up to one that covers its video memory. BAR1 gets that size only if a resize succeeds:
   `nv_rs_pci_open` skips the primary display, and the bridges need the room. Off by default. The encoding comes from
@@ -4158,7 +4159,9 @@ Existing entries keep their original numbers.
 - **Why:** after such a resize the whole video memory is visible to the CPU and to other PCIe devices.
 - **Stock's likely reason:** guess: a product decision, boards of that time were not validated with a large BAR1.
 - **Suspect it when:** `turing_bar1_straps=1` is set and BAR1 has no address, or memory decode stays off after a
-  resume or a reset.
+  resume or a reset. Or when it was set earlier and CPU accesses above 256 MiB of BAR1 fail after a reset: the override
+  and the large assignment outlive the module, and without the option nothing repairs the BAR after the reset. Reboot
+  before loading a driver without the option.
 - **Code:** `kernel-open/nvidia/turing_bar1.c`.
 - **Status:** open.
 
