@@ -2672,8 +2672,8 @@ impl Ga10xGpu {
 
     /// The transport runs and an RPC may be risked ([`Ga10xGsp::may_send_optional_rpc`]).
     pub(crate) fn transport_answers(&mut self) -> bool {
-        // SAFETY: `transport_running` found `self.gsp` non-null, so it is this GPU's `Ga10xGsp`; the
-        // reference does not outlive the expression.
+        // SAFETY: `transport_running` found `self.gsp` non-null, so it is this GPU's `Ga10xGsp`. It is reached only
+        // through this `Ga10xGpu`, which is borrowed mutably here, and the reference does not outlive the expression.
         self.transport_running() && unsafe { (*self.gsp).may_send_optional_rpc() }
     }
 
