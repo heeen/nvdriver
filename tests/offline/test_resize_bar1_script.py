@@ -167,6 +167,15 @@ class ResizeBar1(unittest.TestCase):
         self.assertEqual((driver / "bind").read_text(), f"{GPU}\n")
         self.assertEqual(self.config.read_bytes(), old)
 
+    def test_a_driver_that_stays_loaded_does_not_get_another_gpu_at_the_same_address(self):
+        driver, _ = self.loaded_driver(unbind_works=False)
+        gpu = self.port / GPU
+        (self.fake / "bin/rmmod").write_text(f'#!/bin/sh\nmv "{gpu}" "$FAKE/removed" && cp -r "$FAKE/removed" "{gpu}"\nfalse\n')
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"{GPU}: not bound to nvidia_rs again", r.stdout)
+        self.assertFalse((driver / "bind").exists())
+
     def test_a_module_on_top_of_the_driver_keeps_the_gpu_bound(self):
         driver, module = self.loaded_driver()
         (module / "holders/nvidia_rs_modeset").mkdir()

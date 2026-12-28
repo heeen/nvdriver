@@ -63,9 +63,11 @@ rs=/sys/bus/pci/drivers/nvidia_rs unbound=""
 if [ -n "$(ls /sys/module/nvidia_rs/holders 2>/dev/null)" ]; then
   echo "FATAL: nvidia_rs is still used by: $(ls /sys/module/nvidia_rs/holders | tr '\n' ' ')"; exit 1
 fi
+device_id() { stat -L -c %i "/sys/bus/pci/devices/$1" 2>/dev/null; } # another one after a remove and rescan
 for dev in "$rs"/*:*; do
   [ -e "$dev" ] || continue
-  echo "${dev##*/}" > "$rs/unbind" && unbound="$unbound ${dev##*/}"
+  dev=${dev##*/} id=$(device_id "${dev##*/}")
+  echo "$dev" > "$rs/unbind" && unbound="$unbound $dev=$id"
 done
 # work queued by the last clients drops its references a little later
 for _ in $(seq 60); do
@@ -79,7 +81,9 @@ for m in "${DRIVER_MOD}" nvidia nvidia_rs nouveau; do
   lsmod | grep -q "^${m} " || continue
   echo "FATAL: ${m} module still loaded"
   for dev in $unbound; do
-    echo "$dev" > "$rs/bind" || echo "  $dev: not bound to nvidia_rs again"
+    id=${dev#*=} dev=${dev%%=*}
+    [ -n "$id" ] && [ "$(device_id "$dev")" = "$id" ] && echo "$dev" > "$rs/bind" ||
+      echo "  $dev: not bound to nvidia_rs again"
   done
   exit 1
 done

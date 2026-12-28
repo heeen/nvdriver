@@ -411,4 +411,3 @@ out:
         dev_warn(&pdev->dev, "turing_bar1_straps: cannot turn memory decode back off\n");
     return ret;
 }
-
