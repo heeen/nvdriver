@@ -206,6 +206,8 @@ def parse_dump(lines, prefix):
         b = None if s else _BLOB_TAIL.match(tail)
         if not s and not b:
             continue
+        if tag.startswith("RESUME_BOOTERLOAD_RESULT."):
+            continue
         if explicit:
             new = tag == ATTEMPT_START
         else:
@@ -355,7 +357,9 @@ def section_libos(out, stock, ours):
             out.append("  %s: LIBOSARGS.count = %d but %d entries reassembled MISSING"
                        % (who, count, len(entries)))
             tally.missing += 1
-    if len(ea) == len(eb):
+    if a is None or b is None or tally.missing:
+        out.append("  entry count: stock=%d ours=%d MISSING" % (len(ea), len(eb)))
+    elif len(ea) == len(eb):
         out.append("  entry count: %d (match)" % len(ea))
     else:
         out.append("  entry count: stock=%d ours=%d DIFF" % (len(ea), len(eb)))

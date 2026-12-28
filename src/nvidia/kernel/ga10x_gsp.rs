@@ -4475,7 +4475,6 @@ impl Ga10xGsp {
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
         // SAFETY: no arguments; reads a module parameter.
         self.strict = self.gmc && unsafe { nv_rs_gsp_strict_enabled() };
-        self.boot_dump = self.gmc && gsp_boot_dump::param_enabled();
         if self.gmc {
             // GMCAPI: Booters follow the profile's [`BooterSet`]. GSP-RM still comes from the
             // profile's FirmwareSet paths.
@@ -5221,9 +5220,9 @@ impl Ga10xGsp {
     /// The part of `kgspBootstrap_TU102` that a boot and a resume share: Booter Load with the address of `GspFwWprMeta`
     /// or `GspFwSRMeta`, then the check that GSP-RM runs.
     #[inline(never)]
-    fn booter_load(&mut self, meta: u64) -> Result<(), i32> {
+    fn booter_load(&mut self, meta: u64, phase: gsp_boot_dump::BooterPhase) -> Result<(), i32> {
         let (m0, m1) = self.run(0, SEC2, meta as u32, Some((meta >> 32) as u32))?;
-        self.boot_dump_booter_result(m0, m1);
+        self.boot_dump_booter_result(phase, m0, m1);
         if m0 != 0 {
             self.error(
                 b"booter-load: mailbox (mbox0, mbox1)\0",
@@ -5252,7 +5251,6 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
-        self.boot_dump_start();
         if !self.turing() {
             self.setup_sysmem_flush()?;
         }
@@ -5512,7 +5510,7 @@ impl Ga10xGsp {
             })?;
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-            self.booter_load(meta_dma)?;
+            self.booter_load(meta_dma, gsp_boot_dump::BooterPhase::Cold)?;
         }
         self.running = true;
         if self.gmc {
@@ -6927,6 +6925,7 @@ impl Ga10xGsp {
         let end = now_ns() + STATUS_LINK_TIMEOUT_US * 1000;
         let mut hdr = [0u8; msgq_gmc::TX_HEADER_BYTES];
         // once a second from here: a slow pre-Booter phase must not show as time spent waiting
+        self.boot_dump_scalar(c"INITDONE.t0_ns", t0);
         let mut last_wait_dump = now_ns();
         loop {
             self.shm.read(&mut self.dma, stat, &mut hdr)?;
@@ -8291,6 +8290,8 @@ pub(crate) fn boot(
             0,
         );
     }
+    g.boot_dump = g.gmc && gsp_boot_dump::param_enabled();
+    g.boot_dump_start();
     // refused before the DMA context and bus mastering, so the refusal leaves the device as it was
     let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot0, boot42);

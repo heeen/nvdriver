@@ -357,7 +357,7 @@ impl Ga10xGsp {
             let meta = self.save.meta.addr();
             self.wait_gfw_boot_and_set_time()
                 .and_then(|()| self.run_ad10x_scrubber_if_needed())
-                .and_then(|()| self.booter_load(meta))
+                .and_then(|()| self.booter_load(meta, gsp_boot_dump::BooterPhase::Resume))
         } else {
             // the core is halted, so the boot firmware of the last boot is not read any more
             self.fmc.free(&mut self.dma);

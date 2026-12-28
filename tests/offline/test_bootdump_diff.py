@@ -252,6 +252,40 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertIn("  ours: last entry incomplete (16 of 32 bytes) MISSING", out)
         self.assertIn("  ours: LIBOSARGS.count = 2 but 1 entries reassembled MISSING", out)
         self.assertEqual(tally.missing, 2)
+        full = bootdump_diff.parse_dump(blob_lines("P", "LIBOSARGS", whole, 1.0)
+                                        + ["P LIBOSARGS.count = 0x2"], "P")
+        out = []
+        tally = bootdump_diff.section_libos(out, full, cut)
+        self.assertIn("  entry count: stock=2 ours=1 MISSING", out)
+        self.assertEqual(tally.diff, 0)
+        self.assertEqual(bootdump_diff.section_libos([], full, one).diff, 1)
+
+    def test_driver_dump_sites(self):
+        kernel = TOOL.parents[1] / "src/nvidia/kernel"
+        driver = (kernel / "ga10x_gsp.rs").read_text()
+        sleep = (kernel / "ga10x_gsp/sleep.rs").read_text()
+        emitter = (kernel / "gsp_boot_dump.rs").read_text()
+        self.assertEqual(driver.count("boot_dump_start();"), 1)
+        self.assertLess(driver.index("g.boot_dump = g.gmc"), driver.index("g.boot_dump_start();"))
+        self.assertLess(driver.index("g.boot_dump_start();"), driver.index("g.init()"))
+        self.assertLess(driver.index('c"INITDONE.t0_ns"'), driver.index("let mut last_wait_dump"))
+        self.assertIn("booter_load(meta_dma, gsp_boot_dump::BooterPhase::Cold)", driver)
+        self.assertIn("booter_load(meta, gsp_boot_dump::BooterPhase::Resume)", sleep)
+        load = driver.split("fn booter_load(", 1)[1]
+        self.assertLess(load.index("boot_dump_booter_result(phase, m0, m1)"), load.index("if m0 != 0"))
+        for phase, prefix in (("Cold", "BOOTERLOAD_RESULT"), ("Resume", "RESUME_BOOTERLOAD_RESULT")):
+            tags = emitter.split(f"BooterPhase::{phase} => (", 1)[1].split(")", 1)[0]
+            for field in ("mailbox0", "mailbox1", "status"):
+                self.assertIn(f'c"{prefix}.{field}"', tags)
+
+    def test_resume_preserves_cold_boot_and_marker_only_retry(self):
+        lines = ["P BOOT.start_ns = 1", "P BOOTERLOAD_RESULT.status = 0",
+                 "P RESUME_BOOTERLOAD_RESULT.status = 0xffff"]
+        dump = bootdump_diff.parse_dump(lines, "P")
+        self.assertEqual(dump.attempts, 1)
+        self.assertEqual(dump.scalars["BOOTERLOAD_RESULT.status"], 0)
+        retry = bootdump_diff.parse_dump(lines + ["P BOOT.start_ns = 2"], "P")
+        self.assertEqual(retry.scalars, {"BOOT.start_ns": 2})
 
     def test_msgq_after_the_booter_stays_in_its_attempt(self):
         """Stock order: MSGQ.* from the status-queue wait loop after t0 belong to the same boot; the next WPRMETA
