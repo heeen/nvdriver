@@ -430,17 +430,17 @@ int main(void) {
     dev.notify_ready = true;
     assert(!kms_head_lut_retired(&dev, &hs));
     core_latched = true;
-    armed[NVDISP_WIN_C37_SET_CONTEXT_DMA_INPUT_LUT / 4] = dev.lut_mem[5]->rm_ctxdma_handle;
+    armed_lut[NVDISP_WIN_C37_SET_CONTEXT_DMA_INPUT_LUT / 4] = dev.lut_mem[5]->rm_ctxdma_handle;
     assert(!kms_head_lut_retired(&dev, &hs));
-    armed[NVDISP_WIN_C37_SET_CONTEXT_DMA_INPUT_LUT / 4] = 0;
+    armed_lut[NVDISP_WIN_C37_SET_CONTEXT_DMA_INPUT_LUT / 4] = 0;
     assert(kms_head_lut_retired(&dev, &hs));
 
     /* C97E needs the complete physical address of the later armed ILUT. */
     family = KMS_LUT_C97;
     dev.lut_mem[4]->vram_offset += 1ULL << 32;
-    armed[NVDISP_WIN_SET_SURF_LO_ILUT / 4] = (u32)dev.lut_mem[4]->vram_offset | 5U;
+    armed_lut[NVDISP_WIN_SET_SURF_LO_ILUT / 4] = (u32)dev.lut_mem[4]->vram_offset | 5U;
     assert(!kms_head_lut_retired(&dev, &hs));
-    armed[NVDISP_WIN_SET_SURF_HI_ILUT / 4] = 1U;
+    armed_lut[NVDISP_WIN_SET_SURF_HI_ILUT / 4] = 1U;
     assert(kms_head_lut_retired(&dev, &hs));
     family = KMS_LUT_C57;
 
