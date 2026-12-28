@@ -2625,11 +2625,7 @@ impl Ga10xGsp {
         while left > 0 {
             let end = now_ns() + 1_000_000_000;
             let free = loop {
-                let rptr = self.shm_rd32(q.cmdq_read_ptr()) % cnt;
-                let mut free = rptr + cnt - wptr - 1;
-                if free >= cnt {
-                    free -= cnt;
-                }
+                let free = self.cmdq_room(wptr);
                 if free >= 1 {
                     break free;
                 }
@@ -2653,6 +2649,13 @@ impl Ga10xGsp {
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
         self.wr(GSP + 0xc00, 0); // NV_PGSP_QUEUE_HEAD(0): the doorbell
         Ok(())
+    }
+
+    /// Free pages of the command queue with the write pointer at `wptr` (below the queue's page count).
+    fn cmdq_room(&self, wptr: u32) -> u32 {
+        let q = self.queues;
+        let rptr = self.shm_rd32(q.cmdq_read_ptr()) % q.count;
+        (rptr + q.count - wptr - 1) % q.count
     }
 
     fn msgq_used(&self) -> u32 {
@@ -3915,10 +3918,15 @@ impl Ga10xGsp {
         drained
     }
 
-    /// Whether an RPC that teardown can do without may be sent: none is overdue ([`Self::rpc_timed_out`]), and one more
-    /// timeout would not make GSP-RM fatal, which would keep the unload request from being sent.
+    /// Whether a one-page RPC that teardown can do without may be sent: none is overdue ([`Self::rpc_timed_out`]), and
+    /// it would not keep the unload request from being sent, neither by one more timeout, which could make GSP-RM fatal,
+    /// nor by taking the last free page of the command queue.
     pub(crate) fn may_send_optional_rpc(&self) -> bool {
-        !self.rpc_timed_out && self.rpc_timeouts.saturating_add(1) < RPC_TIMEOUT_RESET_THRESHOLD
+        let wptr = self.shm_rd32(self.queues.cmdq_write_ptr());
+        !self.rpc_timed_out
+            && self.rpc_timeouts.saturating_add(1) < RPC_TIMEOUT_RESET_THRESHOLD
+            && wptr < self.queues.count
+            && self.cmdq_room(wptr) >= 2
     }
 
     /// Keeps [`Self::rpc_timed_out`]: a timeout sets it, a reply clears it, another error leaves it.
@@ -3994,6 +4002,9 @@ impl Ga10xGsp {
             }
         };
         self.note_rpc_outcome(r.as_ref().err().map(|e| e.0));
+        if matches!(r, Err((_, false))) {
+            return r; // not published: the flush would wait for room once more
+        }
         // an `ECC_NOTIFIER_WRITE_ACK` a record read during the wait raised (`_issueRpcAsync` from the handler)
         self.flush_async();
         r
@@ -7139,7 +7150,7 @@ fn with_test_transport_inner<T>(
     expect_running_after: bool,
     run: impl FnOnce(&mut Ga10xGsp) -> T,
 ) -> T {
-    let queues    = fw::Queues::new(3 * GSP_PAGE);
+    let queues    = fw::Queues::new(4 * GSP_PAGE); // three pages each, two of them free
     let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
     let mut elem  = std::vec![0; fw::MAX_ELEMENT_BYTES];
     let mut state = alloc_state().unwrap();
@@ -7494,6 +7505,13 @@ fn a_late_reply_shows_that_gsp_rm_answers() {
         // one timeout more would make GSP-RM fatal
         gsp.rpc_timeouts = RPC_TIMEOUT_RESET_THRESHOLD - 1;
         assert!(!gsp.may_send_optional_rpc());
+        gsp.rpc_timeouts = 0;
+        // the last free page of the command queue is for the unload request
+        let (q, wptr) = (gsp.queues, gsp.test_cmdq_writes());
+        for (room, may) in [(0, false), (1, false), (2, true)] {
+            gsp.shm_wr32(q.cmdq_read_ptr(), (wptr + 1 + room) % q.count).unwrap();
+            assert_eq!((gsp.cmdq_room(wptr), gsp.may_send_optional_rpc()), (room, may));
+        }
     });
 }
 
@@ -7507,6 +7525,10 @@ fn an_ack_that_waited_for_room_in_vain_counts_as_a_timeout() {
         assert!(!gsp.rpc_timed_out && gsp.ecc_acks_owed == 1);
         gsp.flush_async();
         assert!(gsp.rpc_timed_out);
+        // a request that found no room does not wait for the ack's once more
+        let tries = gsp.ecc_ack_tries;
+        assert_eq!(gsp.rpc_inplace(function::GSP_RM_CONTROL, &mut [0u8; 8], 8), Err(ETIMEDOUT));
+        assert_eq!((gsp.ecc_ack_tries, gsp.ecc_acks_owed), (tries, 1));
     });
 }
 

@@ -280,9 +280,9 @@ fn time_map(g: &mut Ga10xGpu, phys: u64) -> Result<(u64, u64), i32> {
 /// or frees its tables in the window (`nv_rs_uvm_vid_area_ending`); they stay there until the pool goes. The tables the
 /// caller still changes afterwards (dynamic BAR1) go the way they went without the window. The caller drops the pool and
 /// stops GSP-RM next, so a failure is only logged. The RPC waits up to 10 s for a stuck GSP-RM. It is not sent if an RPC
-/// timed out and none was answered since, or if one more timeout would make GSP-RM fatal and cost it the unload request:
-/// that leaves the entry in place, as a timeout here would, and nothing accesses BAR2 any more. After an `open` that got
-/// no reply for another reason, this sends the first withdrawal.
+/// timed out and none was answered since, or if it could cost GSP-RM the unload request (one more timeout would make it
+/// fatal, or only one page of the command queue is free): that leaves the entry in place, as a timeout here would, and
+/// nothing accesses BAR2 any more. After an `open` that got no reply for another reason, this sends the first withdrawal.
 #[inline(never)]
 pub(crate) fn close(g: &mut Ga10xGpu) {
     let block = core::mem::take(&mut g.bar2_tables);
@@ -434,10 +434,10 @@ mod tests {
     fn close_sends_nothing_after_an_rpc_that_timed_out() {
         // asserts that no RPC was sent
         with_test_running_no_send_transport(|gsp| {
+            assert!(gsp.may_send_optional_rpc());
             gsp.set_test_cmdq_full(true);
             with_test_control_gpu(0x7777_0045, gsp, || {
                 let g = get(0x7777_0045).expect("test gpu");
-                assert!(g.transport_answers());
                 assert_eq!(g.update_bar2_root(0), Err(crate::ga10x_gsp::ETIMEDOUT));
                 assert!(g.transport_running() && !g.transport_answers());
             });
