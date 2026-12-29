@@ -887,22 +887,25 @@ fn sent_messages_have_every_releases_layout() {
             );
         }
 
-        let n = gsp_rpc::UnloadingGuestDriverPayload {
-            in_pm_transition: true,
-            gc6_entering: false,
-            new_level: 3,
+        // one flag at a time: set together, they could trade places
+        for (pm, gc6) in [(true, false), (false, true)] {
+            let n = gsp_rpc::UnloadingGuestDriverPayload {
+                in_pm_transition: pm,
+                gc6_entering: gc6,
+                new_level: 3,
+            }
+            .encode_v1(&mut b)
+            .unwrap();
+            check(
+                "rpc_unloading_guest_driver",
+                &b[..n],
+                &[
+                    ("bInPMTransition", 1, u64::from(pm)),
+                    ("bGc6Entering", 1, u64::from(gc6)),
+                    ("newLevel", 4, 3),
+                ],
+            );
         }
-        .encode_v1(&mut b)
-        .unwrap();
-        check(
-            "rpc_unloading_guest_driver",
-            &b[..n],
-            &[
-                ("bInPMTransition", 1, 1),
-                ("bGc6Entering", 1, 0),
-                ("newLevel", 4, 3),
-            ],
-        );
 
         let n = gsp_rpc::RmControlHeader {
             client: 0x1234_5678,
