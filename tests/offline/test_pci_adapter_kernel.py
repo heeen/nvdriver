@@ -994,6 +994,16 @@ static void test_pm_holds_and_runtime_err_recovery(void)
     assert(M.pm_rt_put_noidle_calls == put_before + 1);
     pdev.current_state = PCI_D0;
 
+    /* Suspended, recovered by AER, resumed, then a reset that fails: the last disable takes the only reference,
+     * and power_get is refused with the device in D0. */
+    assert(nv_rs_pci_set_enabled(p, false, false) == 0 && !pdev.enabled);
+    assert(nv_rs_pci_set_enabled(p, true, false) == 0 && pdev.enabled);
+    assert(nv_rs_pci_set_enabled(p, true, false) == 0 && pdev.enabled);
+    assert(nv_rs_pci_set_enabled(p, false, true) == 0 && !pdev.enabled);
+    int gets_before = M.pm_rt_resume_get_calls;
+    assert(nv_rs_pci_power_get(p) == -EIO && M.pm_rt_resume_get_calls == gets_before);
+    assert(nv_rs_pci_set_enabled(p, true, false) == -EIO && !pdev.enabled);
+
     nv_rs_pci_mark_removed(p);
     assert(M.cancel_work_calls == 1);
     nv_rs_pci_put(p);
