@@ -75,7 +75,6 @@ impl Device {
 #[derive(Debug)]
 pub(crate) struct LeasedFile {
     file: File,
-    pub(crate) size: u64,
 }
 
 impl LeasedFile {
@@ -117,15 +116,7 @@ impl LeasedFile {
             .open(format!("/proc/self/fd/{}", client.as_raw_fd()))
             .map_err(Refusal::call("reopen file"))?;
         take_lease(&file).map_err(Refusal::call("read lease (is the file open for writing?)"))?;
-        let flags = sys::inode_flags(&file).map_err(Refusal::call("FS_IOC_GETFLAGS"))?;
-        if flags & UNREADABLE_INODE_FLAGS != 0 {
-            return Err(Refusal::new(
-                sys::EOPNOTSUPP,
-                format!("inode flags {flags:#x}"),
-            ));
-        }
-        let size = file.metadata().map_err(Refusal::call("fstat"))?.len();
-        Ok(Self { file, size })
+        Ok(Self { file })
     }
 
     pub(crate) fn file(&self) -> &File {
@@ -137,20 +128,31 @@ impl LeasedFile {
         sys::read_delegation_held(&self.file)
     }
 
-    /// To be called once the file is immutable: finds those whom the flag came too late for.
-    pub(crate) fn check_settled(&self) -> Result<(), Refusal> {
+    /// To be called once the file is immutable: finds those whom the flag came too late for, and only now looks at what
+    /// they may have changed. `end` is where the range to read ends, `None` if beyond any file.
+    pub(crate) fn check_settled(&self, end: Option<u64>) -> Result<(), Refusal> {
         // Taking the lease again fails if the file is open for writing, also if that open still waits for the lease.
         take_lease(&self.file).map_err(Refusal::call("a writer came first"))?;
-        // A deleted file loses its blocks when it is closed for the last time, immutable or not.
-        match self
-            .file
-            .metadata()
-            .map_err(Refusal::call("fstat"))?
-            .nlink()
-        {
-            0 => Err(Refusal::new(sys::ESTALE, "the file is deleted")),
-            _ => Ok(()),
+        let flags = sys::inode_flags(&self.file).map_err(Refusal::call("FS_IOC_GETFLAGS"))?;
+        if flags & UNREADABLE_INODE_FLAGS != 0 {
+            return Err(Refusal::new(
+                sys::EOPNOTSUPP,
+                format!("inode flags {flags:#x}"),
+            ));
         }
+        let meta = self.file.metadata().map_err(Refusal::call("fstat"))?;
+        // A deleted file loses its blocks when it is closed for the last time, immutable or not.
+        if meta.nlink() == 0 {
+            return Err(Refusal::new(sys::ESTALE, "the file is deleted"));
+        }
+        // Bytes past the end of the file in its last block are not the file's data.
+        if end.is_none_or(|end| end > meta.len()) {
+            return Err(Refusal::new(
+                sys::EINVAL,
+                "range is outside the file's whole blocks",
+            ));
+        }
+        Ok(())
     }
 
     /// The reads that bring `[file_off, file_off + len)` to `buf_off`.
@@ -270,7 +272,6 @@ mod tests {
         }
         let client = File::open(&temp.0).unwrap();
         let leased = LeasedFile::lease(&client).unwrap();
-        assert_eq!(leased.size, 8192);
         assert!(sys::drop_delegation(&client).is_err());
         assert!(leased.lease_held());
 
@@ -347,29 +348,41 @@ mod tests {
     }
 
     #[test]
-    fn finds_a_waiting_writer_and_a_deleted_file() {
+    fn finds_writers_and_what_they_changed() {
         let temp = TempFile::new("settled");
         if !delegations_supported(&File::open(&temp.0).unwrap()) {
             return;
         }
         let leased = LeasedFile::lease(&File::open(&temp.0).unwrap()).unwrap();
-        leased.check_settled().unwrap();
+        leased.check_settled(Some(8192)).unwrap();
         thread::scope(|scope| {
             // Waits for the lease.
             let writer = scope.spawn(|| OpenOptions::new().write(true).open(&temp.0));
             while leased.lease_held() {
                 thread::yield_now();
             }
-            let errno = leased.check_settled().map_err(|refusal| refusal.errno);
+            let errno = leased
+                .check_settled(Some(8192))
+                .map_err(|refusal| refusal.errno);
             drop(leased);
             writer.join().unwrap().unwrap();
             assert_eq!(errno, Err(sys::EAGAIN));
         });
 
+        // Only whole blocks inside the file.
+        let leased = LeasedFile::lease(&File::open(&temp.0).unwrap()).unwrap();
+        for end in [None, Some(8193)] {
+            assert_eq!(leased.check_settled(end).unwrap_err().errno, sys::EINVAL);
+        }
+        drop(leased);
+
         let client = File::open(&temp.0).unwrap();
         fs::remove_file(&temp.0).unwrap();
         let leased = LeasedFile::lease(&client).unwrap();
-        assert_eq!(leased.check_settled().unwrap_err().errno, sys::ESTALE);
+        assert_eq!(
+            leased.check_settled(Some(8192)).unwrap_err().errno,
+            sys::ESTALE
+        );
     }
 
     /// Run as root with TEST_RO_FS a file on an ext4 that is mounted read-only, and TEST_RO_MOUNT a file on a read-only

@@ -138,13 +138,6 @@ impl Broker {
         }
 
         let file = LeasedFile::open(fd, &self.device, self.client)?;
-        // Bytes past the end of the file in its last block are not the file's data.
-        if file_off.checked_add(len).is_none_or(|end| end > file.size) {
-            return Err(Refusal::new(
-                sys::EINVAL,
-                "range is outside the file's whole blocks",
-            ));
-        }
         immutable::protect(file.file(), self.ring.device())
             .map_err(Refusal::call("make the file immutable"))?;
         let result = self.read_protected(&file, file_off, buf_off, len);
@@ -163,7 +156,7 @@ impl Broker {
         buf_off: u64,
         len: u64,
     ) -> Result<(), Refusal> {
-        file.check_settled()?;
+        file.check_settled(file_off.checked_add(len))?;
         let segments = file.segments(file_off, buf_off, len)?;
         self.ring.read_all(&segments, || file.lease_held())?;
         if file.segments(file_off, buf_off, len)? != segments {
