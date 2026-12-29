@@ -297,8 +297,8 @@ def diff_fields(out, fields, stock, ours, tally, base=0, indent="  ", hints=()):
 
 
 def without_line_padding(blob, size):
-    """`blob` without the zero bytes that pad its last 16-byte line past `size` (the stock printer always pads a
-    line, ours prints what is left: both are the structure's `size` bytes)."""
+    """`blob` without the zero bytes that pad its last 16-byte line past `size`, which only the stock printer
+    adds (ours prints what is left)."""
     if blob is not None and size < len(blob) <= -(-size // 16) * 16 and all(v == 0 for v in blob[size:]):
         return blob[:size]
     return blob
@@ -307,7 +307,7 @@ def without_line_padding(blob, size):
 def section_fixed(out, title, tag, fields, size, stock, ours):
     """Diff a fixed-size structure; returns its Tally."""
     tally = Tally()
-    a, b = (without_line_padding(d.blob(tag), size) for d in (stock, ours))
+    a, b = without_line_padding(stock.blob(tag), size), ours.blob(tag)
     out.append("== %s (%s, %d bytes) ==" % (title, tag, size))
     for who, blob in (("stock", a), ("ours", b)):
         if blob is None:
