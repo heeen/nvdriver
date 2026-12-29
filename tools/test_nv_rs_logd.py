@@ -897,6 +897,15 @@ class RotationBudget(unittest.TestCase):
             finally:
                 os.close(reader)
 
+    def test_a_failed_open_leaves_no_descriptor(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "state.json")
+            for name in ("fstat", "fchmod", "ftruncate"):
+                before = os.listdir("/proc/self/fd")
+                with self.subTest(name), unittest.mock.patch.object(d.os, name, side_effect=OSError(errno.EIO, name)):
+                    self.assertRaises(OSError, d.open_private, path, "w")
+                self.assertEqual(os.listdir("/proc/self/fd"), before)
+
     def test_a_leftover_temporary_does_not_keep_the_state_from_being_saved(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, "state.json")

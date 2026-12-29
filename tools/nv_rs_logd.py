@@ -162,23 +162,29 @@ def open_regular(path, flags):
     that belongs to another user or has a second name is an error too: that user could still read what is written
     there, or have chosen what is read."""
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, FILE_MODE)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        if st.st_uid != os.geteuid() or st.st_nlink != 1:
+            raise PermissionError(errno.EPERM, "file of another user, or with a second name", path)
+    except BaseException:
         os.close(fd)
-        raise OSError(errno.EINVAL, "not a regular file", path)
-    if st.st_uid != os.geteuid() or st.st_nlink != 1:
-        os.close(fd)
-        raise PermissionError(errno.EPERM, "file of another user, or with a second name", path)
+        raise
     return fd
 
 
 def open_private(path, mode="a"):
     """Open `path` for writing with mode 0600, including an existing file that was more open."""
     fd = open_regular(path, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else 0))
-    os.fchmod(fd, FILE_MODE)
-    if "a" not in mode:
-        os.ftruncate(fd, 0)
-    return os.fdopen(fd, mode)
+    try:
+        os.fchmod(fd, FILE_MODE)
+        if "a" not in mode:
+            os.ftruncate(fd, 0)
+        return os.fdopen(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def privatize_tree(root):
