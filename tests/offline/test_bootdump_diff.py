@@ -226,6 +226,13 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertEqual(dump.blob("WPRMETA"), [3])
         self.assertIsNone(dump.blob("GSPARGS"))
 
+    def test_a_retry_without_its_first_blob_line_is_still_a_retry(self):
+        lines = ["P WPRMETA 0 01", "P WPRMETA 1 02", "P GSPARGS 0 03", "P WPRMETA 1 04"]
+        dump = bootdump_diff.parse_dump(lines, "P")
+        self.assertEqual((dump.attempts, dump.blob("WPRMETA")), (2, [None, 4]))
+        self.assertIsNone(dump.blob("GSPARGS"))
+        self.assertEqual(bootdump_diff.parse_dump(lines[:3], "P").attempts, 1)
+
     def test_fmc_boots_count_as_attempts(self):
         """An FMC boot prints INITDONE.* alone: each is an attempt, and one after a Booter boot inherits nothing."""
         two = bootdump_diff.parse_dump(["P INITDONE.dt_ns = 5", "P INITDONE.dt_ns = 6"], "P")
