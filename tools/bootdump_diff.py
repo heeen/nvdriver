@@ -192,6 +192,8 @@ ATTEMPT_START = "BOOT.start_ns"
 ATTEMPT_PRE_BOOTER_END = "BOOTERLOAD.t0_ns"
 ATTEMPT_TAIL_TAGS = ("BOOTERLOAD_RESULT.", "MSGQ.", "INITDONE.")
 ATTEMPT_REPEATED_TAGS = ("INITDONE.wait_",)
+# No structure compared here is that large: a higher offset is a garbled line, and its bytes count as missing.
+MAX_BLOB_OFFSET = 1 << 20
 
 
 def parse_dump(lines, prefix):
@@ -205,7 +207,10 @@ def parse_dump(lines, prefix):
     for tag, tail in records:
         s = _SCALAR_TAIL.match(tail)
         b = None if s else _BLOB_TAIL.match(tail)
-        if not s and not b:
+        if b and int(b.group(1), 0) > MAX_BLOB_OFFSET:
+            continue
+        # a start record that was cut off still ends the attempt before it
+        if not s and not b and tag != ATTEMPT_START:
             continue
         if tag.startswith("RESUME_BOOTERLOAD_RESULT."):
             continue
@@ -225,6 +230,7 @@ def parse_dump(lines, prefix):
         if s:
             dump.scalars[tag] = int(s.group(1), 0)
             pre_booter_done = pre_booter_done or tag == ATTEMPT_PRE_BOOTER_END
+        if not b:
             continue
         offset = int(b.group(1), 0)
         values = [int(tok, 16) for tok in b.group(2).split()]

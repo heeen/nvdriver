@@ -262,6 +262,18 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertIsNone(dump.blob("WPRMETA"))
         self.assertEqual(dump.scalars["INITDONE.dt_ns"], 0x10)
 
+    def test_a_cut_off_start_record_still_splits_the_capture(self):
+        first = ["P BOOT.start_ns = 5", "P WPRMETA 0 01", "P LIBOSARGS 0 02"]
+        for cut in ("P BOOT.start_ns =", "P BOOT.start_ns = 0x"):
+            dump = bootdump_diff.parse_dump(first + [cut], "P")
+            self.assertEqual((dump.attempts, dump.blobs, dump.scalars), (2, {}, {}), cut)
+            dump = bootdump_diff.parse_dump(first + [cut, "P WPRMETA 0 03"], "P")
+            self.assertEqual((dump.attempts, dump.blobs), (2, {"WPRMETA": {0: 3}}), cut)
+
+    def test_a_garbled_offset_does_not_make_a_huge_blob(self):
+        dump = bootdump_diff.parse_dump(["P WPRMETA 0 01 02", "P WPRMETA 0x10000000 03"], "P")
+        self.assertEqual((dump.attempts, dump.blob("WPRMETA")), (1, [1, 2]))
+
     def test_a_cut_off_libos_entry_is_missing_evidence(self):
         """A capture that lost the last 16-byte line of its second LibOS entry has one complete entry, like a
         capture of one entry, but the cut entry and the declared count are reported and counted as missing."""
