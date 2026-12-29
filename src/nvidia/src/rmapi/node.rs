@@ -3411,10 +3411,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         unmap: impl FnOnce() -> Result<(), u32>,
     ) -> Result<(), u32> {
         let (va, end) = (range.start, range.end);
-        self.classes
+        let split = self
+            .classes
             .split_bind(object, space, va, end)
             .map_err(|st| st.0)?;
-        unmap()?;
+        if let Err(st) = unmap() {
+            if let Some(split) = split {
+                self.classes.join_bind(split);
+            }
+            return Err(st);
+        }
         self.classes.cut_binds(os, engine, space, va, end);
         Ok(())
     }

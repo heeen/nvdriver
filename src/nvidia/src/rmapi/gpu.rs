@@ -7898,6 +7898,13 @@ pub struct BoundMemory {
     pub made: Option<DmaMapMade>,
 }
 
+/// A bind that [`GpuClasses::split_bind`] made two records of.
+pub(super) struct SplitBind {
+    left: usize,
+    right: usize,
+    whole: DmaMapRecord,
+}
+
 /// What a mapping's page table entries were made from, next to the backing ([`DmaMapRecord::made`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaMapMade {
@@ -12951,14 +12958,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     /// Before a memory mapper unmaps `[va, end)` of `(client, dma)`: no mapping of the RM API may be there. A bind that
-    /// goes on at both ends of the range becomes two, so that [`Self::cut_binds`] cannot fail.
+    /// goes on at both ends of the range becomes two, so that [`Self::cut_binds`] cannot fail; [`Self::join_bind`]
+    /// undoes that.
     pub(super) fn split_bind(
         &mut self,
         (client, dma): (u32, u32),
         (gpu, space_pdb, space_id): (u32, u64, u64),
         va: u64,
         end: u64,
-    ) -> Result<(), NvStatus> {
+    ) -> Result<Option<SplitBind>, NvStatus> {
         let mut around = None;
         for (idx, rec) in self.dma_maps.iter().enumerate() {
             let Some(rec) = rec.filter(|rec| !rec.pending_cleanup && rec.overlaps(va, end)) else {
@@ -12973,19 +12981,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
         let Some((idx, rec)) = around else {
-            return Ok(());
+            return Ok(None);
         };
         let left = va - rec.va;
         let backing = rec.phys_backing.ok_or(status::INVALID_STATE)?;
         if !self.memory.pin_bind(rec.phys_gpu, backing) {
             return Err(status::NO_MEMORY);
         }
-        if self.reserve_unconfirmed_dma_map(rec.skip(left)).is_none() {
+        let Some(right) = self.reserve_unconfirmed_dma_map(rec.skip(left)) else {
             self.memory.unpin_export(rec.phys_gpu, backing);
             return Err(status::NO_MEMORY);
-        }
+        };
         self.dma_map_set(idx, DmaMapRecord { size: left, ..rec });
-        Ok(())
+        Ok(Some(SplitBind {
+            left: idx,
+            right,
+            whole: rec,
+        }))
+    }
+
+    /// The unmap that [`Self::split_bind`] prepared has failed: the bind is one record with one pin again.
+    pub(super) fn join_bind(&mut self, split: SplitBind) {
+        let _ = self.dma_map_clear(split.right);
+        if let Some(backing) = split.whole.phys_backing {
+            self.memory.unpin_export(split.whole.phys_gpu, backing);
+        }
+        self.dma_map_set(split.left, split.whole);
     }
 
     /// Takes `[va, end)`, whose entries are gone, out of the binds. The memory of a bind that ends may be freed.

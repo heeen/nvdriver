@@ -348,8 +348,18 @@ fn mem_mapper_unmap_rejects_live_rmapi_dma_overlap() {
     let mut f = MapperFixture::new();
     let record = f.record_live_dma_map();
     f.bind(VA + SPAN, SPAN, 0);
-    let refused = Err(status::INVALID_ARGUMENT.0);
-    assert_eq!(f.unbind(VA + 0x1000, VA + 2 * SPAN, Ok(())), refused);
+    // Met through the address space or through the virtual object alone.
+    for (dma, pdb) in [(DMA, PDB), (DMA + 1, PDB), (DMA, PDB + 0x1000)] {
+        let refused = f.node.unbind_mem_mapper(
+            &mut f.os,
+            &mut f.engine,
+            (f.client, dma),
+            (GPU, pdb, SPACE),
+            VA + 0x1000..VA + 2 * SPAN,
+            || panic!("reached the hardware"),
+        );
+        assert_eq!(refused, Err(status::INVALID_ARGUMENT.0));
+    }
     assert_eq!(f.unbind(VA + SPAN, VA + 2 * SPAN, Ok(())), Ok(()));
     assert_eq!(
         f.node.classes.find_dma_map(f.client, DMA, PHYS, VA),
@@ -405,7 +415,8 @@ fn an_unbind_inside_a_bind_leaves_both_ends() {
 
     f.node.classes.fail_dma_map_record = false;
     assert_eq!(f.unbind(VA + P, VA + 2 * P, Err(5)), Err(5));
-    assert_eq!(f.binds(), [(VA, P, 0), (VA + P, 3 * P, 1)]);
+    assert_eq!(f.binds(), [(VA, 4 * P, 0)], "one bind again");
+    assert_eq!(f.node.classes.memory.export_pin_count(), 1);
     assert_eq!(f.unbind(VA + P, VA + 2 * P, Ok(())), Ok(()));
     assert_eq!(f.binds(), [(VA, P, 0), (VA + 2 * P, 2 * P, 2)]);
     assert_eq!(f.node.classes.memory.export_pin_count(), 2);
