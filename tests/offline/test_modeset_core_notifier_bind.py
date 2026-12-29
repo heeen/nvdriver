@@ -66,7 +66,7 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
         # kms_core_update_sync() relies on it: no notifier, no hw_channels_ready.
         self.assertEqual(re.findall(r"core_init_ok = (\w+)", init_fn), ["false", "nvdisp_pb_wait_idle"])
         self.assertLess(init_fn.index("if (dev->notify_ready && dev->disp_bar0 &&"), not_c9_pos)
-        self.assertEqual(re.findall(r"hw_channels_ready = (\w+);", source), ["core_init_ok", "false"])
+        self.assertEqual(re.findall(r"hw_channels_ready = (\w+);", source), ["core_init_ok", "false", "false"])
 
 
 if __name__ == "__main__":
