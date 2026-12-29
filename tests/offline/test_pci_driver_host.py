@@ -496,6 +496,7 @@ struct nv_rs_pci {
     bool removed;
     bool suspend_dma_revoked;
     bool bm_enabled;
+    bool recovery_failed;
     int bm_set_ret;
 };
 
@@ -667,7 +668,10 @@ void nv_rs_acpi_power_unregister(struct pci_dev *p) { (void)p; mock_acpi_unreg_c
 static int mock_hwmon_reg_calls = 0, mock_hwmon_unreg_calls = 0;
 int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed) {
     struct pci_dev *pdev = pci->pdev;
-    (void)failed;
+    if (failed)
+        pci->recovery_failed = true; /* for the lease's life, as in pci_adapter.c */
+    if (enable && pci->recovery_failed)
+        return -EIO;
     if (enable)
         return pci_is_enabled(pdev) ? 0 : pci_enable_device_mem(pdev);
     if (pdev->enabled)
@@ -982,6 +986,10 @@ static void test_aer_recovery(void)
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
     assert(mock_disable_dev_calls == 1 && !pdev.enabled);
     mock_verify_alive_ret = 0;
+    /* the lease stays refused, also when the GPU answers again */
+    assert(mock_lease.recovery_failed);
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT && !pdev.enabled);
+    mock_lease.recovery_failed = false; /* the next case starts with a new lease */
 
     /* 5. slot_reset: bus-master restore failure re-revokes suspend DMA and disables device */
     mock_owner.diagnostic_only = false;
@@ -990,7 +998,9 @@ static void test_aer_recovery(void)
     mock_disable_dev_calls = 0;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
     assert(mock_lease.suspend_dma_revoked && !pdev.enabled && mock_disable_dev_calls == 1);
+    assert(mock_lease.recovery_failed);
     mock_lease.bm_set_ret = 0;
+    mock_lease.recovery_failed = false;
 
     /* 6. slot_reset: diagnostic_only GPU keeps bus master OFF and DMA revoked, returns RECOVERED */
     mock_owner.diagnostic_only = true;

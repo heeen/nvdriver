@@ -1165,6 +1165,26 @@ Existing entries keep their original numbers.
   (`PARKED_CONTROLS`).
 - **Status:** open, off by default. The numbers are from an older local version on one RTX 3090, not from this one.
 
+### SD-1916: opt-in override of Turing's BAR1 size straps
+- **Stock:** neither register is in the open 580.178.04 and 620.73.04 sources, so stock probably never writes the
+  straps (the closed binaries were not searched), and many Turing boards offer a BAR1 of only 64 to 256 MiB (seen on
+  the RTX 2080). Not all: a CMP 50HX (TU102) offers 16 GiB with a community EFI unlock that runs before boot.
+- **nvdriver:** with `turing_bar1_straps=1` the driver overrides them at probe and after every reset or resume, so the
+  board offers BAR1 sizes up to one that covers its video memory. BAR1 gets that size only if a resize succeeds:
+  `nv_rs_pci_open` skips the primary display, and the bridges need the room. Off by default. The encoding comes from
+  NvStrapsReBar, not from the stock driver. If the board does not advertise the size afterwards, or that cannot be
+  read, the driver writes the old straps back, warns (`GPU did not take the ... strap override`) and goes on with the
+  BAR1 it has, as long as that matches its assigned size and address. More in
+  [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
+- **Why:** after such a resize the whole video memory is visible to the CPU and to other PCIe devices.
+- **Stock's likely reason:** guess: a product decision, boards of that time were not validated with a large BAR1.
+- **Suspect it when:** `turing_bar1_straps=1` is set and BAR1 has no address, or memory decode stays off after a
+  resume or a reset. Or when it was set earlier and CPU accesses above 256 MiB of BAR1 fail after a reset: the override
+  and the large assignment outlive the module, and without the option nothing repairs the BAR after the reset. Reboot
+  before loading a driver without the option.
+- **Code:** `kernel-open/nvidia/turing_bar1.c`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -4224,26 +4244,6 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** guess: it fills one record for all applications while it walks.
 - **Suspect it when:** a cold start works here with a ROM that stock refuses, or fails here with one that stock takes.
 - **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
-- **Status:** open.
-
-### SD-1916: opt-in override of Turing's BAR1 size straps
-- **Stock:** neither register is in the open 580.178.04 and 620.73.04 sources, so stock probably never writes the
-  straps (the closed binaries were not searched), and many Turing boards offer a BAR1 of only 64 to 256 MiB (seen on
-  the RTX 2080). Not all: a CMP 50HX (TU102) offers 16 GiB with a community EFI unlock that runs before boot.
-- **nvdriver:** with `turing_bar1_straps=1` the driver overrides them at probe and after every reset or resume, so the
-  board offers BAR1 sizes up to one that covers its video memory. BAR1 gets that size only if a resize succeeds:
-  `nv_rs_pci_open` skips the primary display, and the bridges need the room. Off by default. The encoding comes from
-  NvStrapsReBar, not from the stock driver. If the board does not advertise the size afterwards, or that cannot be
-  read, the driver writes the old straps back, warns (`GPU did not take the ... strap override`) and goes on with the
-  BAR1 it has, as long as that matches its assigned size and address. More in
-  [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
-- **Why:** after such a resize the whole video memory is visible to the CPU and to other PCIe devices.
-- **Stock's likely reason:** guess: a product decision, boards of that time were not validated with a large BAR1.
-- **Suspect it when:** `turing_bar1_straps=1` is set and BAR1 has no address, or memory decode stays off after a
-  resume or a reset. Or when it was set earlier and CPU accesses above 256 MiB of BAR1 fail after a reset: the override
-  and the large assignment outlive the module, and without the option nothing repairs the BAR after the reset. Reboot
-  before loading a driver without the option.
-- **Code:** `kernel-open/nvidia/turing_bar1.c`.
 - **Status:** open.
 
 ## System memory allocation
