@@ -754,6 +754,25 @@ class RotationBudget(unittest.TestCase):
         finally:
             d.ZSTD = saved
 
+    def test_the_archive_is_closed_before_it_gets_its_name(self):
+        real, open_then = d.os.replace, []
+
+        def watching(src, dst):
+            open_then.extend(fd for fd in os.listdir("/proc/self/fd")
+                             if os.path.lexists(f"/proc/self/fd/{fd}") and os.path.samefile(f"/proc/self/fd/{fd}", src))
+            real(src, dst)
+        with tempfile.TemporaryDirectory() as root:
+            src = os.path.join(root, "gsp-1.log")
+            with open(src, "w") as f:
+                f.write("hello\n")
+            d.os.replace = watching
+            try:
+                out = d.compress(src)
+            finally:
+                d.os.replace = real
+            self.assertTrue(os.path.exists(out))
+        self.assertEqual(open_then, [])
+
     def test_output_is_private_even_with_a_permissive_umask(self):
         old = os.umask(0o022)
         try:

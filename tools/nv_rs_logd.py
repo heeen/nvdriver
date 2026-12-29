@@ -265,7 +265,7 @@ def compress(path):
                 out.flush()
                 age = os.fstat(src.fileno())
                 os.utime(out.fileno(), ns=(age.st_atime_ns, age.st_mtime_ns))
-                os.replace(tmp, final)
+        os.replace(tmp, final)
     except Exception:
         try:
             os.unlink(tmp)
