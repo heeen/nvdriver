@@ -1529,6 +1529,15 @@ fn rm_staged_write_ambiguous(res: Result<u32, (i32, bool)>) -> bool {
 pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    /// [`Ga10xGsp::give_up_if_stopped`]. The caller holds the node lock.
+    pub(crate) fn give_up_stopped_gsp(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: `gsp` is live while the slot is published, which the node lock keeps so; no other reference to it
+            // exists.
+            unsafe { (*self.gsp).give_up_if_stopped() };
+        }
+    }
+
     /// Returns a shared reference to this GPU's out-of-line `Events` state.
     pub(crate) fn events(&self) -> &Events {
         // SAFETY: `self.ev` is initialized from `Heap::<Events>::zeroed().into_raw()` when

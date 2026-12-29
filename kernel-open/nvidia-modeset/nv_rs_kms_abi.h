@@ -207,6 +207,7 @@ struct nv_rs_kms_bar1_revoker {
 		      bool has_deadline, unsigned long deadline);
 	int (*restore)(struct nv_rs_kms_bar1_revoker *rev, bool has_deadline,
 		       unsigned long deadline);
+	bool text_console;    /* gets a new window after a suspend (kms_renew_bar1_windows) */
 };
 
 struct nv_rs_kms_memory {

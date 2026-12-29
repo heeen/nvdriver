@@ -66,7 +66,7 @@ static int saved;
 static void drm_kms_helper_poll_disable(struct drm_device *d);
 static void drm_kms_helper_poll_enable(struct drm_device *d);
 static int drm_mode_config_helper_suspend(struct drm_device *d) {
-    assert(d->refs == 1);
+    assert(d->refs == 1 && d->sections == 1); /* the removal waits for the section, then drops suspend_state */
     nv_rs_drm_cb_vblank(0x200, 1); /* the head that goes off completes */
     if (off_fails)
         return -5;
@@ -76,7 +76,7 @@ static int drm_mode_config_helper_suspend(struct drm_device *d) {
     return 0;
 }
 static int drm_mode_config_helper_resume(struct drm_device *d) {
-    assert(d->refs == 1 && d->mode_config.suspend_state == &saved);
+    assert(d->refs == 1 && d->sections == 1 && d->mode_config.suspend_state == &saved);
     d->mode_config.suspend_state = NULL;
     drm_kms_helper_poll_enable(d);
     if (session_down)
@@ -88,7 +88,7 @@ static int drm_mode_config_helper_resume(struct drm_device *d) {
 static void drm_kms_helper_poll_disable(struct drm_device *d) { assert(d->refs == 1); polls--; nv_rs_drm_cb_vblank(0x200, 1); }
 static void drm_kms_helper_poll_enable(struct drm_device *d) { assert(d->refs == 1); polls++; }
 static void drm_kms_helper_hotplug_event(struct drm_device *d) {
-    assert(d->refs == 1 && d->sections == 1 && !d->locked);
+    assert(d->refs == 1 && d->sections >= 1 && !d->locked);
     nv_rs_drm_cb_vblank(0x200, 1); /* the head it lights completes */
     events++;
 }
@@ -148,6 +148,11 @@ int main(void) {
     nv_rs_drm_cb_hotplug(0x300, 1); /* not ours */
     drm[1].unplugged = true;
     nv_rs_drm_cb_hotplug(0x200, 1);
+    drm[1].mode_config.suspend_state = &saved; /* the removal's now */
+    int polls_before = polls;
+    nv_rs_drm_cb_gpu_resume(0x200);
+    nv_rs_drm_cb_gpu_suspend(0x200);
+    assert(drm[1].mode_config.suspend_state == &saved && polls == polls_before);
     modeset = false;
     nv_rs_drm_cb_hotplug(0x100, 1);
     assert(events == 2 && !nv_rs_drm_list_lock.held);

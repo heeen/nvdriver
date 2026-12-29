@@ -4070,7 +4070,8 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     }
 }
 
-/// A system suspend begins: the teardown of the GSP-RM session keeps the display module's device and framebuffers.
+/// A system suspend begins: the teardown of the GSP-RM session keeps the display module's device and framebuffers. The
+/// display's own teardown comes next and does not wait for a GSP-RM that has stopped.
 ///
 /// # Safety
 /// The caller holds `nv_rs_rmapi_node_lock` and no reference to the node.
@@ -4079,6 +4080,9 @@ pub(crate) unsafe fn keep_modeset_devices_locked(gpu_id: u32) {
     // SAFETY: the caller's contract
     if let Some(node) = unsafe { live_rmapi_node_mut() } {
         node.gpus.set_display_asleep(gpu_id, true);
+    }
+    if let Some(g) = crate::ga10x::get(gpu_id) {
+        g.give_up_stopped_gsp();
     }
 }
 

@@ -1372,6 +1372,7 @@ static void nv_rs_gem_attach_bar1_revoker_fn(
 	nv_gem->bar1_revoker.revoke = revoke_fn;
 	nv_gem->bar1_revoker.commit = commit_fn;
 	nv_gem->bar1_revoker.restore = restore_fn;
+	nv_gem->bar1_revoker.text_console = nv_gem->is_fbdev_client;
 	mutex_lock(&nv_gem->kms_mem->bar1_revoke_lock);
 	list_add_tail(&nv_gem->bar1_revoker.link, &nv_gem->kms_mem->bar1_revokers);
 	nv_gem->bar1_revoker_attached = true;
@@ -8023,21 +8024,22 @@ static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id)
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
-	int ret;
+	int ret, idx;
 
 	if (!dev)
 		return;
+	/* In a section, as the resume: drm_dev_unplug() waits for it before nv_rs_drm_detach_kms() drops the state. */
+	if (!drm_dev_enter(dev, &idx))
+		goto out;
 	/* a resume that failed is followed by a second suspend (nv_rs_pm_restore_saved): keep the first state */
-	if (dev->mode_config.suspend_state) {
-		drm_dev_put(dev);
-		return;
-	}
-	ret = drm_mode_config_helper_suspend(dev);
+	ret = dev->mode_config.suspend_state ? 0 : drm_mode_config_helper_suspend(dev);
 	if (ret) {
 		pr_err("nvidia_rs_drm: gpu_id=0x%x: heads not turned off for the suspend (%d), the picture will not be restored\n",
 		       gpu_id, ret);
 		drm_kms_helper_poll_disable(dev);
 	}
+	drm_dev_exit(idx);
+out:
 	drm_dev_put(dev);
 }
 
@@ -8085,10 +8087,12 @@ static void nv_rs_drm_check_lit(struct drm_device *dev)
 static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
-	int ret;
+	int ret, idx;
 
 	if (!dev)
 		return;
+	if (!drm_dev_enter(dev, &idx))
+		goto out;
 	if (dev->mode_config.suspend_state) {
 		ret = drm_mode_config_helper_resume(dev);
 		if (ret)
@@ -8099,6 +8103,8 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 	}
 	nv_rs_drm_check_lit(dev);
 	nv_rs_drm_send_hotplug(dev);
+	drm_dev_exit(idx);
+out:
 	drm_dev_put(dev);
 }
 

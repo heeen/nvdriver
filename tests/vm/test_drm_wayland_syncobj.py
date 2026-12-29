@@ -2592,6 +2592,7 @@ struct nv_rs_kms_mem_entry {
     u32 unconfirmed_ctxdma_handle;
     bool exported;
     bool disowned;
+    bool sysmem_rebind;
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;

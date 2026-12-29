@@ -6913,7 +6913,9 @@ Existing entries keep their original numbers.
   error in the log and a bad `link-status`. The client gets a hotplug event at once: stock sends one only on SoC
   products, 2 s later, so that no modeset runs while other devices still resume (`nvidia-drm-drv.c:2439-2447`).
   A dynamic BAR1 window does not outlive a suspend here. Only the text console gets a new one with the display session
-  (`kms_renew_bar1_windows`); a CPU mapping of a user's dumb buffer through such a window stays dead.
+  (`kms_renew_bar1_windows`); a CPU mapping of a user's dumb buffer through such a window stays dead. When there is no
+  room, the log says so and the next resume tries again. A GSP-RM found stopped at the suspend (the GPU lost its power in
+  suspend-to-idle) is given up first, so that the teardown does not wait for its answers.
 - **Why:** nvdriver has no `/proc/driver/nvidia/suspend` and asks for no VT switch, so user space is frozen before the
   callback and nobody else would set the mode again. A compositor that is not told of the sleep keeps its picture.
 - **Stock's likely reason:** its suspend also runs from the `/proc` file while user space is still running.

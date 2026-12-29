@@ -5994,6 +5994,15 @@ impl Ga10xGsp {
             && self.regs.try_rd(GSP + RV + reg).is_ok_and(|v| v != u32::MAX && v & active != 0)
     }
 
+    /// A GSP-RM whose core has stopped without a report (the GPU lost its power and has it again) is given up: every
+    /// further request fails at once instead of after its timeout. The GPU is not marked for reset: it is sound.
+    pub(crate) fn give_up_if_stopped(&mut self) {
+        if self.running && !self.fatal && !self.still_runs() {
+            self.error(b"GSP-RM does not run any more; no further RPC is sent\0", 0, 0, 0, 0);
+            self.fatal = true;
+        }
+    }
+
     /// `kflcnIsRiscvActive_HAL`.
     fn riscv_active(&self) -> bool {
         let (reg, active) = fw::riscv_active_stat(self.fw_family);
@@ -10570,6 +10579,31 @@ fn a_fatal_transport_does_not_wait_for_missing_pages() {
         assert!(now_ns() - at < 500_000_000);
         assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 0);
         gsp.shm_wr32(gsp.queues.msgq_read_ptr(), 1).unwrap();
+    });
+    // SAFETY: as above.
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// The GPU lost its power and answers again, without a GSP-RM: the display's teardown does not wait for one.
+#[cfg(test)]
+#[test]
+fn a_stopped_gsp_is_given_up_without_a_request() {
+    // SAFETY: a switch of the single-threaded test adapter.
+    unsafe { fixture_gsp_regs(true) };
+    with_test_rm_replies(&[], |gsp| {
+        let (reg, active) = fw::riscv_active_stat(gsp.fw_family);
+        gsp.wr(GSP + RV + reg, active);
+        gsp.give_up_if_stopped();
+        assert!(!gsp.fatal);
+        gsp.wr(GSP + RV + reg, 0);
+        gsp.give_up_if_stopped();
+        assert!(gsp.fatal);
+        assert_eq!(gsp.rd(0x1478) & 1, 0); // not marked for reset
+        gsp.fatal = false;
+        gsp.running = false; // not booted: nothing to give up
+        gsp.give_up_if_stopped();
+        assert!(!gsp.fatal);
+        gsp.running = true;
     });
     // SAFETY: as above.
     unsafe { fixture_gsp_regs(false) };

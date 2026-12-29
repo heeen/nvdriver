@@ -922,6 +922,9 @@ struct nv_rs_kms_mem_entry {
 	struct nv_rs_kms_device *bar1_put_dev;
 	unsigned int bar1_deferred_puts;
 	bool bar1_put_queued;
+	/* its contiguous system memory had a ContextDma when the display session ended; kms_prepare_scanout() makes it again */
+	bool sysmem_rebind;
+	u64 bar1_renew_pass; /* kms_renew_bar1_windows() */
 	u32 quarantine_gpu_id;
 	u32 quarantine_h_client;
 };
@@ -1178,6 +1181,7 @@ struct nv_rs_kms_device {
 	struct nv_rs_modeset_dma_buf notify_pb;
 	u32 notify_slot; /* the 16-byte notifier of the next synchronous core update (kms_core_update_sync) */
 	u64 bar1_revoke_epoch;
+	u64 bar1_renew_pass; /* kms_renew_bar1_windows(), under nv_rs_kms_lock */
 	u64 bar1_restore_pass;
 	struct nv_rs_kms_mem_entry *bar1_restore_next;
 	bool bar1_restore_done;
@@ -4800,8 +4804,8 @@ static void kms_forget_connectors(struct nv_rs_kms_device *dev)
 }
 
 /* Frees everything kms_init_rm_display_session() allocates below the subdevice, and forgets what the hardware was
- * programmed with. The client, its device and the framebuffer memory stay. The channels' buffers stay too: they are
- * freed once GSP-RM has stopped (kms_resume_session, or the final close). Caller holds commit_lock. */
+ * programmed with. The client, its device and the framebuffer memory stay. The channels' buffers stay too, without their
+ * memory objects: kms_resume_session or the final close frees them. Caller holds commit_lock. */
 static void kms_end_session_locked(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry;
@@ -4814,6 +4818,12 @@ static void kms_end_session_locked(struct nv_rs_kms_device *dev)
 	kms_rm_free(dev->h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_HOTPLUG_EVENT);
 	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON);
 	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_SYNC_PB_MEM);
+	/* GSP-RM runs on when the suspend is refused: it must not keep objects of the buffers the resume replaces */
+	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_CORE_PB_MEM);
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_WIN_PB_MEM_BASE + (u32)i);
+		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_CRC_MEM_BASE + (u32)i);
+	}
 	kms_stop_fe_pbclient(dev);
 	kms_forget_connectors(dev);
 
@@ -4858,8 +4868,10 @@ static void kms_end_session_locked(struct nv_rs_kms_device *dev)
 	}
 	dev->color_ready = false;
 	/* The bindings to the channels are gone; the next commit of a buffer makes them again (kms_commit_head). */
-	list_for_each_entry(entry, &dev->mem_list, link)
+	list_for_each_entry(entry, &dev->mem_list, link) {
+		entry->sysmem_rebind |= !entry->mem.is_vidmem && entry->mem.rm_ctxdma_handle != 0U;
 		entry->mem.rm_ctxdma_handle = 0;
+	}
 	mutex_unlock(&nv_rs_kms_lock);
 	mutex_unlock(&dev->scanout_bind_lock);
 }
@@ -4928,7 +4940,7 @@ static void kms_resume_session(u32 gpu_id)
 		kms_close_device(dev);
 		return;
 	}
-	/* The GSP-RM that knew these buffers has stopped, and the display engine's channels with it. The LUTs lost their
+	/* The channels that used these buffers and their memory objects are gone (kms_end_session_locked). The LUTs lost their
 	 * contents with the video memory; the new session fills new ones. */
 	for (i = 0; i < NVDISP_LUT_SLOTS; i++) {
 		if (dev->lut_mem[i])
@@ -6217,7 +6229,9 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 		return 0;
 	if (!dev->rm_disp_ready || dev->caps.window_channel_class >= 0xc97eU)
 		return 0;
-	if (!mem->is_vidmem) {
+	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
+	/* system memory gets a ContextDma only to replace one that a sleep took */
+	if (!mem->is_vidmem && !READ_ONCE(entry->sysmem_rebind)) {
 		/* As stock: ADDFB2 succeeds and the plane check returns -EINVAL (no NVKMS surface: nvidia-drm-fb.c:167,236,
 		 * nvidia-drm-crtc.c:1241). No ContextDma is tried: a TU104 binds one and then refuses the window update. */
 		mutex_lock(&dev->scanout_bind_lock);
@@ -6234,8 +6248,7 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 		return 0;
 	}
 
-	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
-	if (!entry->scanout_vram_valid || !mem->rm_mem_handle ||
+	if ((mem->is_vidmem && !entry->scanout_vram_valid) || !mem->rm_mem_handle ||
 	    !entry->fb_slot || !mem->size) {
 		mutex_unlock(&dev->scanout_bind_lock);
 		return -EINVAL;
@@ -11379,19 +11392,17 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	if (!dev || !commit || commit->head >= dev->num_heads)
 		return -EINVAL;
 
-	/* After a system resume a buffer has lost its binding to the channels: the first commit makes it again. */
-	if (commit->enable && commit->primary_mem) {
-		ret = kms_prepare_scanout(dev, commit->primary_mem);
-		if (ret)
-			return ret;
-	}
-	if (commit->enable && commit->cursor_mem) {
-		ret = kms_prepare_scanout(dev, commit->cursor_mem);
-		if (ret)
-			return ret;
-	}
 	hs = &dev->heads[commit->head];
 	mutex_lock(&dev->commit_lock);
+	/* After a system resume a buffer has lost its binding to the channels: the first commit makes it again. Under
+	 * commit_lock, so that the session does not change between the binding and the commit. */
+	ret = commit->enable && commit->primary_mem ? kms_prepare_scanout(dev, commit->primary_mem) : 0;
+	if (!ret && commit->enable && commit->cursor_mem)
+		ret = kms_prepare_scanout(dev, commit->cursor_mem);
+	if (ret) {
+		mutex_unlock(&dev->commit_lock);
+		return ret;
+	}
 	if (dev->h_client != 0U) {
 		mutex_lock(&nv_rs_kms_lock);
 		kms_dp_adopt_retained_cleanups_locked(dev);
@@ -18802,28 +18813,28 @@ static void kms_release_bar1_refs(struct nv_rs_kms_device *dev,
 		kms_close_device(dev);
 }
 
-/* The suspend has revoked every dynamic BAR1 window for good. A client whose revoker can restore (the text console:
- * nothing else would ever map its buffer again) gets a new window, before DRM lights the heads and fbcon redraws.
- * No lock is held across the RM calls; a revocation in between makes kms_map_bar1() or the restore refuse. */
+/* The suspend has revoked every dynamic BAR1 window for good. The text console gets a new one, because nothing else would
+ * ever map its buffer again, before DRM lights the heads and fbcon redraws. A console left without a window by an earlier
+ * resume is tried again. No lock is held across the RM calls; a revocation in between makes kms_map_bar1() or the restore
+ * refuse. */
 static void kms_renew_bar1_windows(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *found;
 	struct nv_rs_kms_bar1_revoker *rev;
-	bool restores;
+	struct nv_rs_kms_memory *mem;
+	bool console, lost, renew;
 	u64 pass, cookie;
 	int rc;
 
 	mutex_lock(&nv_rs_kms_lock);
-	pass = ++kms_bar1_revoke_pass;
+	pass = ++dev->bar1_renew_pass;
 	mutex_unlock(&nv_rs_kms_lock);
 	for (;;) {
 		found = NULL;
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(entry, &dev->mem_list, link) {
-			/* bar1_zap_done: the revocation is complete, so nobody uses the old window */
-			if (entry->mem.is_vidmem && entry->mem.bar1_cookie && entry->mem.bar1_zap_done &&
-			    entry->mem.bar1_restore_done_pass != pass) {
-				entry->mem.bar1_restore_done_pass = pass;
+			if (entry->mem.is_vidmem && entry->bar1_renew_pass != pass) {
+				entry->bar1_renew_pass = pass;
 				entry->mem.refcount++;
 				dev->refcount++;
 				found = entry;
@@ -18834,33 +18845,47 @@ static void kms_renew_bar1_windows(struct nv_rs_kms_device *dev)
 		if (!found)
 			return;
 
-		restores = false;
-		mutex_lock(&found->mem.bar1_revoke_lock);
-		list_for_each_entry(rev, &found->mem.bar1_revokers, link)
-			restores |= rev->restore != NULL;
-		mutex_unlock(&found->mem.bar1_revoke_lock);
+		mem = &found->mem;
+		console = false;
+		mutex_lock(&mem->bar1_revoke_lock);
+		list_for_each_entry(rev, &mem->bar1_revokers, link)
+			console |= rev->text_console;
+		mutex_unlock(&mem->bar1_revoke_lock);
+		lost = renew = false;
 		cookie = 0;
-		if (restores) {
+		if (console) {
 			mutex_lock(&nv_rs_kms_lock);
-			mutex_lock(&found->mem.bar1_lock);
-			if (!dev->bar1_quiesced && !kms_dev_removing_locked(dev)) {
-				cookie = found->mem.bar1_cookie;
-				found->mem.bar1_cookie = 0;
-				found->mem.bar1_phys = 0;
-				found->mem.bar1_zap_done = false;
-				found->mem.bar1_revoked = false;
+			mutex_lock(&mem->bar1_lock);
+			lost = mem->bar1_revoked || !mem->bar1_phys;
+			/* bar1_zap_done: the revocation is complete, so nobody uses the old window */
+			renew = lost && (!mem->bar1_phys || (mem->bar1_cookie && mem->bar1_zap_done)) &&
+				!dev->bar1_quiesced && !kms_dev_removing_locked(dev);
+			if (renew) {
+				cookie = mem->bar1_cookie;
+				mem->bar1_cookie = 0;
+				mem->bar1_phys = 0;
+				mem->bar1_zap_done = false;
+				mem->bar1_revoked = false;
 			}
-			mutex_unlock(&found->mem.bar1_lock);
+			mutex_unlock(&mem->bar1_lock);
 			mutex_unlock(&nv_rs_kms_lock);
 		}
-		if (cookie) {
+		if (cookie)
 			nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
-			rc = kms_map_bar1(dev, &found->mem);
-			if (rc == 0 && kms_restore_mem_bar1_revokers(dev->gpu_id, &found->mem, false, 0))
-				pr_info("nvidia_rs_modeset: gpu_id=0x%x: the text console has a new BAR1 window\n", dev->gpu_id);
-			else
+		if (lost) {
+			rc = renew ? kms_map_bar1(dev, mem) : -EBUSY;
+			if (rc == 0 && !kms_restore_mem_bar1_revokers(dev->gpu_id, mem, false, 0))
+				rc = -EIO;
+			/* the restore also returns true when it leaves the window revoked for a new suspend */
+			mutex_lock(&mem->bar1_lock);
+			if (rc == 0 && (mem->bar1_revoked || mem->bar1_suspended || mem->bar1_peer_suspended))
+				rc = -EBUSY;
+			mutex_unlock(&mem->bar1_lock);
+			if (rc)
 				pr_warn("nvidia_rs_modeset: gpu_id=0x%x: no BAR1 window for the text console after the resume (%d)\n",
 					dev->gpu_id, rc);
+			else
+				pr_info("nvidia_rs_modeset: gpu_id=0x%x: the text console has a new BAR1 window\n", dev->gpu_id);
 		}
 		kms_release_bar1_refs(dev, found, false, 0);
 	}
