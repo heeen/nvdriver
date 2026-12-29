@@ -150,6 +150,22 @@ struct mutex { pthread_mutex_t m; };
 static __thread int held;
 static inline void mutex_init(struct mutex *l) { pthread_mutex_init(&l->m, NULL); }
 static inline void mutex_lock(struct mutex *l) { pthread_mutex_lock(&l->m); held++; }
+static inline bool mutex_trylock(struct mutex *l) {
+    if (pthread_mutex_trylock(&l->m)) return false;
+    held++;
+    return true;
+}
+#define DEFINE_MUTEX(n) struct mutex n = { PTHREAD_MUTEX_INITIALIZER }
+#define list_next_entry(pos, m) container_of((pos)->m.next, __typeof__(*(pos)), m)
+#define list_first_entry_or_null(head, t, m) ((head)->next == (head) ? NULL : container_of((head)->next, t, m))
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+#define schedule_timeout_uninterruptible(n) sched_yield()
+#define HZ 1000UL
+#define GFP_KERNEL 0
+#define GFP_NOWAIT 0
+#define __GFP_NOWARN 0
+#define kzalloc(size, gfp) calloc(1, size)
+#define kfree free
 static inline void mutex_unlock(struct mutex *l) { held--; pthread_mutex_unlock(&l->m); }
 static int warnings;
 static inline void pr_warn(const char *f, ...) { (void)f; warnings++; }
@@ -170,11 +186,13 @@ struct nv_rs_kms_head_state {
     bool lut_pending, ilut_custom, olut_custom, olut_dirty, csc_custom;
     s32 csc[12];
 };
-struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; };
+struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; bool disowned; };
 struct nv_rs_kms_device {
     struct list_head link, mem_list, retained_mem_list;
     u32 gpu_id, refcount, h_client;
-    u64 bar1_revoke_epoch;
+    u64 bar1_revoke_epoch, bar1_restore_pass;
+    struct nv_rs_kms_mem_entry *bar1_restore_next;
+    bool bar1_restore_done, bar1_restore_retry_needed, bar1_quiesced;
     struct nv_rs_kms_memory *lut_mem[NVDISP_LUT_SLOTS];
     bool color_ready, notify_ready, win_ready[4];
     struct nv_rs_kms_head_state heads[4];
@@ -274,7 +292,14 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev, u
     return &e->mem;
 }
 static void kms_free_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) { (void)d; m->refcount--; }
-static void kms_close_device(struct nv_rs_kms_device *d) { d->refcount--; }
+static void kms_release_bar1_refs(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e, bool limited, unsigned long end) {
+    (void)limited; (void)end;
+    mutex_lock(&nv_rs_kms_lock); e->mem.refcount--; d->refcount--; mutex_unlock(&nv_rs_kms_lock);
+}
+static void kms_schedule_bar1_rollback(u32 gpu, bool runtime, u64 seq, bool resume_only) {
+    (void)gpu; (void)runtime; (void)seq; (void)resume_only; abort();
+}
+static void kms_free_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m);
 #define list_for_each_entry_safe(pos, tmp, head, member) \
     for (pos = container_of((head)->next, __typeof__(*pos), member), \
          tmp = container_of(pos->member.next, __typeof__(*pos), member); &pos->member != (head); \
@@ -309,8 +334,18 @@ static void open_dev(int how) {
     assert(*(u16 *)&vram[0][(4 + 512) * 8] == 0x3800);
     assert(*(u16 *)&vram[0][NVDISP_LUT_OUTPUT_OFF + (4 + 512) * 8] == 512 << 6);
 }
-/* What nv_rs_rmapi_revoke_dyn_bar1_runtime does: close admission, then call the modeset module */
-static void suspend_bar1(void) { WRITE_ONCE(bar1_live, false); kms_revoke_dyn_bar1(7); WRITE_ONCE(revoked, true); }
+/* What nvidia_rs does at a runtime teardown: close admission, then NV_RS_BAR1_OP_QUIESCE_RUNTIME and _COMMIT_RUNTIME */
+static void suspend_bar1(void) {
+    WRITE_ONCE(bar1_live, false);
+    assert(kms_revoke_bar1_deadline(7, true, false, true, false, jiffies + 10 * HZ) == 0);
+    assert(kms_commit_bar1_suspend(7, false, 0) == 0);
+    WRITE_ONCE(revoked, true);
+}
+/* and at the restart: NV_RS_BAR1_OP_RESTORE_RUNTIME */
+static void resume_bar1(void) {
+    WRITE_ONCE(bar1_live, true);
+    assert(kms_restore_bar1_until(7, true, false, 0, 0, false, NULL) && !dev.bar1_quiesced);
+}
 static void *suspend_thread(void *p) { suspend_bar1(); return p; }
 static void suspend_during_store(void) {
     u64 epoch = READ_ONCE(dev.bar1_revoke_epoch);
@@ -383,7 +418,9 @@ int main(void) {
     /* suspend and resume: each fill maps again, so the revocation leaves nothing behind */
     suspend_bar1();
     assert(gamma_commit(&hs, 200) == -ENODEV && hs.lut_slot == 4);
-    bar1_live = true;
+    bar1_live = true; /* RM maps again before the restore: not yet */
+    assert(gamma_commit(&hs, 200) == -EAGAIN && hs.lut_slot == 4 && windows == 0);
+    resume_bar1();
     calls = map_calls;
     assert(gamma_commit(&hs, 200) == 0 && hs.lut_slot == 5 && map_calls == calls + 1);
 
@@ -401,7 +438,7 @@ int main(void) {
     /* revoked between the RM mapping and the fill: refused */
     in_map = suspend_bar1;
     assert(gamma_commit(&hs, 300) == -EAGAIN);
-    bar1_live = true;
+    resume_bar1();
     /* revoked during the fill: the revocation waits.  The second time round fills the same buffer again. */
     for (calls = 0; calls < 2; calls++) {
         revoked = false;
@@ -409,7 +446,7 @@ int main(void) {
         assert(gamma_commit(&hs, 300 + calls) == 0 && hs.lut_slot == 6);
         pthread_join(thread, NULL);
         assert(revoked && dev.refcount == 1);
-        bar1_live = true;
+        resume_bar1();
         assert(gamma_commit(&hs, 400) == 0 && gamma_commit(&hs, 500) == 0 && hs.lut_slot == 5);
     }
 
@@ -444,13 +481,15 @@ int main(void) {
     assert(kms_head_lut_retired(&dev, &hs));
     family = KMS_LUT_C57;
 
-    /* static BAR1 needs no window and survives a suspend, but not the removal */
+    /* static BAR1 needs no window and is back after the restore, but not after the removal */
     for (calls = STATIC; calls <= STATIC_LATE; calls++) {
         memset(&hs, 0, sizeof(hs)); hs.head = 1;
         open_dev(calls);
         suspend_bar1();
+        assert(gamma_commit(&hs, 100) == (calls == STATIC ? -EIO : -EAGAIN));
+        resume_bar1();
         for (int i = 0; i < 3; i++) assert(gamma_commit(&hs, 100 + i) == 0 && map_calls == 0);
-        kms_revoke_bar1(7, true);
+        assert(kms_revoke_bar1_deadline(7, true, true, false, false, jiffies + 10 * HZ) == 0); /* REVOKE_LOST */
         assert(gamma_commit(&hs, 200) == -EIO && map_calls == 0);
     }
 
@@ -673,13 +712,18 @@ class KmsLutMapping(unittest.TestCase):
         defines = "".join(re.findall(r"^#define NVDISP_(?:LUT_(?:ENTRIES|OUTPUT_OFF|SIZE|SLOTS)|WIN_(?:ARMED|C37_SET_CONTEXT_DMA_INPUT_LUT|SET_CONTEXT_DMA_ILUT|SET_SURF_(?:HI|LO)_ILUT)) .*\n", source, re.M))
         csc = re.search(r"^static const s32 kms_identity_csc\[12\] = \{.*?^\};\n", source, re.M | re.S).group(0)
         functions = [cut(source, name) for name in (
-            "kms_zap_mem_bar1_revokers", "kms_revoke_bar1", "kms_revoke_dyn_bar1", "kms_sysmem_prot", "kms_kmap_memory",
+            "kms_bar1_restore_cursor_del_locked", "kms_bar1_restore_reset_dev_locked", "kms_bar1_quiesce_find_locked",
+            "kms_bar1_quiesce_active_locked", "kms_bar1_quiesce_update_locked", "kms_mutex_lock_until",
+            "kms_zap_mem_bar1_revokers_until", "kms_commit_mem_bar1_revokers", "kms_restore_mem_bar1_revokers",
+            "kms_restore_bar1_until", "kms_revoke_bar1_deadline", "kms_commit_bar1_suspend", "kms_sysmem_prot", "kms_kmap_memory",
             "kms_lut_drop_window", "kms_lut_fill_end", "kms_lut_fill_begin", "kms_lut_store", "kms_lut_entry",
             "kms_windows_compose", "kms_alloc_lut", "kms_identity_ilut_entry", "kms_alloc_luts", "kms_lut_sample", "kms_set_head_color", "kms_head_lut_retired",
             "kms_prepare_head_color", "kms_publish_head_lut",
             "kms_head_program_lut_slot", "kms_release_device_mem_list")]
+        quiesce = re.search(r"^static u64 kms_bar1_revoke_pass;.*?^static u64 kms_bar1_quiesce_seq_gen;\n", source,
+                            re.M | re.S).group(0) + "static DEFINE_MUTEX(kms_bar1_restore_lock);\n"
         abi = HEADER.with_name("nv_rs_kms_abi.h")
-        run_harness("#include <linux/types.h>\n" + defines + LUT_MOCKS % (abi, HEADER) + csc
+        run_harness("#include <linux/types.h>\n" + defines + LUT_MOCKS % (abi, HEADER) + csc + quiesce
                     + "\n".join(functions) + LUT_MAIN)
 
     def test_flush_resends_deferred_colour(self):

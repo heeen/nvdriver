@@ -15458,12 +15458,12 @@ static void kms_lut_fill_end(struct nv_rs_kms_device *dev, struct nv_rs_kms_memo
  *
  * Lock order: commit_lock (nv_rs_kms_open_lock at init) -> the RM locks, inside nv_rs_modeset_bar1_map and
  * _unmap; separately commit_lock -> nv_rs_kms_lock -> bar1_lock.  Neither of the last two may be held across
- * a call into RM: kms_revoke_bar1 takes them.  It runs with no RM lock held and never takes commit_lock, so
+ * a call into RM: kms_revoke_bar1_deadline takes them.  It runs with no RM lock held and never takes commit_lock, so
  * a commit waiting for RM and a revocation waiting for bar1_lock cannot block each other.
  *
  * A revocation bumps bar1_revoke_epoch before it looks for windows.  Either the bump is seen here and the
  * fill fails, or the window published below is seen there and the revocation waits for bar1_lock, that is
- * for the end of the fill.  A device still being opened is not listed yet, so a revocation does not see the
+ * for the end of the fill.  Until the restore, bar1_quiesced and bar1_suspended refuse every fill.  A device still being opened is not listed yet, so a revocation does not see the
  * default LUT's fill, nor any other kms_alloc_memory of that time.
  */
 static int kms_lut_fill_begin(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
@@ -15479,7 +15479,7 @@ static int kms_lut_fill_begin(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem
 		if (rc != 0)
 			return rc;
 		mutex_lock(&nv_rs_kms_lock);
-		if (dev->bar1_revoke_epoch != epoch) {
+		if (dev->bar1_quiesced || dev->bar1_revoke_epoch != epoch) {
 			mutex_unlock(&nv_rs_kms_lock);
 			if (cookie)
 				nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
@@ -15494,7 +15494,7 @@ static int kms_lut_fill_begin(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem
 	} else {
 		mutex_lock(&mem->bar1_lock);
 	}
-	if (!mem->bar1_revoked && kms_kmap_memory(dev, mem))
+	if (!mem->bar1_revoked && !mem->bar1_suspended && kms_kmap_memory(dev, mem))
 		return 0;
 	kms_lut_fill_end(dev, mem);
 	return -EIO;
