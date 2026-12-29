@@ -727,7 +727,10 @@ fn sent_messages_have_every_releases_layout() {
                 let what = (abi.release, name, f.name);
                 assert_eq!(f.size * f.count, want.1, "{what:?} bytes");
                 // a member that is split into an array still has the same bytes; the only array with a value is processName
-                assert!(f.count <= 1 || want.2 == 0 || want.1 > 8, "{what:?} is an array");
+                assert!(
+                    f.count <= 1 || want.2 == 0 || want.1 > 8,
+                    "{what:?} is an array"
+                );
                 if f.count != 0 {
                     assert_eq!(read(payload, f), want.2, "{what:?}");
                 } else {
