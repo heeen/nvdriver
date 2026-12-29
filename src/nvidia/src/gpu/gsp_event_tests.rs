@@ -884,7 +884,7 @@ fn sent_messages_have_every_releases_layout() {
         );
 
         let n = gsp_rpc::RmControlHeader {
-            client: 1,
+            client: 0x1234_5678,
             object: 2,
             cmd: 3,
             status: 4,
@@ -897,7 +897,7 @@ fn sent_messages_have_every_releases_layout() {
             "rpc_gsp_rm_control",
             &b[..n - 1],
             &[
-                ("hClient", 4, 1),
+                ("hClient", 4, 0x1234_5678),
                 ("hObject", 4, 2),
                 ("cmd", 4, 3),
                 ("status", 4, 4),
@@ -911,7 +911,7 @@ fn sent_messages_have_every_releases_layout() {
         );
 
         let n = gsp_rpc::RmAllocHeader {
-            client: 1,
+            client: 0x1234_5678,
             parent: 2,
             object: 3,
             class: 4,
@@ -925,7 +925,7 @@ fn sent_messages_have_every_releases_layout() {
             "rpc_gsp_rm_alloc",
             &b[..n - 1],
             &[
-                ("hClient", 4, 1),
+                ("hClient", 4, 0x1234_5678),
                 ("hParent", 4, 2),
                 ("hObject", 4, 3),
                 ("hClass", 4, 4),
