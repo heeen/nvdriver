@@ -46,20 +46,29 @@ def labels(path):
     out = {}
     for m in ENTRY.finditer(path.read_text()):
         name, compressed, size, csize, kind, body = m.groups()
+        if name in out:
+            raise ValueError(f"{path}: duplicate bindata label {name}")
         if kind == "NvU8":
             raw = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", body))
         else:
             raw = b"".join(struct.pack("<Q", int(x, 16)) for x in re.findall(r"0x([0-9a-fA-F]+)ULL", body))
             raw = raw[:int(csize if compressed == "YES" else size)]
         out[name] = zlib.decompress(raw, -15) if compressed == "YES" else raw
+    if not out:
+        raise ValueError(f"{path}: no bindata labels found")
     return out
 
 
 def booter(path):
     b = labels(path)
+    tail_labels = ("BINDATA_LABEL_PATCH_LOC", "BINDATA_LABEL_PATCH_SIG", "BINDATA_LABEL_PATCH_META",
+                   "BINDATA_LABEL_NUM_SIGS", "BINDATA_LABEL_HEADER_PROD")
+    required = ("BINDATA_LABEL_SIG_PROD", *tail_labels, "BINDATA_LABEL_IMAGE_PROD")
+    missing = [label for label in required if label not in b]
+    if missing:
+        raise ValueError(f"{path}: missing booter labels: {', '.join(missing)}")
     sig = b["BINDATA_LABEL_SIG_PROD"]
-    tail = [b[k] for k in ("BINDATA_LABEL_PATCH_LOC", "BINDATA_LABEL_PATCH_SIG", "BINDATA_LABEL_PATCH_META",
-                           "BINDATA_LABEL_NUM_SIGS", "BINDATA_LABEL_HEADER_PROD")]
+    tail = [b[k] for k in tail_labels]
     offs, o = [], 0x18 + 0x24 + len(sig)
     for t in tail:
         offs.append(o)
