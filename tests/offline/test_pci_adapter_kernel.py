@@ -451,7 +451,7 @@ struct pci_dev {
     bool is_pcie;
     bool disconnected;
     bool present;
-    bool enabled;
+    int enabled; /* references, as enable_cnt */
     bool state_saved;
     int current_state;
     u8 pm_cap;
@@ -473,7 +473,7 @@ static inline resource_size_t pci_resource_len(const struct pci_dev *p, int bar)
 static inline bool pci_is_pcie(const struct pci_dev *p) { return p->is_pcie; }
 static inline bool pci_dev_is_disconnected(const struct pci_dev *p) { return p->disconnected; }
 static inline bool pci_device_is_present(struct pci_dev *p) { return p->present && !p->disconnected; }
-static inline bool pci_is_enabled(struct pci_dev *p) { return p->enabled; }
+static inline bool pci_is_enabled(struct pci_dev *p) { return p->enabled > 0; }
 static inline struct pci_host_bridge *pci_find_host_bridge(struct pci_bus *bus) {
     return bus ? bus->host_bridge : NULL;
 }
@@ -687,10 +687,10 @@ struct pci_dev *pci_dev_get(struct pci_dev *p) { p->refcount++; return p; }
 void pci_dev_put(struct pci_dev *p) { assert(p->refcount > 0); p->refcount--; }
 int pci_enable_device_mem(struct pci_dev *p) {
     if (M.enable_mem_ret) return M.enable_mem_ret;
-    p->enabled = true;
+    p->enabled++;
     return 0;
 }
-void pci_disable_device(struct pci_dev *p) { p->enabled = false; }
+void pci_disable_device(struct pci_dev *p) { assert(p->enabled > 0); p->enabled--; }
 int pci_request_region(struct pci_dev *p, int bar, const char *res_name) {
     (void)p; (void)bar; (void)res_name;
     return M.request_region_ret;
@@ -997,8 +997,8 @@ static void test_pm_holds_and_runtime_err_recovery(void)
     /* Suspended, recovered by AER, resumed, then a reset that fails: the last disable takes the only reference,
      * and power_get is refused with the device in D0. */
     assert(nv_rs_pci_set_enabled(p, false, false) == 0 && !pdev.enabled);
-    assert(nv_rs_pci_set_enabled(p, true, false) == 0 && pdev.enabled);
-    assert(nv_rs_pci_set_enabled(p, true, false) == 0 && pdev.enabled);
+    assert(nv_rs_pci_set_enabled(p, true, false) == 0 && pdev.enabled == 1);
+    assert(nv_rs_pci_set_enabled(p, true, false) == 0 && pdev.enabled == 1);
     assert(nv_rs_pci_set_enabled(p, false, true) == 0 && !pdev.enabled);
     int gets_before = M.pm_rt_resume_get_calls;
     assert(nv_rs_pci_power_get(p) == -EIO && M.pm_rt_resume_get_calls == gets_before);
