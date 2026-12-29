@@ -15470,13 +15470,14 @@ static void kms_lut_fill_end(struct nv_rs_kms_device *dev, struct nv_rs_kms_memo
  */
 static int kms_lut_fill_begin(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
 {
-	if (mem->is_vidmem && !mem->bar1_phys) {
+	if (mem->is_vidmem) {
 		u64 epoch = READ_ONCE(dev->bar1_revoke_epoch);
 		u64 phys = 0, cookie = 0;
+		bool map = !mem->bar1_phys;
 		int rc = 0;
 
 		/* A BAR1 that covers the memory has a fixed address for it, and no window to map. */
-		if (nv_rs_modeset_vram_bar1_info(dev->gpu_id, mem->vram_offset, mem->size, &phys) != 0 || !phys)
+		if (map && (nv_rs_modeset_vram_bar1_info(dev->gpu_id, mem->vram_offset, mem->size, &phys) != 0 || !phys))
 			rc = nv_rs_modeset_bar1_map(dev->gpu_id, mem->vram_offset, mem->size, &phys, &cookie);
 		if (rc != 0)
 			return rc;
@@ -15488,10 +15489,12 @@ static int kms_lut_fill_begin(struct nv_rs_kms_device *dev, struct nv_rs_kms_mem
 			return -EAGAIN;
 		}
 		mutex_lock(&mem->bar1_lock);
-		mem->bar1_phys = phys;
-		mem->bar1_cookie = cookie;
-		mem->bar1_zap_done = false;
-		mem->bar1_revoked = false;
+		if (map) {
+			mem->bar1_phys = phys;
+			mem->bar1_cookie = cookie;
+			mem->bar1_zap_done = false;
+			mem->bar1_revoked = false;
+		}
 		mutex_unlock(&nv_rs_kms_lock);
 	} else {
 		mutex_lock(&mem->bar1_lock);

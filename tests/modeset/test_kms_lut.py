@@ -337,9 +337,12 @@ static void open_dev(int how) {
     assert(*(u16 *)&vram[0][NVDISP_LUT_OUTPUT_OFF + (4 + 512) * 8] == 512 << 6);
 }
 /* What nvidia_rs does at a runtime teardown: close admission, then NV_RS_BAR1_OP_QUIESCE_RUNTIME and _COMMIT_RUNTIME */
-static void suspend_bar1(void) {
+static void quiesce_bar1(void) {
     WRITE_ONCE(bar1_live, false);
     assert(kms_revoke_bar1_deadline(7, true, false, true, false, jiffies + 10 * HZ) == 0);
+}
+static void suspend_bar1(void) {
+    quiesce_bar1();
     assert(kms_commit_bar1_suspend(7, false, 0) == 0);
     WRITE_ONCE(revoked, true);
 }
@@ -507,8 +510,10 @@ int main(void) {
     for (calls = STATIC; calls <= STATIC_LATE; calls++) {
         memset(&hs, 0, sizeof(hs)); hs.head = 1;
         open_dev(calls);
-        suspend_bar1();
-        assert(gamma_commit(&hs, 100) == (calls == STATIC ? -EIO : -EAGAIN));
+        quiesce_bar1(); /* a static address refuses fills from here on, not only after the commit */
+        assert(gamma_commit(&hs, 100) == -EAGAIN);
+        assert(kms_commit_bar1_suspend(7, false, 0) == 0);
+        assert(gamma_commit(&hs, 100) == -EAGAIN);
         resume_bar1();
         for (int i = 0; i < 3; i++) assert(gamma_commit(&hs, 100 + i) == 0 && map_calls == 0);
         assert(kms_revoke_bar1_deadline(7, true, true, false, false, jiffies + 10 * HZ) == 0); /* REVOKE_LOST */

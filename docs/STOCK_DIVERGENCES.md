@@ -2739,6 +2739,9 @@ Existing entries keep their original numbers.
   drives them. No notifier wait: one commit per vblank per head is assumed, which
   async flips do not keep. Only the C57E path has run on
   hardware (TU104); C37E and C97E+ are built from stock's code and headers alone.
+  A gamma-only update on C57E+ writes an identity ILUT next to its OLUT and selects it, where stock selects the default
+  LUT for the input. `kms_head_lut_retired` reads the window's armed ILUT to learn which of the head's three buffers is
+  scanned out, and the default one would not say.
   A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's life
   (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked or suspended, the head's
   channels not idle, no room in the core's ring) the flip or modeset goes out with the head's previous colours and the
