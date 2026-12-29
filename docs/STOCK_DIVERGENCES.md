@@ -1138,6 +1138,8 @@ Existing entries keep their original numbers.
   `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap, prime fence context, or
   mmap or attach of the exported dma-buf (the export itself takes none). Every mapping stays until the
   memory is freed, except that a suspend or a runtime teardown revokes the dynamic ones for good.
+  Between that and the restore a first mapping fails with -ENODEV, or with a static address stays suspended. A lost
+  GPU revokes all video memory, mapped or not.
 - **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the
   arena with the greeter's buffers. A static mapping survives a suspend.
 - **Stock's likely reason (guess):** an up-front dumb-buffer map turns mmap failure into creation failure, which

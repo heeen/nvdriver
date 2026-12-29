@@ -16312,8 +16312,9 @@ static int kms_revoke_bar1_deadline(u32 gpu_id, bool include_static,
 			if (dev->gpu_id != gpu_id)
 				continue;
 			list_for_each_entry(entry, &dev->mem_list, link) {
+				/* a lost GPU also revokes what kms_map_bar1 has not mapped yet */
 				bool match = include_static
-					? (entry->mem.is_vidmem && entry->mem.bar1_phys != 0)
+					? (entry->mem.is_vidmem && (permanent || entry->mem.bar1_phys != 0))
 					: (entry->mem.bar1_cookie != 0);
 
 				if (match && !entry->mem.bar1_zap_done &&
