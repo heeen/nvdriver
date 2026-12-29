@@ -150,7 +150,9 @@ struct mutex { pthread_mutex_t m; };
 static __thread int held;
 static inline void mutex_init(struct mutex *l) { pthread_mutex_init(&l->m, NULL); }
 static inline void mutex_lock(struct mutex *l) { pthread_mutex_lock(&l->m); held++; }
+static void (*in_trylock)(struct mutex *l);
 static inline bool mutex_trylock(struct mutex *l) {
+    if (in_trylock) in_trylock(l);
     if (pthread_mutex_trylock(&l->m)) return false;
     held++;
     return true;
@@ -347,6 +349,16 @@ static void resume_bar1(void) {
     assert(kms_restore_bar1_until(7, true, false, 0, 0, false, NULL) && !dev.bar1_quiesced);
 }
 static void *suspend_thread(void *p) { suspend_bar1(); return p; }
+/* The revocation takes nv_rs_kms_lock to start, to pick a window and to mark it done.  Before the last one the fill it
+ * waited for drops that window, and the next fill of the same LUT publishes another. */
+static void next_fill_before_mark(struct mutex *l) {
+    static int n;
+
+    if (l != &nv_rs_kms_lock || ++n < 3) return;
+    in_trylock = NULL;
+    kms_lut_drop_window(&dev, dev.lut_mem[4]);
+    assert(kms_lut_fill_begin(&dev, dev.lut_mem[4]) == 0);
+}
 static void suspend_during_store(void) {
     u64 epoch = READ_ONCE(dev.bar1_revoke_epoch);
 
@@ -449,6 +461,16 @@ int main(void) {
         resume_bar1();
         assert(gamma_commit(&hs, 400) == 0 && gamma_commit(&hs, 500) == 0 && hs.lut_slot == 5);
     }
+
+    /* a revocation of one window does not mark the next one as done: a second revocation must find it */
+    assert(kms_lut_fill_begin(&dev, dev.lut_mem[4]) == 0);
+    iounmap(dev.lut_mem[4]->kmap_addr); dev.lut_mem[4]->kmap_addr = NULL;
+    mutex_unlock(&dev.lut_mem[4]->bar1_lock); /* kms_lut_fill_end up to here */
+    in_trylock = next_fill_before_mark;
+    assert(kms_revoke_bar1_deadline(7, false, true, false, true, jiffies + 10 * HZ) == 0); /* REVOKE_DYN */
+    assert(!in_trylock && dev.lut_mem[4]->bar1_cookie && !dev.lut_mem[4]->bar1_zap_done);
+    kms_lut_fill_end(&dev, dev.lut_mem[4]);
+    assert(windows == 0 && io_maps == 0 && held == 0);
 
     /* GET caught up on both channels, but the first of three updates is still armed. */
     memset(&hs, 0, sizeof(hs)); hs.head = 1;

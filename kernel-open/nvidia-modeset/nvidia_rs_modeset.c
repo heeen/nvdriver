@@ -15463,8 +15463,10 @@ static void kms_lut_fill_end(struct nv_rs_kms_device *dev, struct nv_rs_kms_memo
  *
  * A revocation bumps bar1_revoke_epoch before it looks for windows.  Either the bump is seen here and the
  * fill fails, or the window published below is seen there and the revocation waits for bar1_lock, that is
- * for the end of the fill.  Until the restore, bar1_quiesced and bar1_suspended refuse every fill.  A device still being opened is not listed yet, so a revocation does not see the
- * default LUT's fill, nor any other kms_alloc_memory of that time.
+ * for the end of the fill.  Until the restore, bar1_quiesced and bar1_suspended refuse every fill.  A new
+ * window clears bar1_revoked under nv_rs_kms_lock, so a revocation of the one before does not mark it done.
+ * A device still being opened is not listed yet, so a revocation does not see the default LUT's fill, nor
+ * any other kms_alloc_memory of that time.
  */
 static int kms_lut_fill_begin(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem)
 {
@@ -17026,14 +17028,14 @@ static int kms_revoke_bar1_deadline(u32 gpu_id, bool include_static,
 		if (err == 0 && permanent) {
 			if (has_deadline) {
 				if (kms_mutex_lock_until(&nv_rs_kms_lock, deadline)) {
-					target_entry->mem.bar1_zap_done = true;
+					target_entry->mem.bar1_zap_done = target_entry->mem.bar1_revoked;
 					mutex_unlock(&nv_rs_kms_lock);
 				} else if (!ret) {
 					ret = -EBUSY;
 				}
 			} else {
 				mutex_lock(&nv_rs_kms_lock);
-				target_entry->mem.bar1_zap_done = true;
+				target_entry->mem.bar1_zap_done = target_entry->mem.bar1_revoked;
 				mutex_unlock(&nv_rs_kms_lock);
 			}
 		} else if (err && !ret) {
@@ -17133,14 +17135,14 @@ static int kms_commit_bar1_suspend(u32 gpu_id, bool has_deadline,
 			} else if (permanent) {
 				if (has_deadline) {
 					if (kms_mutex_lock_until(&nv_rs_kms_lock, deadline)) {
-						target_entry->mem.bar1_zap_done = true;
+						target_entry->mem.bar1_zap_done = target_entry->mem.bar1_revoked;
 						mutex_unlock(&nv_rs_kms_lock);
 					} else if (!ret) {
 						ret = -EBUSY;
 					}
 				} else {
 					mutex_lock(&nv_rs_kms_lock);
-					target_entry->mem.bar1_zap_done = true;
+					target_entry->mem.bar1_zap_done = target_entry->mem.bar1_revoked;
 					mutex_unlock(&nv_rs_kms_lock);
 				}
 			}

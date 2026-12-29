@@ -2740,11 +2740,11 @@ Existing entries keep their original numbers.
   async flips do not keep. Only the C57E path has run on
   hardware (TU104); C37E and C97E+ are built from stock's code and headers alone.
   A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's life
-  (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked, the head's channels not
-  idle, no room in the core's ring) the flip or modeset goes out with the head's previous colours and the next flip
-  from video memory tries the LUT again; a flip from system memory cannot, because it is not interlocked with the core
-  (SD-1963c). When the core's ring has no room for a modeset or a cursor change of the same commit either, the commit
-  returns `-EBUSY` without a flip.
+  (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked or suspended, the head's
+  channels not idle, no room in the core's ring) the flip or modeset goes out with the head's previous colours and the
+  next flip from video memory tries the LUT again; a flip from system memory cannot, because it is not interlocked
+  with the core (SD-1963c). When the core's ring has no room for a modeset or a cursor change of the same commit
+  either, the commit returns `-EBUSY` without a flip.
   A DRM LUT with fewer than 1024 entries is resampled (580 `color_mgmt_config_copy_lut` refuses it with `-EINVAL`;
   620.85.02 reads 1024 entries without checking). A `CTM` value outside the window's coefficient (4.0 on C37E, 16.0 on
   later classes) is clamped; stock drops the high bits (`DRF_NUM` in `SetCscMatrixC3` and `SetCsc11MatrixC5`), and its
