@@ -47,13 +47,11 @@ rc=0
 # kills it after KILL_AFTER, so nothing holds the display when the script returns.
 pid=
 trap '[ -z "$pid" ] || { kill -TERM "$pid" 2>/dev/null; wait "$pid"; }; echo "FAIL: interrupted"; exit 1' HUP INT TERM
-read -r start _ </proc/uptime
-timeout -k "$KILL_AFTER" "$LIMIT" kmscube "$@" >"$OUT" 2>&1 0<>"$TMP/stdin" &
+LC_ALL=C timeout -v -k "$KILL_AFTER" "$LIMIT" kmscube "$@" >"$OUT" 2>&1 0<>"$TMP/stdin" &
 pid=$!
 wait "$pid" || rc=$?
-read -r end _ </proc/uptime
-# 137 is also a kmscube that something else killed before the deadline.
-if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ $((${end%.*} - ${start%.*})) -ge "$LIMIT" ]; }; then
+# 137 is also a kmscube that something else killed; timeout says (-v) whether the deadline had passed.
+if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && grep -q 'sending signal TERM' "$OUT"; }; then
     echo "FAIL: kmscube did not render $FRAMES frames within ${LIMIT}s (below $((FRAMES / LIMIT)) fps)"
     exit 2
 fi

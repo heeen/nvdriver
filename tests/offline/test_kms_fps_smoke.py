@@ -71,6 +71,11 @@ class KmsFpsSmokeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("kmscube exit 137", result.stdout)
 
+    def test_a_kmscube_killed_just_before_the_deadline_is_no_timeout(self):
+        result = run_smoke("#!/bin/sh\nsleep 9.5\nkill -KILL $$\n", frames="1", min_fps="2")  # deadline: 10 s
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("kmscube exit 137", result.stdout)
+
     def test_sigterm_to_the_script_stops_kmscube_first(self):
         with tempfile.TemporaryDirectory() as tmp:
             kmscube, pidfile = Path(tmp) / "kmscube", Path(tmp) / "pid"
