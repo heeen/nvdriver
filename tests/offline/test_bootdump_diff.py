@@ -233,6 +233,13 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertIsNone(dump.blob("GSPARGS"))
         self.assertEqual(bootdump_diff.parse_dump(lines[:3], "P").attempts, 1)
 
+    def test_a_retry_whose_bytes_do_not_overlap_is_still_a_retry(self):
+        """Both attempts lost lines: the first has only the start of WPRMETA, the retry only its end."""
+        lines = ["P WPRMETA 0 01", "P GSPARGS 0 03", "P WPRMETA 1 04", "P WPRMETA 2 05"]
+        dump = bootdump_diff.parse_dump(lines, "P")
+        self.assertEqual((dump.attempts, dump.blob("WPRMETA")), (2, [None, 4, 5]))
+        self.assertIsNone(dump.blob("GSPARGS"))
+
     def test_fmc_boots_count_as_attempts(self):
         """An FMC boot prints INITDONE.* alone: each is an attempt, and one after a Booter boot inherits nothing."""
         two = bootdump_diff.parse_dump(["P INITDONE.dt_ns = 5", "P INITDONE.dt_ns = 6"], "P")
