@@ -170,6 +170,11 @@ static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, int 
 static int bus_master_error;
 static int nv_rs_pci_bus_master(struct nv_rs_pci *l, bool on) { (void)l; (void)on; return bus_master_error; }
 static void nv_rs_rmapi_engine_events_later(void) {}
+static bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *o) { (void)o; return true; }
+static bool nv_rs_rmapi_runtime_retirement_pending(u32 id) { (void)id; return false; }
+static void nv_rs_rmapi_runtime_userd_ready(u32 id, bool resumed) { (void)id; (void)resumed; }
+static void nv_rs_rmapi_schedule_revoke_lost(u32 id) { (void)id; }
+static void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *p) { (void)p; }
 
 #include "turing_bar1_production.inc"
 
@@ -379,7 +384,8 @@ int main(void)
         CHECK(gpu.enables == 1 && !decodes() && !(config[PCI_COMMAND / 4] & PCI_COMMAND_MASTER));
     }
 
-    /* An AER recovery takes no second enable reference, so the next failed reset still disables the device. */
+    /* Neither an AER recovery nor the PM resume after it takes a second enable reference, so the next failed reset still
+     * disables the device, and it stays refused. */
     for (int suspended = 0; suspended < 2; suspended++) {
         after_reset();
         lease.recovery_failed = false;
@@ -388,10 +394,12 @@ int main(void)
         booting = true;
         CHECK(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_RECOVERED && gpu.enables == 1);
         CHECK(!booting && !straps_untouched());
+        CHECK(nv_rs_pci_transition(&gpu, true, false) == 0 && gpu.enables == 1); /* PM resume */
         after_reset();
         write_error_at = CTRL;
         nv_rs_reset_done(&gpu);
         CHECK(gpu.enables == 0);
+        CHECK(nv_rs_pci_transition(&gpu, true, false) == -EIO && gpu.enables == 0);
     }
     /* A quarantined GPU is disconnected either way: its kept memory is retried even if BAR1 cannot be restored. */
     after_reset();
