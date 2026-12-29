@@ -348,12 +348,15 @@ class Reload620Tests(unittest.TestCase):
         self.assertTrue(any(op.startswith("systemctl start ") for op in ops), ops)
         self.assertEqual(self.installed, OLD)
 
-    def test_a_udev_queue_that_restarts_at_the_exit_is_no_failure(self):
-        for reject, status in (("", 0), ("nvidia_rs_drm", 1)):
-            with self.subTest(reject=reject):
+    def test_a_udev_queue_that_restarts_late_is_no_failure(self):
+        # two failures: it runs before the desktop starts; six: only at the exit
+        for reject, status, fails in (("", 0, 2), ("nvidia_rs_drm", 1, 2), ("", 0, 6), ("nvidia_rs_drm", 1, 6)):
+            with self.subTest(reject=reject, fails=fails):
                 result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], insmod_reject=reject,
-                                          udevadm_fail="control --start-exec-queue", udevadm_fails=2)
-                self.assertEqual(ops.count("udevadm control --start-exec-queue"), 3)
+                                          udevadm_fail="control --start-exec-queue", udevadm_fails=fails)
+                self.assertEqual(ops.count("udevadm control --start-exec-queue"), fails + 1)
+                desktop = next(i for i, op in enumerate(ops) if op.startswith("systemctl start "))
+                self.assertEqual(ops[:desktop].count("udevadm control --start-exec-queue"), 3)
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
 
     def test_a_udev_queue_that_does_not_stop_ends_the_reload_with_the_desktop_on(self):

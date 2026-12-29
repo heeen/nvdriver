@@ -91,13 +91,18 @@ trap 'rm -f -- "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")" "$(nv_rs_staged "${MO
     put_back_installed || true
     rm -rf -- "${STAGE}"; start_udev_queue || true; nv_rs_show_log
     if [ -n "${QUEUE_OK_STATUS}" ] && [ "${UDEV_STOPPED}" = 0 ]; then exit "${QUEUE_OK_STATUS}"; fi' EXIT
-start_udev_queue() { # starts udev's queue if this run stopped it; a failure is reported and tried again at the exit
+start_udev_queue() { # starts udev's queue if this run stopped it, in up to three tries; a failure is reported and tried again at the exit
+    local try
     [ "${UDEV_STOPPED}" = 1 ] || return 0
-    if ! udevadm control --start-exec-queue; then
-        echo "error: could not restart udev's queue; run: udevadm control --start-exec-queue" >&2
-        return 1
-    fi
-    UDEV_STOPPED=0
+    for try in 1 2 3; do
+        if udevadm control --start-exec-queue; then
+            UDEV_STOPPED=0
+            return 0
+        fi
+        [ "${try}" = 3 ] || sleep 1
+    done
+    echo "error: could not restart udev's queue; run: udevadm control --start-exec-queue" >&2
+    return 1
 }
 settle_udev() { # waits for udev's queue; not while this run holds it, which would only run into the limit
     [ "${UDEV_STOPPED}" = 0 ] || return 0
