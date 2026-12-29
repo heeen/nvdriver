@@ -1332,6 +1332,20 @@ class Timeline(unittest.TestCase):
             with unittest.mock.patch.object(tl, "open", between_the_renames, create=True):
                 self.assertEqual(tl.gsp_texts(root), {cur: ["line"]})
 
+    def test_a_rollback_after_the_second_listing_loses_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            cur, seg = os.path.join(root, "current.log"), os.path.join(root, "gsp-20260101T000000.000000000Z.log")
+            with open(seg, "w") as f:
+                f.write("line\n")
+            read = tl._read_gsp_file
+
+            def rolled_back(path):
+                if os.path.exists(seg):
+                    os.rename(seg, cur)
+                return read(path)
+            with unittest.mock.patch.object(tl, "_read_gsp_file", rolled_back):
+                self.assertEqual(tl.gsp_texts(root), {cur: ["line"]})
+
     def test_endless_rotation_does_not_hang_the_reader(self):
         with tempfile.TemporaryDirectory() as root:
             names = iter(range(10**6))

@@ -104,7 +104,8 @@ def _read_gsp_file(path):
 def gsp_texts(path):
     """{logical file: lines} of one nv_rs_logd.py directory or file. The set of files is fixed before any is read:
     `current.log` is opened between two listings that show no new segment, and an open file keeps its records when
-    a rotation renames it, so each record is in exactly one of them and later rotations do not matter."""
+    a rotation renames it, so each record is in exactly one of them and later rotations do not matter. Without a
+    `current.log` it is looked for again after the read: a rotation that failed gives it its name back."""
     if not os.path.isdir(path):
         return {_logical_gsp_seg(path): _read_gsp_file(path)}
     cur = os.path.join(path, "current.log")
@@ -116,10 +117,10 @@ def gsp_texts(path):
         except FileNotFoundError:  # not there yet, or between the two steps of a rotation
             newest, missing = io.StringIO(), True
         with newest:
-            # a rotation that failed gives `current.log` its name back
-            if set(_list_gsp_dir(path)) <= set(segs) and not (missing and os.path.exists(cur)):
+            if set(_list_gsp_dir(path)) <= set(segs):
                 texts = {seg: _read_gsp_file(seg) for seg in segs}
-                return {**texts, cur: newest.read().splitlines()}
+                if not (missing and os.path.exists(cur)):
+                    return {**texts, cur: newest.read().splitlines()}
     raise SystemExit(f"nv_rs_timeline: {path}: rotated during each of {SNAPSHOT_TRIES} listings")
 
 
