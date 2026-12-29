@@ -8329,6 +8329,7 @@ fn a_parked_request_ends_as_the_synchronous_wait_or_by_its_late_look() {
         let waited_ms = (now_ns() - sent) / 1_000_000;
         assert!((RPC_TIMEOUT_MS..RPC_TIMEOUT_MS + 500).contains(&waited_ms), "{waited_ms} ms from the send");
         assert_eq!(gsp.test_parked(), (false, true, 1));
+        assert!(gsp.rpc_timed_out); // as after a synchronous RPC: teardown risks no optional one
         gsp.rpc_timeouts = 0;
     });
     // heads that each take the reader's 1 s do not carry the collection past the request's deadline to its reply
