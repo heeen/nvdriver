@@ -158,6 +158,11 @@ class BootdumpDiffTest(unittest.TestCase):
         out = self.run_tool(str(self.stock), str(self.ours)).stdout
         self.assertIn("ours: 208 bytes reassembled (expected 200)", out)
         self.assertIn("2 addr differences (expected), 1 DIFF", out)
+        # nor is a zero in our dump, whose printer does not pad
+        ours[-1] = blob_lines("NVRS-OURDUMP", "GSPARGS", gspargs(0xcc000) + b"\0" * 8, 10.1)[-1]
+        self.ours.write_text("\n".join(ours) + "\n")
+        out = self.run_tool(str(self.stock), str(self.ours)).stdout
+        self.assertIn("ours: 208 bytes reassembled (expected 200)", out)
 
     def test_layout_comes_from_the_release_facts(self):
         wpr, wpr_size = bootdump_diff.wprmeta_table(bootdump_diff.load_facts("620.73.04"))
