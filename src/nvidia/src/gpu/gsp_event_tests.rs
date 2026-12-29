@@ -710,7 +710,8 @@ fn sent_messages_have_every_releases_layout() {
         crate::profile::set_thread_override(Some(profile));
         let abi = active();
         // `fields`: each member's bytes (0: flexible) and the value the encoder is given for it; an array is compared by
-        // its first element. The bytes catch a member that changes its width inside padding.
+        // its first element. The bytes catch a member that changes its width inside padding. Members the encoder always
+        // leaves 0 may trade places: the message stays the same.
         let check = |name: &str, payload: &[u8], fields: &[(&str, u32, u64)]| {
             let s = abi.request(name).unwrap();
             assert_eq!(payload.len(), s.bytes as usize, "{} {name}", abi.release);
@@ -722,6 +723,9 @@ fn sent_messages_have_every_releases_layout() {
                 assert_eq!(f.size * f.count, want.1, "{what:?} bytes");
                 if f.count != 0 {
                     assert_eq!(read(payload, f), want.2, "{what:?}");
+                } else {
+                    // the encoder puts the data right behind the structure
+                    assert_eq!(f.offset, s.bytes, "{what:?} offset");
                 }
             }
         };
@@ -884,19 +888,20 @@ fn sent_messages_have_every_releases_layout() {
             object: 2,
             cmd: 3,
             status: 4,
-            params_size: 0,
+            params_size: 1,
         }
-        .encode(&[], &mut b)
+        .encode(&[0xa5], &mut b)
         .unwrap();
+        assert_eq!(b[n - 1], 0xa5);
         check(
             "rpc_gsp_rm_control",
-            &b[..n],
+            &b[..n - 1],
             &[
                 ("hClient", 4, 1),
                 ("hObject", 4, 2),
                 ("cmd", 4, 3),
                 ("status", 4, 4),
-                ("paramsSize", 4, 0),
+                ("paramsSize", 4, 1),
                 ("rmapiRpcFlags", 4, 0),
                 ("rmctrlFlags", 4, 0),
                 ("rmctrlAccessRight", 4, 0),
@@ -911,20 +916,21 @@ fn sent_messages_have_every_releases_layout() {
             object: 3,
             class: 4,
             status: 5,
-            params_size: 0,
+            params_size: 1,
         }
-        .encode(&[], &mut b)
+        .encode(&[0xa5], &mut b)
         .unwrap();
+        assert_eq!(b[n - 1], 0xa5);
         check(
             "rpc_gsp_rm_alloc",
-            &b[..n],
+            &b[..n - 1],
             &[
                 ("hClient", 4, 1),
                 ("hParent", 4, 2),
                 ("hObject", 4, 3),
                 ("hClass", 4, 4),
                 ("status", 4, 5),
-                ("paramsSize", 4, 0),
+                ("paramsSize", 4, 1),
                 ("flags", 4, 0),
                 ("reserved", 4, 0),
                 ("params", 0, 0),
