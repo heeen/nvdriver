@@ -89,6 +89,7 @@
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "nv_rs_trace_emit.h"
+#include "nv_rs_pci_id.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
@@ -16839,8 +16840,7 @@ static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(const struct pci_dev *port)
     return (struct nv_rs_pcie_port){
         .vendor = port->vendor,
         .device = port->device,
-        .id = (((u32)pci_domain_nr(port->bus) & 0xffffU) << 16) |
-              ((u32)port->bus->number << 8) | PCI_SLOT(port->devfn),
+        .id = nv_rs_pci_dev_id32(port),
     };
 }
 
