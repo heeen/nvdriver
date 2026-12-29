@@ -1134,7 +1134,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** a userspace dumb buffer comes from the static BAR1 window (`NV_RS_KMS_ALLOC_STATIC_BAR1`). If that has
   no room, or the GPU has none, it is any video memory, mapped through the dynamic window at creation, and system
   memory when that fails. If RM has no video memory left, creation can still succeed with system memory that display
-  cannot reach (before C97E); the commit then fails with -EINVAL (SD-1964d). For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
+  cannot show before C97E: the commit fails with -EINVAL if the buffer has no ContextDma, and passes if it has one,
+  but then display refuses the window update (SD-1964d). For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
   `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap, prime fence context, or
   mmap or attach of the exported dma-buf (the export itself takes none). Every mapping stays until the
   memory is freed, except that a suspend or a runtime teardown revokes the dynamic ones for good.
@@ -1155,6 +1156,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** passes `caps.generic_page_kind` for block-linear allocations. That kind is not compressible, so a
   request for compression is not passed on either, and the reply says `compressible` 0 (#2772).
 - **Why:** kept from before the request was aligned with stock; not re-derived.
+- **Stock's likely reason:** guess: RM knows the chip's kinds and picks one that fits the attr bits, compression too.
 - **Suspect it when:** block-linear or compressed surfaces show corruption or fail to allocate.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_alloc_memory`, `req_pte_kind`).
 - **Status:** open, to be checked against REA.
@@ -2847,6 +2849,8 @@ Existing entries keep their original numbers.
 - **Stock:** derives the output depth from the dpy colour attributes (`nvkms-modeset.c:1570`, `:2986`), independent of the framebuffer format.
 - **nvdriver:** uses the surface depth at modeset; a later format-only flip keeps it, and the dither control with it. Stock
   changes dither at a modeset or a dpy attribute change only (`nvkms-modeset.c:2914`, `nvkms-attributes.c:242`), never for a flip.
+- **Why:** a shortcut: the commit path does not use the dpy colour attributes, so it takes the depth from the surface.
+- **Stock's likely reason:** guess: the depth belongs to the link and the monitor, not to what is shown.
 - **Suspect it when:** colour banding or wrong depth after switching between 8- and 10-bit surfaces.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (commit path, "OR depth stays what the last modeset chose"); `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_crtc_atomic_check_kms` validates the new format only on a modeset).
 - **Status:** open.
