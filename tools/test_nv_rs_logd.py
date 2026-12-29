@@ -1134,15 +1134,22 @@ class RotationBudget(unittest.TestCase):
 
     def test_helper_from_a_relative_path_entry_is_named_absolutely(self):
         with tempfile.TemporaryDirectory() as tmp:
-            os.mkdir(os.path.join(tmp, "bin"))
-            exe = os.path.join(tmp, "bin", "zstd")
-            with open(exe, "w") as f:
-                f.write("#!/bin/sh\n")
-            os.chmod(exe, 0o755)
+            # link/../bin is a/bin, not the bin beside link
+            for sub in ("bin", "a/bin", "a/child"):
+                os.makedirs(os.path.join(tmp, sub))
+            os.symlink("a/child", os.path.join(tmp, "link"))
+            for sub in ("bin", "a/bin"):
+                exe = os.path.join(tmp, sub, "zstd")
+                with open(exe, "w") as f:
+                    f.write("#!/bin/sh\n")
+                os.chmod(exe, 0o755)
             code = f"import sys; sys.path.insert(0, {os.path.dirname(d.__file__)!r}); import nv_rs_logd; print(nv_rs_logd.ZSTD)"
-            out = d.subprocess.run([sys.executable, "-c", code], cwd=tmp, env={**os.environ, "PATH": "bin:/usr/bin:/bin"},
-                                   capture_output=True, text=True, check=True, timeout=30).stdout.strip()
-            self.assertEqual(out, os.path.realpath(exe))
+            for entry, found in (("bin", "bin"), ("link/../bin", "a/bin"), (os.path.join(tmp, "link/../bin"), "a/bin")):
+                out = d.subprocess.run([sys.executable, "-c", code], cwd=tmp,
+                                       env={**os.environ, "PATH": f"{entry}:/usr/bin:/bin"},
+                                       capture_output=True, text=True, check=True, timeout=30).stdout.strip()
+                self.assertTrue(os.path.isabs(out), out)
+                self.assertEqual(os.path.realpath(out), os.path.realpath(os.path.join(tmp, found, "zstd")))
 
     def test_dead_recorder_leaves_no_per_cpu_files(self):
         with tempfile.TemporaryDirectory() as root:
