@@ -245,6 +245,8 @@ struct nv_rs_kms_device {
     bool bar1_quiesced;
     struct ida fb_slot_ida;
 };
+static bool mock_dev_removing = false;
+static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) { (void)d; return mock_dev_removing; }
 
 enum mock_ev {
     EV_BAR1_MAP = 1,
@@ -640,6 +642,27 @@ int run_tests(void) {
     mem->bar1_phys = 0;
     kms_free_memory(&dev, mem);
     if (locks_held != 0) return 63;
+
+    /* 6c. While BAR1 is quiesced, or the GPU goes away, no dynamic mapping is published. A static one is, but
+     *     suspended until the restore. */
+    reset_evs();
+    mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
+    if (!mem) return 65;
+    dev.bar1_quiesced = true;
+    if (kms_map_bar1(&dev, mem) != -ENODEV || mem->bar1_phys != 0ULL || live_bar1_cookies != 0) return 66;
+    {
+        u64 limit = mock_static_bar1_limit;
+
+        mock_static_bar1_limit = ~0ULL;
+        mock_dev_removing = true;
+        if (kms_map_bar1(&dev, mem) != -ENODEV || mem->bar1_phys != 0ULL) return 67;
+        mock_dev_removing = false;
+        if (kms_map_bar1(&dev, mem) != 0 || mem->bar1_phys == 0ULL || mem->bar1_cookie != 0ULL) return 68;
+        mock_static_bar1_limit = limit;
+    }
+    if (!mem->bar1_suspended || !mem->bar1_peer_suspended || mem->bar1_revoked) return 69;
+    dev.bar1_quiesced = false;
+    kms_free_memory(&dev, mem);
 
     /* 7. Blackwell C9+ (window_channel_class >= 0xc97e) + block_linear=1:
      *    succeeds via 0x0040 without gsp_register_mem or ctxdma; BAR1 maps on demand. */

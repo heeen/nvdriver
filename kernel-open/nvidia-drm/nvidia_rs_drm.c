@@ -2049,8 +2049,8 @@ static bool nv_rs_vidmem_is_bar1_revoked(struct nv_rs_kms_memory *mem)
 	if (!mem || !mem->is_vidmem)
 		return true;
 	mutex_lock(&mem->bar1_lock);
-	revoked = mem->bar1_revoked || mem->bar1_suspended ||
-		  mem->bar1_peer_suspended || !mem->bar1_phys;
+	/* No BAR1 address yet is not revoked: attach and mmap map it (nv_rs_kms_mem_bar1). */
+	revoked = mem->bar1_revoked || mem->bar1_suspended || mem->bar1_peer_suspended;
 	mutex_unlock(&mem->bar1_lock);
 	return revoked;
 }
@@ -2061,23 +2061,23 @@ static int nv_rs_vidmem_dmabuf_attach(struct dma_buf *dmabuf,
 	struct drm_gem_object *obj = dmabuf->priv;
 	struct nv_rs_gem_object *nv_gem = obj ? to_nv_gem(obj) : NULL;
 	struct nv_rs_dmabuf_priv *priv;
+	struct nv_rs_kms_memory *mem;
 	int idx, ret;
 
 	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS)
 		return -ENODEV;
-	if (!nv_rs_kms_enter(nv_gem->nv_dev, &idx)) {
-		nv_rs_kms_exit(idx);
-		return -ENODEV;
-	}
-	if (!nv_gem->kms_mem || nv_rs_vidmem_is_bar1_revoked(nv_gem->kms_mem)) {
-		nv_rs_kms_exit(idx);
-		return -ENODEV;
-	}
-	nv_rs_kms_exit(idx);
 	priv = nv_rs_vidmem_find_priv(nv_gem, dmabuf);
 	if (!priv)
 		return -ENODEV;
 	ret = nv_rs_dmabuf_ext_attach_check(priv, attach);
+	if (ret)
+		return ret;
+	/* Only a peer that may attach takes BAR1 space. */
+	mem = nv_rs_kms_enter(nv_gem->nv_dev, &idx) ? nv_gem->kms_mem : NULL;
+	ret = mem ? nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem) : -ENODEV;
+	if (!ret && nv_rs_vidmem_is_bar1_revoked(mem))
+		ret = -ENODEV;
+	nv_rs_kms_exit(idx);
 	if (ret)
 		return ret;
 	/* Vidmem exports are never pinned via obj->funcs->pin (which is the
@@ -2300,9 +2300,12 @@ static int nv_rs_vidmem_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struc
 		return -ENODEV;
 	}
 	mem = nv_gem->kms_mem;
-	if (!mem || !mem->is_vidmem || nv_rs_vidmem_is_cpu_bar1_revoked(mem)) {
+	ret = mem && mem->is_vidmem ? nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem) : -ENODEV;
+	if (!ret && nv_rs_vidmem_is_cpu_bar1_revoked(mem))
+		ret = -ENODEV;
+	if (ret) {
 		nv_rs_kms_exit(idx);
-		return -ENODEV;
+		return ret;
 	}
 	mem_size = mem->size;
 	/* Shared mappings only: a private mapping may allow COW, which
@@ -2440,7 +2443,7 @@ static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj, int fl
 			}
 			mutex_lock(&mem->bar1_lock);
 			if (mem->bar1_revoked || mem->bar1_suspended ||
-			    mem->bar1_peer_suspended || !mem->bar1_phys) {
+			    mem->bar1_peer_suspended) {
 				mutex_unlock(&mem->bar1_lock);
 				kfree(entry);
 				dma_buf_put(dmabuf);

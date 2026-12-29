@@ -2561,7 +2561,7 @@ struct nv_rs_kms_device {
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
 };
-static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {
+static __attribute__((unused)) bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {
     (void)d;
     return false;
 }
@@ -2911,6 +2911,7 @@ int run_tests(void) {
                 extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext("),
                 extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms("),
                 extract_function(source, "static int nv_rs_kms_mem_bar1("),
+                extract_function(source, "static int nv_rs_vidmem_dmabuf_attach("),
                 extract_function(source, "static bool nv_rs_has_window("),
                 extract_function(source, "static bool nv_rs_is_fbdev_ttm_client("),
                 extract_function(source, "static bool nv_rs_fbdev_mem_needs_sysmem("),
@@ -3115,7 +3116,8 @@ struct drm_mode_create_dumb {
     u32 height; u32 width; u32 bpp; u32 flags;
     u32 handle; u32 pitch; u64 size;
 };
-struct dma_buf { int dummy; };
+struct dma_buf { int dummy; void *priv; };
+struct dma_buf_attachment { int dummy; };
 struct dma_buf_export_info {
     const void *ops;
     size_t size;
@@ -3235,6 +3237,17 @@ static struct dma_buf *drm_gem_dmabuf_export(struct drm_device *dev,
 static void dma_buf_put(struct dma_buf *dmabuf) { (void)dmabuf; }
 static bool nv_rs_vidmem_is_bar1_revoked(struct nv_rs_kms_memory *mem) {
     return !mem || mem->bar1_revoked;
+}
+static int mock_attach_check_rc = 0;
+static int nv_rs_dmabuf_ext_attach_check(struct nv_rs_dmabuf_priv *priv,
+                                         struct dma_buf_attachment *attach) {
+    (void)priv; (void)attach;
+    return mock_attach_check_rc;
+}
+static struct nv_rs_dmabuf_priv *nv_rs_vidmem_find_priv(struct nv_rs_gem_object *nv_gem,
+                                                        struct dma_buf *dmabuf) {
+    (void)nv_gem; (void)dmabuf;
+    return &mock_dmabuf_priv;
 }
 static struct nv_rs_dmabuf_priv *nv_rs_dmabuf_ext_register(
     struct pci_dev *pdev, struct dma_buf *dmabuf, loff_t offset, loff_t size) {
@@ -3512,6 +3525,29 @@ int run_fbdev_ttm_tests(void) {
     if (nv_rs_gem_vmap_locked(user_gem, &map1) != -EOPNOTSUPP) return 10;
     if (nv_rs_gem_prime_export(&user_gem->base, 0) != &mock_dmabuf || prime_export_calls != 1)
         return 11;
+    /* 3b. The export of memory without a BAR1 address maps none; an attach that is allowed does. */
+    {
+        struct dma_buf_attachment attach = { 0 };
+        struct nv_rs_kms_memory *mem = user_gem->kms_mem;
+
+        mem->bar1_phys = 0;
+        mock_dmabuf.priv = &user_gem->base;
+        if (nv_rs_gem_prime_export(&user_gem->base, 0) != &mock_dmabuf || mem->bar1_phys != 0)
+            return 75;
+        mock_attach_check_rc = -EOPNOTSUPP;
+        if (nv_rs_vidmem_dmabuf_attach(&mock_dmabuf, &attach) != -EOPNOTSUPP || mem->bar1_phys != 0)
+            return 72;
+        mock_attach_check_rc = 0;
+        if (nv_rs_vidmem_dmabuf_attach(&mock_dmabuf, &attach) != 0 || mem->bar1_phys == 0)
+            return 73;
+        mem->bar1_revoked = true;
+        if (nv_rs_vidmem_dmabuf_attach(&mock_dmabuf, &attach) != -ENODEV ||
+            PTR_ERR(nv_rs_gem_prime_export(&user_gem->base, 0)) != -ENODEV)
+            return 74;
+        mem->bar1_revoked = false;
+        prime_export_calls = 1;
+        kms_enter_calls = 0;
+    }
     drm_gem_object_put(&user_gem->base);
 
     /* 4. Transient vmap_local/vunmap_local on fbdev VIDMEM caches ioremap_wc and sets is_iomem. */

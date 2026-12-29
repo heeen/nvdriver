@@ -1135,7 +1135,8 @@ Existing entries keep their original numbers.
   no room, or the GPU has none, it is any video memory, mapped through the dynamic window at creation, and system
   memory when that fails. If RM has no video memory left, creation can still succeed with system memory that display
   cannot reach (before C97E); the commit then fails with -EINVAL (SD-1964d). For in-kernel clients see SD-241. Other memory takes no dynamic BAR1 in `kms_alloc_memory` or at import:
-  `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap or prime fence context. Every mapping stays until the
+  `kms_map_bar1` (ops `map_bar1`) maps on the first drm mmap, prime fence context, or
+  mmap or attach of the exported dma-buf (the export itself takes none). Every mapping stays until the
   memory is freed, except that a suspend or a runtime teardown revokes the dynamic ones for good.
 - **Why:** scanout reads VRAM through the ContextDma and needs no BAR1; mapping everything up front used up the
   arena with the greeter's buffers. A static mapping survives a suspend.
