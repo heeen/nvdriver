@@ -201,6 +201,7 @@ def parse_dump(lines, prefix):
     explicit = any(tag == ATTEMPT_START for tag, _ in records)
     dump = Dump(attempts=0, inferred=not explicit)
     pre_booter_done = False
+    last_blob = None
     for tag, tail in records:
         s = _SCALAR_TAIL.match(tail)
         b = None if s else _BLOB_TAIL.match(tail)
@@ -212,12 +213,15 @@ def parse_dump(lines, prefix):
             new = tag == ATTEMPT_START
         else:
             at = 0 if s else int(b.group(1), 0)
-            repeated = (dump.has(tag) and (at == 0 or at in dump.blobs.get(tag, ()))
+            # the lines of a blob come together, so a blob that goes on after another record belongs to a retry
+            goes_on = b and tag != last_blob and not tag.startswith(ATTEMPT_TAIL_TAGS)
+            repeated = (dump.has(tag) and (at == 0 or goes_on or at in dump.blobs.get(tag, ()))
                         and not tag.startswith(ATTEMPT_REPEATED_TAGS))
             new = repeated or (pre_booter_done and not tag.startswith(ATTEMPT_TAIL_TAGS))
         if new or dump.attempts == 0:
             dump = Dump(attempts=dump.attempts + 1, inferred=not explicit)
             pre_booter_done = False
+        last_blob = tag if b else None
         if s:
             dump.scalars[tag] = int(s.group(1), 0)
             pre_booter_done = pre_booter_done or tag == ATTEMPT_PRE_BOOTER_END

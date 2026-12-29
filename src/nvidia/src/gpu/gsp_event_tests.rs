@@ -706,6 +706,14 @@ fn sent_messages_have_every_releases_layout() {
         }
     }
     let _reset = ResetProfile;
+    // the members a release does not have yet; every other member is in every release
+    const ABSENT: [(&str, &str, &str); 5] = [
+        ("580.178.04", "NVOS46_PARAMETERS", "kindOverride"),
+        ("580.178.04", "rpc_alloc_memory", "pageArrayGranularity"),
+        ("580.178.04", "rpc_alloc_memory", "numaNode"),
+        ("615.71.09", "rpc_alloc_memory", "pageArrayGranularity"),
+        ("615.71.09", "rpc_alloc_memory", "numaNode"),
+    ];
     for profile in core::iter::once(None).chain(crate::profile::PROFILES.into_iter().map(Some)) {
         crate::profile::set_thread_override(Some(profile));
         let abi = active();
@@ -720,17 +728,20 @@ fn sent_messages_have_every_releases_layout() {
                 let twice = fields[..i].iter().any(|u| u.2 == v.2 && u.1 == v.1);
                 assert!(v.2 == 0 || !twice, "{name}: {} has another's value", v.0);
             }
+            for v in fields {
+                let there = s.fields.iter().any(|f| f.name == v.0);
+                let absent = ABSENT.contains(&(abi.release, name, v.0));
+                assert!(there != absent, "{} {name}: {}", abi.release, v.0);
+            }
             for f in s.fields {
                 let want = fields.iter().find(|v| v.0 == f.name);
                 let want =
                     want.unwrap_or_else(|| panic!("{} {name}: new member {}", abi.release, f.name));
                 let what = (abi.release, name, f.name);
                 assert_eq!(f.size * f.count, want.1, "{what:?} bytes");
-                // a member that is split into an array still has the same bytes; the only array with a value is processName
-                assert!(
-                    f.count <= 1 || want.2 == 0 || want.1 > 8,
-                    "{what:?} is an array"
-                );
+                // a member that is split into an array still has the same bytes
+                let array = matches!(f.name, "processName" | "reserved");
+                assert!(f.count <= 1 || array, "{what:?} is an array");
                 if f.count != 0 {
                     assert_eq!(read(payload, f), want.2, "{what:?}");
                 } else {
