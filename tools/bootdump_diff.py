@@ -211,7 +211,9 @@ def parse_dump(lines, prefix):
         if explicit:
             new = tag == ATTEMPT_START
         else:
-            repeated = dump.has(tag) and (s or int(b.group(1), 0) == 0) and not tag.startswith(ATTEMPT_REPEATED_TAGS)
+            at = 0 if s else int(b.group(1), 0)
+            repeated = (dump.has(tag) and (at == 0 or at in dump.blobs.get(tag, ()))
+                        and not tag.startswith(ATTEMPT_REPEATED_TAGS))
             new = repeated or (pre_booter_done and not tag.startswith(ATTEMPT_TAIL_TAGS))
         if new or dump.attempts == 0:
             dump = Dump(attempts=dump.attempts + 1, inferred=not explicit)
