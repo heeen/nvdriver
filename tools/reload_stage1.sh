@@ -6,7 +6,7 @@
 #   Stage 2 (a driver profile's release, when that stack is the one running): nvidia_rs.ko + nvidia_rs_modeset.ko +
 #     nvidia_rs_drm.ko, no stock module. A 580 reload stays on Stage 1 even when Stage 2 is running, as before.
 # The teardown runs with udev's exec queue stopped, so nothing loads a stock module while the GPU is unbound, and
-# every rmmod is timed (NV_RS_RMMOD_TIMEOUT, default 30 s): one that hangs stops the reload without a rollback, status 2.
+# every rmmod is timed (NV_RS_RMMOD_TIMEOUT, 1 to 9999, default 30 s): one that hangs stops the reload without a rollback, status 2.
 # NV_RS_RELEASE_RETAINED=1 lets a pinned nvidia_rs (GSP teardown kept its DMA memory) be freed by an FLR of the unbound
 # GPU (the driver's release_retained attribute) instead of rolling back. Never set it on geodd03 (AGENTS.md section 2).
 # Run from an SSH session (stopping the display manager ends any active graphical session): the unit
@@ -39,6 +39,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KVER="$(uname -r)"
 MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 PCI_BDF="${NV_RS_PCI_TARGET:-0000:01:00.0}"
+RMMOD_TIMEOUT="${NV_RS_RMMOD_TIMEOUT:-30}"
+if ! [[ "${RMMOD_TIMEOUT}" =~ ^[1-9][0-9]{0,3}$ ]]; then # no leading zero: bash would read it as octal
+    echo "error: NV_RS_RMMOD_TIMEOUT must be 1 to 9999 seconds" >&2
+    exit 1
+fi
 # shellcheck source=tools/desktop_release.sh
 . "${REPO_ROOT}/tools/desktop_release.sh"
 nv_rs_desktop_lock || exit 1
@@ -802,7 +807,7 @@ wait_nvidia_rs_unloadable() {
 # restored then, so the reload stops here without a rollback (as the bring-up guide's timed rmmods do). The hung rmmod
 # must not hold the log's pipe (nv_rs_show_log waits for its end), the caller's output (fd 7) or the desktop lock (fd 9).
 timed_rmmod() { # timed_rmmod MODULE: rmmod's status; exits when it does not complete in time
-    local limit="${NV_RS_RMMOD_TIMEOUT:-30}" pid i rc=0
+    local limit="${RMMOD_TIMEOUT}" pid i rc=0
     rmmod "$1" > "${STAGE}/rmmod.log" 2>&1 7>&- 9>&- &
     pid=$!
     for (( i = 0; i < limit * 10; i++ )); do

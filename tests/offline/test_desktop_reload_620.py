@@ -88,7 +88,7 @@ OLD = {ko: f"old {ko}" for ko in STAGE2}
 class Reload620Tests(unittest.TestCase):
     def reload(self, loaded, rmmod_hang="", pair_refused="", installed=OLD, running=OLD,
                insmod_reject="", install_fail="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0",
-               running_release=RELEASE, task=""):
+               running_release=RELEASE, task="", rmmod_timeout="1"):
         """Reload with the build's modules, each holding its own name, over the files INSTALLED (name: content), while
         the loaded modules are the builds RUNNING. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -148,7 +148,7 @@ class Reload620Tests(unittest.TestCase):
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,
                  "--setenv", "NV_RS_ALLOW_UNSIGNED", "1",
                  "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",
-                 "--setenv", "NV_RS_RMMOD_TIMEOUT", "1",
+                 "--setenv", "NV_RS_RMMOD_TIMEOUT", rmmod_timeout,
                  "--setenv", "LOADED", " ".join(loaded),
                  "--setenv", "RMMOD_HANG", rmmod_hang, "--setenv", "INSMOD_REJECT", insmod_reject,
                  "--setenv", "INSTALL_FAIL", install_fail, "--setenv", "UDEVADM_FAIL", udevadm_fail,
@@ -242,6 +242,12 @@ class Reload620Tests(unittest.TestCase):
                                           running=OLD | {ko: "another build"})
                 self.assert_refused_unchanged(result, ops, f"the running {ko} is not the installed")
                 self.assertIn("Boot the Stage 2 entry", result.stderr)
+
+    def test_a_bad_rmmod_timeout_is_refused_before_anything_changes(self):
+        for value in ("08", "0", "-1", "1.5", "10000", "x"):
+            with self.subTest(value):
+                result, ops = self.reload(["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"], rmmod_timeout=value)
+                self.assert_refused_unchanged(result, ops, "NV_RS_RMMOD_TIMEOUT must be")
 
     def test_a_hanging_rmmod_stops_without_a_rollback(self):
         start = time.monotonic()
