@@ -2192,6 +2192,7 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 
 static void kms_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 static void kms_suspend_session(u32 gpu_id);
+static void kms_renew_bar1_windows(struct nv_rs_kms_device *dev);
 static void kms_resume_session(u32 gpu_id);
 
 /* DRM turns its heads off through the display session, and lights them again through the new one. */
@@ -4974,6 +4975,7 @@ static void kms_resume_session(u32 gpu_id)
 		       gpu_id);
 	} else {
 		kms_register_irqs(dev);
+		kms_renew_bar1_windows(dev);
 		kms_reprobe_connectors(dev);
 		pr_info("nvidia_rs_modeset: gpu_id=0x%x: display session is back after the resume\n", gpu_id);
 	}
@@ -18798,6 +18800,70 @@ static void kms_release_bar1_refs(struct nv_rs_kms_device *dev,
 		kms_free_memory(dev, &entry->mem);
 	if (dev)
 		kms_close_device(dev);
+}
+
+/* The suspend has revoked every dynamic BAR1 window for good. A client whose revoker can restore (the text console:
+ * nothing else would ever map its buffer again) gets a new window, before DRM lights the heads and fbcon redraws.
+ * No lock is held across the RM calls; a revocation in between makes kms_map_bar1() or the restore refuse. */
+static void kms_renew_bar1_windows(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_mem_entry *entry, *found;
+	struct nv_rs_kms_bar1_revoker *rev;
+	bool restores;
+	u64 pass, cookie;
+	int rc;
+
+	mutex_lock(&nv_rs_kms_lock);
+	pass = ++kms_bar1_revoke_pass;
+	mutex_unlock(&nv_rs_kms_lock);
+	for (;;) {
+		found = NULL;
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(entry, &dev->mem_list, link) {
+			/* bar1_zap_done: the revocation is complete, so nobody uses the old window */
+			if (entry->mem.is_vidmem && entry->mem.bar1_cookie && entry->mem.bar1_zap_done &&
+			    entry->mem.bar1_restore_done_pass != pass) {
+				entry->mem.bar1_restore_done_pass = pass;
+				entry->mem.refcount++;
+				dev->refcount++;
+				found = entry;
+				break;
+			}
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!found)
+			return;
+
+		restores = false;
+		mutex_lock(&found->mem.bar1_revoke_lock);
+		list_for_each_entry(rev, &found->mem.bar1_revokers, link)
+			restores |= rev->restore != NULL;
+		mutex_unlock(&found->mem.bar1_revoke_lock);
+		cookie = 0;
+		if (restores) {
+			mutex_lock(&nv_rs_kms_lock);
+			mutex_lock(&found->mem.bar1_lock);
+			if (!dev->bar1_quiesced && !kms_dev_removing_locked(dev)) {
+				cookie = found->mem.bar1_cookie;
+				found->mem.bar1_cookie = 0;
+				found->mem.bar1_phys = 0;
+				found->mem.bar1_zap_done = false;
+				found->mem.bar1_revoked = false;
+			}
+			mutex_unlock(&found->mem.bar1_lock);
+			mutex_unlock(&nv_rs_kms_lock);
+		}
+		if (cookie) {
+			nv_rs_modeset_bar1_unmap(dev->gpu_id, cookie);
+			rc = kms_map_bar1(dev, &found->mem);
+			if (rc == 0 && kms_restore_mem_bar1_revokers(dev->gpu_id, &found->mem, false, 0))
+				pr_info("nvidia_rs_modeset: gpu_id=0x%x: the text console has a new BAR1 window\n", dev->gpu_id);
+			else
+				pr_warn("nvidia_rs_modeset: gpu_id=0x%x: no BAR1 window for the text console after the resume (%d)\n",
+					dev->gpu_id, rc);
+		}
+		kms_release_bar1_refs(dev, found, false, 0);
+	}
 }
 
 static DEFINE_MUTEX(kms_bar1_restore_lock);

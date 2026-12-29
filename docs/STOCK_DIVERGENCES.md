@@ -6912,6 +6912,8 @@ Existing entries keep their original numbers.
   are probed once before that commit, as `nvRmResumeDP` does (`nvkms-rm.c:2636`). A head that is dark after it gets an
   error in the log and a bad `link-status`. The client gets a hotplug event at once: stock sends one only on SoC
   products, 2 s later, so that no modeset runs while other devices still resume (`nvidia-drm-drv.c:2439-2447`).
+  A dynamic BAR1 window does not outlive a suspend here. Only the text console gets a new one with the display session
+  (`kms_renew_bar1_windows`); a CPU mapping of a user's dumb buffer through such a window stays dead.
 - **Why:** nvdriver has no `/proc/driver/nvidia/suspend` and asks for no VT switch, so user space is frozen before the
   callback and nobody else would set the mode again. A compositor that is not told of the sleep keeps its picture.
 - **Stock's likely reason:** its suspend also runs from the `/proc` file while user space is still running.

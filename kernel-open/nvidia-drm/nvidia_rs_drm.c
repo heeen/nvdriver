@@ -5463,8 +5463,9 @@ static bool nv_rs_is_fbdev_ttm_client(const struct drm_file *file_priv,
 }
 
 /* Video memory behind a dynamic BAR1 window (bar1_cookie != 0) loses the window
- * at suspend and runtime teardown (kms_revoke_bar1_deadline) and nothing maps it
- * again: from then on every console draw fails. A static BAR1 mapping survives.
+ * at suspend and runtime teardown (kms_revoke_bar1_deadline) and gets a new one
+ * only with the display session (kms_renew_bar1_windows); until then every console
+ * draw fails. A static BAR1 mapping survives.
  * The Turing window class (C57E) keeps the dynamic window all the same, as stock
  * keeps its console in video memory: a TU104 refuses every update that shows
  * system memory (Xid 56, CMDre 1 0x200 1 5 0x1d), also with a bound context DMA.

@@ -254,6 +254,9 @@ static int nv_rs_drm_lifecycle_rwsem;
 static void down_read(int *s) { ++*s; }
 static void up_read(int *s) { --*s; }
 static bool nv_rs_drm_cbs_set = true;
+/* The console's window is there before DRM lights the heads, and without commit_lock: it calls into RM. */
+static int renewals;
+static void kms_renew_bar1_windows(struct nv_rs_kms_device *d) { assert(!d->session_down && !d->commit_lock.held); renewals++; }
 static void drm_suspend(u32 gpu);
 static void drm_resume(u32 gpu);
 static struct { void (*gpu_suspend)(u32), (*gpu_resume)(u32); } nv_rs_drm_cbs = { drm_suspend, drm_resume };
@@ -276,7 +279,8 @@ static void drm_suspend(u32 gpu) {
         assert(kms_commit_head(&dev, &off) == 0);
 }
 static void drm_resume(u32 gpu) {
-    assert(gpu == 0x100);
+    assert(gpu == 0x100 && (dev.session_down || renewals == 1));
+    renewals = 0;
     step('R');
     if (lit && kms_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0)
         assert(kms_commit_head(&dev, &on) == (monitor ? 0 : -EIO));
@@ -474,6 +478,121 @@ int main(void) {
 """
 
 
+WINDOW_MOCK = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define READ_ONCE(x) (x)
+#define pr_warn(...) ((void)warnings++)
+#define pr_info(...) ((void)0)
+static inline int kms_failed(int rc) { return rc; }
+#define kms_fail(rc, ...) kms_failed(rc)
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+struct list_head { struct list_head *next, *prev; };
+#define list_for_each_entry(p, h, m) \
+    for (p = container_of((h)->next, __typeof__(*p), m); &p->m != (h); p = container_of(p->m.next, __typeof__(*p), m))
+static void list_init(struct list_head *h) { h->next = h->prev = h; }
+static void list_add_tail(struct list_head *n, struct list_head *h) {
+    n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
+}
+struct nv_rs_kms_bar1_revoker { struct list_head link; int (*restore)(struct nv_rs_kms_bar1_revoker *, bool, unsigned long); };
+struct nv_rs_kms_memory { u64 size, vram_offset, bar1_phys, bar1_cookie, bar1_restore_done_pass; u32 refcount, rm_mem_handle;
+    u8 is_vidmem; bool bar1_revoked, bar1_suspended, bar1_peer_suspended, bar1_zap_done; struct mutex bar1_lock, bar1_revoke_lock;
+    struct list_head bar1_revokers; };
+struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; };
+struct nv_rs_kms_device { u32 gpu_id, h_client, refcount; bool bar1_quiesced, removing; u64 bar1_revoke_epoch; struct list_head mem_list; };
+struct nv_rs_modeset_vram_alloc { u64 bar1_phys; };
+static struct mutex nv_rs_kms_lock;
+static u64 kms_bar1_revoke_pass;
+static int warnings, map_rc, maps, restored;
+static u64 unmapped;
+static bool revoke_during_map;
+static struct nv_rs_kms_device dev;
+#define kms_dev_removing_locked(d) ((d)->removing)
+#define kms_scanout_vram_unresolved(m) ((void)(m), false)
+#define kms_restore_mem_bar1_revokers(g, m, h, l) ((void)(g), (void)(h), (void)(l), assert(!(m)->bar1_revoked && (m)->bar1_phys), restored++, true)
+static int nv_rs_modeset_query_rm_mem(u32 c, u32 h, struct nv_rs_modeset_vram_alloc *q) { (void)c; (void)h; (void)q; return -ENOENT; }
+static int nv_rs_modeset_vram_bar1_info(u32 g, u64 o, u64 s, u64 *p) { (void)g; (void)o; (void)s; (void)p; return -ERANGE; }
+static int nv_rs_modeset_bar1_map(u32 g, u64 o, u64 s, u64 *phys, u64 *cookie) {
+    (void)g; (void)o; (void)s; assert(!nv_rs_kms_lock.held);
+    dev.bar1_revoke_epoch += revoke_during_map;
+    if (map_rc) return map_rc;
+    maps++; *phys = 0xe0000000; *cookie = 0x200 + maps; return 0;
+}
+static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; assert(!nv_rs_kms_lock.held && c); unmapped = c; }
+static void kms_release_bar1_refs(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e, bool h, unsigned long l) {
+    (void)h; (void)l; d->refcount--; e->mem.refcount--; }
+"""
+
+WINDOW_MAIN = r"""
+static int can_restore(struct nv_rs_kms_bar1_revoker *r, bool h, unsigned long d) { (void)r; (void)h; (void)d; return 0; }
+static struct nv_rs_kms_mem_entry console, dumb, fixed;
+static struct nv_rs_kms_bar1_revoker console_rev = { .restore = can_restore }, dumb_rev;
+static void add(struct nv_rs_kms_mem_entry *e, struct nv_rs_kms_bar1_revoker *r, u64 cookie) {
+    e->mem = (struct nv_rs_kms_memory){ .size = 4096, .is_vidmem = 1, .refcount = 1, .bar1_phys = 0xd0000000, .bar1_cookie = cookie };
+    list_init(&e->mem.bar1_revokers);
+    if (r) list_add_tail(&r->link, &e->mem.bar1_revokers);
+    list_add_tail(&e->link, &dev.mem_list);
+}
+static void suspend(void) { /* what the commit of a suspend leaves behind */
+    dev.bar1_revoke_epoch++;
+    console.mem.bar1_revoked = console.mem.bar1_zap_done = dumb.mem.bar1_revoked = dumb.mem.bar1_zap_done = true;
+    warnings = restored = 0; unmapped = 0;
+}
+int main(void) {
+    list_init(&dev.mem_list);
+    dev.refcount = 1; dev.gpu_id = 0x100;
+    add(&fixed, NULL, 0); add(&dumb, &dumb_rev, 0x101); add(&console, &console_rev, 0x102);
+
+    /* the console has a new window; the others are left alone */
+    suspend();
+    kms_renew_bar1_windows(&dev);
+    assert(!console.mem.bar1_revoked && !console.mem.bar1_zap_done && console.mem.bar1_phys == 0xe0000000);
+    assert(console.mem.bar1_cookie == 0x201 && unmapped == 0x102 && restored == 1 && maps == 1 && !warnings);
+    assert(dumb.mem.bar1_revoked && dumb.mem.bar1_cookie == 0x101 && !fixed.mem.bar1_revoked && fixed.mem.bar1_phys);
+
+    /* nothing was revoked: nothing to do */
+    kms_renew_bar1_windows(&dev);
+    assert(maps == 1 && restored == 1);
+
+    /* no room: the console stays without a window, and that shows; the next suspend finds nothing to revoke */
+    suspend();
+    map_rc = -ENOMEM;
+    kms_renew_bar1_windows(&dev);
+    assert(!console.mem.bar1_phys && !console.mem.bar1_cookie && !restored && warnings == 1);
+    map_rc = 0;
+    assert(kms_map_bar1(&dev, &console.mem) == 0 && console.mem.bar1_phys);
+
+    /* another suspend begins while the window is mapped: it is given back, not published */
+    suspend();
+    revoke_during_map = true;
+    kms_renew_bar1_windows(&dev);
+    assert(!console.mem.bar1_phys && !console.mem.bar1_cookie && !restored && unmapped == 0x200 + (u64)maps);
+    revoke_during_map = false;
+    assert(kms_map_bar1(&dev, &console.mem) == 0);
+
+    /* a quiesce or a removal: the old state stays */
+    suspend();
+    dev.bar1_quiesced = true;
+    kms_renew_bar1_windows(&dev);
+    dev.bar1_quiesced = false; dev.removing = true;
+    kms_renew_bar1_windows(&dev);
+    assert(console.mem.bar1_revoked && console.mem.bar1_cookie && !unmapped && !restored);
+    assert(dev.refcount == 1 && console.mem.refcount == 1 && dumb.mem.refcount == 1 && !nv_rs_kms_lock.held);
+    return 0;
+}
+"""
+
+
 class ModesetSessionResume(unittest.TestCase):
     def build_and_run(self, program):
         with tempfile.TemporaryDirectory() as tmp:
@@ -499,6 +618,11 @@ class ModesetSessionResume(unittest.TestCase):
             "int kms_validate_mode", "int kms_commit_head")]
         funcs.append(extract_function(source, "bool nv_rs_kms_head_lit("))
         self.build_and_run("\n".join([*defines, header, *structs, rm_side, *funcs, MAIN]))
+
+    def test_the_console_gets_a_new_bar1_window(self):
+        source = MODESET_SOURCE.read_text()
+        funcs = [extract_function(source, f"static {name}(") for name in ("int kms_map_bar1", "void kms_renew_bar1_windows")]
+        self.build_and_run("\n".join([WINDOW_MOCK, *funcs, WINDOW_MAIN]))
 
     def test_a_lost_gpu_gets_no_display_teardown(self):
         suspend = extract_function(PCI_SOURCE.read_text(), "static int nv_rs_pm_do_suspend(")

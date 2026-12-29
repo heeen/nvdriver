@@ -3690,9 +3690,10 @@ int run_fbdev_ttm_tests(void) {
     nv_rs_gem_vunmap(&fb_gem->base, &map1);
     drm_gem_object_put(&fb_gem->base);
 
-    /* 7. A dynamic BAR1 window goes at suspend and is not mapped again. Display with the Turing
-     *    window class (C57E) cannot scan out system memory, so there the in-kernel client's buffer
-     *    stays in video memory behind that window and can be drawn to until the window is revoked. */
+    /* 7. A dynamic BAR1 window goes at suspend, and nvidia_rs_modeset maps a new one with the display
+     *    session. Display with the Turing window class (C57E) cannot scan out system memory, so there the
+     *    in-kernel client's buffer stays in video memory behind that window and can be drawn to until the
+     *    window is revoked. */
     mock_dynamic_bar1 = true;
     nv_dev.caps.window_channel_class = 0xc57eU;
     reset_create_tracking();
@@ -3714,6 +3715,14 @@ int run_fbdev_ttm_tests(void) {
         return 78;
     if (fb_gem->fbdev_bar1_io != NULL || nv_rs_gem_vmap_locked(fb_gem, &map1) != -ENODEV)
         return 77;
+    /* the restore opens the buffer for drawing only when the memory has a window again */
+    fb_gem->kms_mem->bar1_revoked = true;
+    if (fb_gem->bar1_revoker.restore(&fb_gem->bar1_revoker, false, 0) != 0) return 80;
+    if (nv_rs_gem_vmap_locked(fb_gem, &map1) != -ENODEV) return 81;
+    fb_gem->kms_mem->bar1_revoked = false;
+    if (fb_gem->bar1_revoker.restore(&fb_gem->bar1_revoker, false, 0) != 0) return 82;
+    if (nv_rs_gem_vmap_locked(fb_gem, &map1) != 0 || !map1.is_iomem) return 83;
+    nv_rs_gem_vunmap(&fb_gem->base, &map1);
     drm_gem_object_put(&fb_gem->base);
     /*    Without room for a window it is system memory there too. */
     mock_map_bar1_fails = true;
