@@ -8192,6 +8192,7 @@ fn exec_mm_map(
     if eff_phys_off > phys.size || op.size > phys.size - eff_phys_off {
         return Err(ST_INVALID_ARGUMENT);
     }
+    // May be a page more than an unbind of `op.size` covers (stock divergence SD-4852).
     let span = (eff_phys_off & 0xfff)
         .checked_add(op.size)
         .and_then(|s| s.div_ceil(0x1000).checked_mul(0x1000))
