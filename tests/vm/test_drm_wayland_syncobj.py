@@ -3586,8 +3586,9 @@ int run_fbdev_ttm_tests(void) {
         if (nv_rs_gem_vmap_locked(fb_gem, &map1) != 0 || !map1.is_iomem) return 76;
         nv_rs_gem_vunmap(&fb_gem->base, &map1);
         int unmaps = iounmap_calls;
-        fb_gem->bar1_revoker.revoke(&fb_gem->bar1_revoker);
-        if (iounmap_calls != unmaps + 1) return 78;
+        if (fb_gem->bar1_revoker.revoke(&fb_gem->bar1_revoker, jiffies + 5000UL, true) != 0 ||
+            iounmap_calls != unmaps + 1)
+            return 78;
         if (fb_gem->fbdev_bar1_io != NULL || nv_rs_gem_vmap_locked(fb_gem, &map1) != -ENODEV)
             return 77;
         drm_gem_object_put(&fb_gem->base);
