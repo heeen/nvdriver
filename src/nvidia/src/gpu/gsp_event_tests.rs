@@ -715,12 +715,19 @@ fn sent_messages_have_every_releases_layout() {
         let check = |name: &str, payload: &[u8], fields: &[(&str, u32, u64)]| {
             let s = abi.request(name).unwrap();
             assert_eq!(payload.len(), s.bytes as usize, "{} {name}", abi.release);
+            // equal values would hide two members that trade places
+            for (i, v) in fields.iter().enumerate() {
+                let twice = fields[..i].iter().any(|u| u.2 == v.2 && u.1 == v.1);
+                assert!(v.2 == 0 || !twice, "{name}: {} has another's value", v.0);
+            }
             for f in s.fields {
                 let want = fields.iter().find(|v| v.0 == f.name);
                 let want =
                     want.unwrap_or_else(|| panic!("{} {name}: new member {}", abi.release, f.name));
                 let what = (abi.release, name, f.name);
                 assert_eq!(f.size * f.count, want.1, "{what:?} bytes");
+                // a member that is split into an array still has the same bytes; the only array with a value is processName
+                assert!(f.count <= 1 || want.2 == 0 || want.1 > 8, "{what:?} is an array");
                 if f.count != 0 {
                     assert_eq!(read(payload, f), want.2, "{what:?}");
                 } else {
@@ -745,7 +752,7 @@ fn sent_messages_have_every_releases_layout() {
         );
 
         let n = gsp_rpc::AllocMemoryHeader {
-            client: 1,
+            client: 0x1234_5678,
             device: 2,
             memory: 3,
             class: 4,
@@ -762,7 +769,7 @@ fn sent_messages_have_every_releases_layout() {
             "rpc_alloc_memory",
             &b[..n - 8],
             &[
-                ("hClient", 4, 1),
+                ("hClient", 4, 0x1234_5678),
                 ("hDevice", 4, 2),
                 ("hMemory", 4, 3),
                 ("hClass", 4, 4),
