@@ -3602,6 +3602,8 @@ impl Ga10xGsp {
     }
 
     /// Whether the command queue has a free page beyond the one a request takes, waited for up to 1 s without `no_wait`.
+    /// With one free page this waits as a send does with none: GSP-RM has all but stopped reading, and without the wait
+    /// the [`ECC_ACK_RETRIES`] tries of an ack would be over within milliseconds.
     /// True as well when nothing can be sent any more: the send then says why.
     fn cmdq_has_spare(&mut self, no_wait: bool) -> bool {
         let end = now_ns() + 1_000_000_000;
@@ -4034,9 +4036,11 @@ impl Ga10xGsp {
 
     /// Whether a one-page RPC that teardown can do without may be sent: none is overdue ([`Self::rpc_timed_out`]), and
     /// it would not keep the unload request from being sent, neither by one more timeout, which could make GSP-RM fatal,
-    /// nor by taking the last free page of the command queue.
+    /// nor by taking the last free page of the command queue. A stalled status queue is drained first, as the RPC would
+    /// do: an ack for an event read there takes a page too.
     pub(crate) fn may_send_optional_rpc(&mut self) -> bool {
         !self.rpc_timed_out
+            && (!self.gmc || self.gmc_head_settled().is_ok())
             && self.rpc_timeouts.saturating_add(1) < RPC_TIMEOUT_RESET_THRESHOLD
             && self.cmdq_free() >= 2
     }
@@ -4088,6 +4092,7 @@ impl Ga10xGsp {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         fw::copy(&mut kept.get()[..len], &elem[fw::RPC_HEADER_BYTES..][..len]);
         self.parked = fw::Parked::Answered { ticket, result: m.result, len };
+        self.rpc_timed_out = false; // here and not at the collection: another RPC may time out in between
         true
     }
 
@@ -4201,7 +4206,9 @@ impl Ga10xGsp {
         let result = self.park_end(ticket, stop, late, rx);
         // as after the synchronous wait: what a message asked for while it was read. Not for a ticket that is not here.
         if let Some(r) = &result {
-            self.note_rpc_outcome(r.as_ref().err().copied());
+            if let Err(e) = r {
+                self.note_rpc_outcome(Some(*e));
+            }
             self.flush_async();
         }
         result
@@ -4217,7 +4224,11 @@ impl Ga10xGsp {
                 fw::copy(&mut rx[..n], &self.park_buf.as_mut()?.get()[..n]);
                 Ok((result, len))
             }
-            fw::Parked::Sent { function, seq, deadline_ns, .. } if !late => self.wait_until(function, seq, rx, deadline_ns),
+            fw::Parked::Sent { function, seq, deadline_ns, .. } if !late => {
+                let r = self.wait_until(function, seq, rx, deadline_ns);
+                self.note_rpc_outcome(r.as_ref().err().copied());
+                r
+            }
             fw::Parked::Sent { function, seq, .. } => {
                 self.mark_stale(function, seq);
                 if self.rpc_refused() {
@@ -7929,6 +7940,16 @@ fn a_late_reply_shows_that_gsp_rm_answers() {
             assert_eq!(gsp.may_send_optional_rpc(), may);
         }
     });
+    // two free pages, and an event in the stalled status queue whose ack takes one
+    let event = test_gmc_rpc_header(function::EVENT_POST_EVENT, 0);
+    with_test_gmc_pci(&[(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC, &event)], |gsp| {
+        let mut regs = PciRegIo(gsp.pci, None);
+        let entries = gsp.mq.tx_free_space(&mut regs);
+        assert_eq!(gsp.mq.tx_submit(&mut regs, entries - 2), Ok(()));
+        (gsp.posted_count, gsp.ecc_acks_owed, gsp.gmc_rx_stalls) = (0, 1, GMC_RX_STALL_RETRIES);
+        assert!(!gsp.may_send_optional_rpc());
+        assert_eq!((gsp.ecc_acks_owed, gsp.cmdq_free()), (0, 1));
+    });
 }
 
 #[cfg(test)]
@@ -8380,6 +8401,27 @@ fn a_collection_sends_an_owed_ecc_ack() {
         assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), None);
         assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (1, sent + 1));
         gsp.ecc_acks_owed = 0;
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A parked reply says that GSP-RM answers when it is read, not when it is collected: an RPC that timed out in between
+/// still counts.
+#[cfg(test)]
+#[test]
+fn a_kept_reply_does_not_clear_a_later_timeout() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    with_test_rm_replies(&[(control, &[2; 8])], |gsp| {
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        gsp.rpc_timed_out = true;
+        assert!(gsp.park_over(ticket) && !gsp.rpc_timed_out);
+        assert_eq!(gsp.rpc(control, &[0; 8], &mut [0; 8]), Err(ETIMEDOUT));
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
+        assert!(gsp.rpc_timed_out);
+        gsp.rpc_timeouts = 0;
     });
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
