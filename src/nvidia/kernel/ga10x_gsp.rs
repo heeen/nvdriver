@@ -5215,7 +5215,7 @@ impl Ga10xGsp {
             if e == ETIMEDOUT {
                 NV_ERR_TIMEOUT
             } else {
-                crate::rmapi::status::NOT_READY.0
+                nv_rs_core::rmapi::status::NOT_READY.0
             }
         })?;
         self.fwr(GSP, 0x040, self.libos.addr() as u32);

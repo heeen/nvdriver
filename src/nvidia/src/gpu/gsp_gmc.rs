@@ -2328,13 +2328,16 @@ pub fn disable_ctx_req_tu102(f: &mut impl FalconRegs) {
 }
 
 /// `s_dmemCopyTo_TU102` (`kernel_gsp_falcon_tu102.c`): `src` into DMEM at `dst` through port 0 with auto-increment.
-/// `wr` takes the falcon-relative register offset. A `dst` or length that is not a word multiple is
-/// `NV_ERR_INVALID_ARGUMENT`, checked before the control register is written (an empty `src` still writes it).
+/// `wr` takes the falcon-relative register offset. Nothing is written for an empty `src`; a `dst` or length that is
+/// not a word multiple is `NV_ERR_INVALID_ARGUMENT`.
 pub fn dmem_copy_tu102(
     wr: &mut impl FnMut(u32, u32),
     dst: u32,
     src: &[u8],
 ) -> core::result::Result<(), u32> {
+    if src.is_empty() {
+        return Ok(());
+    }
     if dst & 3 != 0 || src.len() & 3 != 0 {
         return Err(NvStatus::INVALID_ARGUMENT.0);
     }
@@ -2347,8 +2350,8 @@ pub fn dmem_copy_tu102(
 }
 
 /// `s_imemCopyTo_TU102`: `src` into IMEM at `dst` through port 0 with auto-increment, each 256-byte block tagged
-/// from `tag >> 8` on. `dst` must be block aligned and the length a word multiple (`NV_ERR_INVALID_ARGUMENT`), checked
-/// before the control register is written (an empty `src` still writes it).
+/// from `tag >> 8` on. `dst` must be block aligned and the length a word multiple (`NV_ERR_INVALID_ARGUMENT`);
+/// nothing is written for an empty `src`.
 pub fn imem_copy_tu102(
     wr: &mut impl FnMut(u32, u32),
     dst: u32,
@@ -2356,6 +2359,9 @@ pub fn imem_copy_tu102(
     secure: bool,
     tag: u32,
 ) -> core::result::Result<(), u32> {
+    if src.is_empty() {
+        return Ok(());
+    }
     if dst & 0xff != 0 || src.len() & 3 != 0 {
         return Err(NvStatus::INVALID_ARGUMENT.0);
     }
