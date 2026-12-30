@@ -1507,6 +1507,17 @@ class Timeline(unittest.TestCase):
             alone_b, _ = tl.gsp_events_for_members([b])
             self.assertEqual([t for t, _ in alone_b], [110 * 10**9])
 
+    def test_directory_name_with_glob_characters_is_taken_literally(self):
+        with tempfile.TemporaryDirectory() as root:
+            name = "gsp-20260101T000000.000000000Z.log"
+            for sub in ("gpu1", "gpu[1]"):
+                os.makedirs(os.path.join(root, sub))
+                with open(os.path.join(root, sub, name), "w") as f:
+                    f.write("")
+            literal = os.path.join(root, "gpu[1]")
+            self.assertEqual(tl._list_gsp_dir(literal), [os.path.join(literal, name)])
+            self.assertEqual(tl._list_gsp_dir(os.path.join(root, "gpu1")), [os.path.join(root, "gpu1", name)])
+
     def test_compressing_segment_is_listed_once(self):
         with tempfile.TemporaryDirectory() as root:
             line = f"{d.iso_ns(10**15)} 1 5 LOGRM site 0x1\n"

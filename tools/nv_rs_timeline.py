@@ -93,7 +93,8 @@ def _logical_gsp_seg(path):
 
 def _list_gsp_dir(path):
     """Logical names of the rotated segments, compressed or not (during a compression both files exist)."""
-    names = glob.glob(os.path.join(path, "gsp-*.log")) + glob.glob(os.path.join(path, "gsp-*.log.*"))
+    base = glob.escape(path)
+    names = glob.glob(os.path.join(base, "gsp-*.log")) + glob.glob(os.path.join(base, "gsp-*.log.*"))
     return sorted({_logical_gsp_seg(p) for p in names})
 
 

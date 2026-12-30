@@ -537,17 +537,21 @@ class Gpu:
             put_after = struct.unpack("<Q", self.pread(8, ring_off))[0]
             lap = g.log_intact_from(size, put, put_after)
             if put_after < put or (lap < put and self.pread(8, last) != anchor):
+                self.late |= {name}  # deferred: its records are noted as held when a later poll releases them
                 continue  # GSP-RM booted again while we read; the next poll starts over
             if put_after > put and lap < put and put_after - put <= cap:
                 # A stale put can point at arguments. Prove the boundary from the later tail.
                 live = lambda i: struct.unpack("<Q", self.pread(8, ring_off + g.slot(i, cap)))[0]
                 packed = 2 <= (struct.unpack_from("<Q", data, len(data) - 16)[0] >> 48) & 255 <= g.RECORD_MAX_QWORDS if len(data) >= 16 else False
                 if not g.tail_verified(live, put, put_after, packed):
+                    self.late |= {name}
                     continue
                 if struct.unpack("<Q", self.pread(8, ring_off))[0] != put_after:
+                    self.late |= {name}
                     continue
             saved = self.last(name)
             if seen and not self.same_boot(saved, ring_off, size, put):
+                self.late -= {name}  # verified reboot: what was held for the last boot is not noted any more
                 continue
             # what was reported of this boot's losses: the driver counts from 0 again at each boot
             told = saved if seen else None
