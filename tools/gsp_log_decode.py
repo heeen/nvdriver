@@ -209,15 +209,21 @@ def records(ring, lost=0):
 def _poison_floor(q, end, stop):
     """Absolute index of the oldest qword in the nearest poison run below `end` (not below `stop`), or None.
     The walk resumes with `put` at that index, so records below the gap are still decoded. A packed record that ends
-    at `end` says where it starts: the walk never resumes among its arguments."""
+    at `end` says where it starts: the walk never resumes among its arguments. A packed record whose metadata survives
+    just below a poisoned timestamp is skipped as a whole, so the walk resumes at its start; a record that starts below
+    `stop` is rejected."""
     n = (q(end - 2) >> 48) & 0xFF if end >= stop + 2 else 0
     i = end - 1
     while i >= stop:
         if q(i) == LOG_LOST_POISON:
             while i > stop and q(i - 1) == LOG_LOST_POISON:
                 i -= 1
-            if 2 <= n <= RECORD_MAX_QWORDS:
-                i = min(i, end - n)
+            if 2 <= n <= RECORD_MAX_QWORDS and end - n <= i:
+                i = end - n
+            else:
+                m = (q(i - 1) >> 48) & 0xFF if i - 1 >= stop else 0
+                if 2 <= m <= RECORD_MAX_QWORDS:
+                    i = i + 1 - m
             return i if i >= stop else None
         i -= 1
     return None
