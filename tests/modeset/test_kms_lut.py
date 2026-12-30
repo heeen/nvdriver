@@ -545,7 +545,8 @@ FLUSH_MOCKS = r"""
 #include "%s"
 #define NV_RS_GEM_DMABUF 1
 #define DMA_TO_DEVICE 1
-#define DRM_FORMAT_MOD_INVALID 0ULL
+#define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
+#define NV_RS_DRM_MOD_INVALID DRM_FORMAT_MOD_INVALID
 typedef int spinlock_t;
 struct device { int d; };
 struct pci_dev { struct device dev; };
