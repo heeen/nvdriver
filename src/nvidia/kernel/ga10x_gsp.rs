@@ -1231,6 +1231,9 @@ pub(crate) struct Ga10xGsp {
     /// `gsp_strict=1` (read once when the boot starts) on the GMCAPI path: failures stock RM only logs are fatal
     /// (an OOMRPT region that cannot be set up).
     strict: bool,
+    /// A GMCAPI falcon request of GSP-RM failed this boot (SD-1818). Its mailbox bit then looks like a suspend, so the
+    /// suspend is not confirmed, whatever `strict` says.
+    falcon_failed: bool,
     /// `gsp_boot_dump=1` (read once when the boot starts) on the GMCAPI path: `NVRS-OURDUMP` lines, see
     /// [`gsp_boot_dump`].
     boot_dump: bool,
@@ -5465,6 +5468,7 @@ impl Ga10xGsp {
         self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
         // SAFETY: no arguments; reads a module parameter.
         self.strict = self.gmc && unsafe { nv_rs_gsp_strict_enabled() };
+        self.falcon_failed = false;
         if self.gmc {
             // GMCAPI: Booters follow the profile's [`BooterSet`]. GSP-RM still comes from the
             // profile's FirmwareSet paths.
@@ -7737,13 +7741,19 @@ impl Ga10xGsp {
         )
     }
 
-    /// stock divergence SD-1818: stock logs the failure and relies on RPC timeouts. Stop immediately because the core
-    /// may still be suspended, leaving RPCs waiting under the RM lock and the sleep mailbox bit ambiguous.
+    /// stock divergence SD-1818 (`gsp_strict=1`): stock logs the failure and relies on RPC timeouts. With strict the
+    /// transport stops at once, because the core may still be suspended, leaving RPCs waiting under the RM lock and the
+    /// sleep mailbox bit ambiguous. By default the transport stays up, as stock's does.
     #[cold]
     fn failed_falcon_request(&mut self, what: &'static [u8], value: u32) -> Result<(), i32> {
         self.error(what, u64::from(value), u64::from(self.frd(GSP, 0x040)), u64::from(self.frd(SEC2, 0x040)), 0);
         self.dump(b"gmc: GMCAPI falcon request\0");
-        self.error(b"gmc: GSP-RM transport stopped after a failed falcon request\0", 0, 0, 0, 0);
+        self.falcon_failed = true;
+        if !self.strict {
+            self.note(b"gmc: GMCAPI falcon request failed, transport kept (gsp_strict=0, as stock)\0", 0, 0, 0, 0);
+            return Ok(());
+        }
+        self.error(b"gmc: GSP-RM transport stopped after a failed falcon request (gsp_strict=1)\0", 0, 0, 0, 0);
         self.running = false;
         Err(ENODEV)
     }
@@ -8449,9 +8459,9 @@ impl Ga10xGsp {
             // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone, also after the mailbox
             // was read: no reply-dependent wait, and no suspend that a save can follow. Stock's `_kgspRpcDrainEvents`
             // takes the condition before `_kgspRpcSanityCheck` looks (stock divergence SD-311)
-            if self.rpc_refused() {
+            if self.rpc_refused() || self.falcon_failed {
                 self.note(
-                    b"gmc: GSP-RM fatal or GPU gone: suspend not waited for (mailbox0)\0",
+                    b"gmc: GSP-RM fatal, GPU gone or a falcon request failed: suspend not waited for (mailbox0)\0",
                     u64::from(self.frd(GSP, 0x040)),
                     0,
                     0,
