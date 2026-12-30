@@ -168,9 +168,10 @@ static bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *l) { (void)l; 
 static void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *l) { (void)l; }
 static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, int ms) { (void)o; (void)ms; return true; }
 static int bus_master_error;
-static int nv_rs_pci_bus_master(struct nv_rs_pci *l, bool on) { (void)l; (void)on; return bus_master_error; }
+static int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *l) { (void)l; return bus_master_error; }
 static void nv_rs_rmapi_engine_events_later(void) {}
 static bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *o) { (void)o; return true; }
+static bool nv_rs_aer_access_closed(struct nv_rs_gpu_owner *o) { (void)o; return false; }
 static bool nv_rs_rmapi_runtime_retirement_pending(u32 id) { (void)id; return false; }
 static void nv_rs_rmapi_runtime_userd_ready(u32 id, bool resumed) { (void)id; (void)resumed; }
 static void nv_rs_rmapi_schedule_revoke_lost(u32 id) { (void)id; }

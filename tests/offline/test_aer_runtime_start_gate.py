@@ -539,7 +539,7 @@ typedef int pci_ers_result_t;
 struct mutex { bool locked; };
 struct device { int dummy; };
 struct pci_dev { struct device dev; };
-struct nv_rs_pci { struct pci_dev *pdev; struct mutex access; bool removed; u32 *bar0; u64 length; };
+struct nv_rs_pci { struct pci_dev *pdev; struct mutex access; bool removed, recovery_failed; u32 *bar0; u64 length; };
 struct completion { bool done; };
 struct task_struct { int dummy; };
 struct nv_rs_gpu_owner {
@@ -706,7 +706,7 @@ class GpuLifecycleAndAerTests(unittest.TestCase):
     def test_slot_reset_refuses_a_closed_lease_before_reenabling_device(self) -> None:
         driver = CSource(ROOT / "kernel-open/nvidia/pci_driver.c")
         body = driver.function("static pci_ers_result_t nv_rs_aer_slot_reset(")
-        self.assertLess(body.index("nv_rs_aer_access_closed(owner)"), body.index("pci_enable_device_mem(pdev)"))
+        self.assertLess(body.index("nv_rs_aer_access_closed(owner)"), body.index("nv_rs_pci_transition(pdev, true, false)"))
         self.assertIn("nv_rs_pci_aer_restore_bus_master(lease)", body)
         self.assertNotIn("nv_rs_pci_bus_master(lease, true)", body)
 
@@ -720,6 +720,7 @@ class GpuLifecycleAndAerTests(unittest.TestCase):
             owner.function("static int nv_rs_open_admission("),
             owner.function("static int open_gpu_locked("),
             adapter.function("bool nv_rs_pci_is_removed("),
+            adapter.function("static int nv_rs_pci_recovery_error("),
             adapter.function("void nv_rs_pci_close_access("),
             adapter.function("static int nv_rs_pci_access("),
             adapter.function("int nv_rs_pci_write32("),
