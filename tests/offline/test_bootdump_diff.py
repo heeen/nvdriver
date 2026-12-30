@@ -298,6 +298,18 @@ class BootdumpDiffTest(unittest.TestCase):
         resumed = bootdump_diff.parse_dump(first + ["P RESUME_BOOTERLOAD_RESULT.status = 0"], "P")
         self.assertEqual((resumed.attempts, resumed.inferred), (1, False))
 
+    def test_a_region_is_read_or_failed_within_an_attempt_never_both(self):
+        read = ["P WPRMETA 0 01"]
+        failed = ["P WPRMETA.read_error_offset = 0x0", "P WPRMETA.read_error = 0x5"]
+        rest = ["P GSPARGS 0 02"]
+        start = ["P BOOT.start_ns = 0x1"]
+        dump = bootdump_diff.parse_dump(start + read + failed + rest, "P")
+        self.assertEqual((dump.attempts, dump.inferred, dump.blobs), (2, True, {"GSPARGS": {0: 2}}))
+        dump = bootdump_diff.parse_dump(start + failed + read + rest, "P")
+        self.assertEqual((dump.attempts, dump.inferred, dump.scalars), (2, True, {}))
+        self.assertEqual(dump.blobs, {"WPRMETA": {0: 1}, "GSPARGS": {0: 2}})
+        self.assertEqual(bootdump_diff.parse_dump(start + failed + rest, "P").attempts, 1)
+
     def test_the_report_says_when_a_single_attempt_was_inferred(self):
         def notes(*lines):
             dump = bootdump_diff.parse_dump(lines, "P")
