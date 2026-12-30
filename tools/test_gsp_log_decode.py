@@ -139,6 +139,15 @@ class Capture(unittest.TestCase):
         new[3:5] = [0, 40]
         self.assertEqual(self.capture(lambda _: new, qwords=old)[1], [30] * 30)
 
+    def test_stale_put_inside_a_packed_record_is_no_boundary(self):
+        # the first read's put is the metadata slot of a 6-qword record that the later read completes: walking back
+        # from the later put does not land on it, so its arguments must not decode as a timestamp
+        m2, m6 = 3 << 56 | 2 << 48 | SITE, 3 << 56 | 6 << 48 | SITE
+        old = [m2, 10_000, m2, 20_000, m2, 30_000]
+        same, got = self.capture(lambda _: [*old, m6, 40_000], qwords=old)
+        self.assertFalse(same)
+        self.assertFalse({20_000, 30_000} & set(got))
+
     def test_what_is_left_of_a_marked_packed_record_makes_no_other_record(self):
         m2, m4 = 3 << 56 | 2 << 48 | 0x1000, 3 << 56 | 4 << 48 | 0x2000
         old, new = [m2, 5, m2, 10, m4, 30], [m2, 5, m2, 10, m4 + 8, 40]  # `m2, 10` are the arguments of `m4`

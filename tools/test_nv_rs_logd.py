@@ -437,6 +437,7 @@ class Drain(unittest.TestCase):
 
     def test_failed_rollback_is_quarantined(self):
         gpu, write, calls = self.gpu(), os.write, []
+        self.assertTrue(gpu.append(["committed"]))
 
         def disk_full(fd, data):
             calls.append(fd)
@@ -444,12 +445,18 @@ class Drain(unittest.TestCase):
                 raise OSError(errno.ENOSPC, "full")
             return write(fd, data[:1])
         with unittest.mock.patch.object(d.os, "write", disk_full), \
-                unittest.mock.patch.object(d.os, "ftruncate", side_effect=OSError(errno.EIO, "failed")):
+                unittest.mock.patch.object(d.os, "ftruncate", side_effect=OSError(errno.EIO, "failed")), \
+                unittest.mock.patch.object(d, "log") as log:
             self.assertFalse(gpu.append(["line"]))
-        self.assertTrue(gpu.append(["line"]))
+        self.assertTrue(gpu.append(["retry"]))
         gpu.close()
+        # the committed records are kept with the torn bytes, and the log names the file and how to recover it
+        (kept,) = glob.glob(os.path.join(gpu.segs.dir, "partial-*.kept"))
+        with open(kept, "rb") as f:
+            self.assertEqual(f.read()[:len(b"committed\n")], b"committed\n")
+        self.assertIn(kept, log.call_args[0][0])
         with open(gpu.segs.path) as f:
-            self.assertEqual(f.read(), "line\n")
+            self.assertEqual(f.read(), "retry\n")
 
     def test_a_poll_that_cannot_be_written_is_read_again(self):
         packed, _ = self.rings()
@@ -1314,6 +1321,21 @@ class Timeline(unittest.TestCase):
             with unittest.mock.patch.object(tl, "_list_gsp_dir", lambda path: [os.path.join(root, "gsp-20200101T000001.000000000Z.log")]):
                 events, _ = tl.gsp_events_for_members([root])
             self.assertEqual(len(events), 1)
+
+    def test_a_symlinked_directory_keeps_its_own_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            for sub in ("else/gpu", "else/child", "gpu"):
+                os.makedirs(os.path.join(root, sub))
+            os.symlink(os.path.join(root, "else", "child"), os.path.join(root, "link"))
+            for sub, n in (("else/gpu", 1), ("gpu", 2)):
+                with open(os.path.join(root, sub, "current.log"), "w") as f:
+                    f.write(f"{d.iso_ns(10**15 + n)} {10**9 + n} {n} LOGRM site 0x{n}\n")
+            # link/.. is else/, so this is else/gpu/current.log, not the gpu/current.log beside link
+            moved = os.path.join(root, "link", "..", "gpu", "current.log")
+            self.assertEqual(tl.norm_path(moved), os.path.join(root, "else", "gpu", "current.log"))
+            events, _ = tl.gsp_events_for_members([os.path.join(root, "else", "gpu", "current.log"), moved])
+            self.assertEqual(len(events), 2)
 
     def test_parse_time(self):
         self.assertEqual(tl.parse_time_ns("1.5"), 1_500_000_000)

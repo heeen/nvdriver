@@ -88,6 +88,24 @@ struct Ga10xGsp {
     gmc: bool,
     strict: bool,
     turing: bool,
+    pci: *mut u8,
+    log_mirror: [*mut u8; 8],
+    log_seen: [u64; 8],
+}
+/// Retained-log bookkeeping is out of scope here: nothing is retained by this fixture.
+fn drop_retained_logs_for_new_boot(_: u32) {}
+unsafe fn nv_rs_pci_gpu_id(_: *mut u8) -> u32 { 0 }
+fn alloc_zeroed(bytes: usize) -> *mut u8 {
+    // SAFETY: the layout is nonzero and valid; the block is freed by `Drop` below with the same layout.
+    unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(bytes, 1).unwrap()) }
+}
+impl Drop for Ga10xGsp {
+    fn drop(&mut self) {
+        for m in self.log_mirror.iter().filter(|m| !m.is_null()) {
+            // SAFETY: allocated by `alloc_zeroed(LOG_MIRROR_BYTES)` with alignment 1 in `libos_init`.
+            unsafe { std::alloc::dealloc(*m, std::alloc::Layout::from_size_align(LOG_MIRROR_BYTES, 1).unwrap()) }
+        }
+    }
 }
 impl Ga10xGsp {
     fn tu_falcons(&self) -> bool { self.turing }
@@ -117,6 +135,7 @@ fn run(profile: Option<usize>, turing: bool, zero_fb: bool, fail: usize, strict:
         #[cfg(zero_fb_heap)]
         zero_fb_heap: DmaBuf::default(),
         gmc: profile.is_some(), strict, turing,
+        pci: ptr::null_mut(), log_mirror: [ptr::null_mut(); 8], log_seen: [0; 8],
     };
     assert!(!zero_fb || cfg!(zero_fb_heap));
     let result = g.libos_init();

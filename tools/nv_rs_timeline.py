@@ -62,9 +62,17 @@ def _seconds_ns(text):
     return sign * (int(sec) * 1_000_000_000 + int(frac.ljust(9, "0")[:9]))
 
 
+def norm_path(path):
+    """Absolute path whose directory part is resolved through its symlinks, so `link/..` is the parent of the link's
+    target. A file keeps its own name, even when that is a symlink; a directory is resolved as a whole."""
+    if os.path.isdir(path):
+        return os.path.realpath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(path) or "."), os.path.basename(path))
+
+
 def open_text(path):
     if path.endswith(".zst"):
-        out = subprocess.run(["zstd", "-dc", os.path.abspath(path)], check=True, capture_output=True).stdout
+        out = subprocess.run(["zstd", "-dc", norm_path(path)], check=True, capture_output=True).stdout
         return out.decode(errors="replace").splitlines()
     if path.endswith(".gz"):
         with gzip.open(path, "rt", errors="replace") as f:
@@ -126,7 +134,7 @@ def gsp_texts(path):
 
 def gsp_gpu_key(path):
     """Directory that holds one GPU's segments: the path itself if it is a directory, else its parent."""
-    path = os.path.abspath(path)
+    path = norm_path(path)
     return path if os.path.isdir(path) else os.path.dirname(path)
 
 
@@ -201,7 +209,7 @@ def gsp_events_for_members(members):
     texts = {}
     # the directory last: its snapshot replaces a file given beside it, which a rotation may have moved since
     for p in sorted(members, key=os.path.isdir):
-        texts.update((os.path.abspath(f), text) for f, text in gsp_texts(p).items())
+        texts.update((norm_path(f), text) for f, text in gsp_texts(p).items())
     rows, clock = [], []
     for f in sorted(texts, key=lambda f: (os.path.basename(f) == "current.log", f)):
         part, samples = gsp_rows(f, texts[f], label)

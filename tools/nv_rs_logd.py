@@ -386,7 +386,10 @@ class Segments:
             except OSError:
                 self.f.close()
                 self.damaged = True
-                os.rename(self.path, segment_name(self.dir, "partial", KEPT))
+                kept = segment_name(self.dir, "partial", KEPT)
+                os.rename(self.path, kept)
+                log(f"{self.path}: a failed append could not be cut back to its {size} valid bytes, which are in {kept}; "
+                    f"to recover them: head -c {size} {kept} > recovered.log, then nv_rs_timeline.py --gsp recovered.log")
             raise
         if size + len(data) < self.rotate_at:
             return

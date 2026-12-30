@@ -131,6 +131,10 @@ def capture(path, failed=None):
         _, _, q = _ring_reader(data[ring:off])
         _, _, q_again = _ring_reader(again)
         bad = {i for i in range(floor, put) if i < refilled or q(i) != q_again(i)}
+        packed = put >= 2 and 2 <= ((q(put - 2) >> 48) & 0xFF) <= RECORD_MAX_QWORDS
+        if now > put and not tail_verified(q_again, put, now, packed):
+            # the first read's `put` may be stale and point into a record: the qwords below it are not trusted
+            bad.update(range(max(floor, put - RECORD_MAX_QWORDS), put))
         for i in _whole_packed_records(q, q_again, put, floor, bad):
             if q(i) != LOG_LOST_POISON:
                 struct.pack_into("<Q", data, ring + slot(i, cap), LOG_LOST_POISON)
@@ -156,6 +160,20 @@ def log_intact_from(size, put, put_after):
     GSP-RM may also have overwritten one record's worth before it publishes `put`; a mirror's `put` moves with its slots."""
     in_flight = RECORD_MAX_QWORDS if size in LIVE_RING_BYTES else 0
     return min(put, max(0, put_after + in_flight - (size // 8 - 1)))
+
+
+def tail_verified(q, put, now, packed):
+    """Whether the records of a later read (`q` reads it, `now` is its `put`) end exactly at an earlier `put` when
+    walked back from `now`. A stale `put` inside a packed record is no boundary. As in tools/nv_rs_logd.py, an
+    unpacked ring is accepted when its word where the walk stops is a call site."""
+    end, meta = now, 0
+    while end >= put + 2:
+        meta = q(end - 2)
+        n = (meta >> 48) & 0xFF
+        if not 2 <= n <= RECORD_MAX_QWORDS:
+            break
+        end -= n
+    return end == put or (not packed and META_LO <= meta < META_HI)
 
 
 def slot(i, cap):
