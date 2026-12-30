@@ -741,8 +741,10 @@ int nv_rs_pci_set_enabled(struct nv_rs_pci *p, bool enable, bool failed)
     int error = 0;
 
     mutex_lock(&p->access);
-    if (failed)
+    if (failed) {
         WRITE_ONCE(p->recovery_failed, true);
+        pci_clear_master(p->pdev); /* Serialize with any Bus Master enable already admitted. */
+    }
     if (enable && nv_rs_pci_recovery_error(p))
         error = -EIO;
     else if (enable && !p->enable_held) {
@@ -1913,6 +1915,8 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable, bool ae
 
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
+    } else if (enable && nv_rs_pci_recovery_error(p)) {
+        error = -EIO;
     } else if (enable && (p->suspend_dma_revoked || (!aer_restore && nv_rs_pci_is_aer_recovering(p)))) {
         error = -EACCES;
     } else if (enable) {

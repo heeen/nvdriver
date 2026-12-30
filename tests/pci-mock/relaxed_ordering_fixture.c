@@ -330,7 +330,10 @@ int main(void)
     reset_counters();
     CHECK(!nv_rs_pci_open(&p, &lease));
     CHECK(!pci_enable_device_mem(&p));
-    CHECK(!nv_rs_pci_set_enabled(lease, false, true));
+    CHECK(!nv_rs_pci_bus_master(lease, true) && p.master);
+    CHECK(!nv_rs_pci_set_enabled(lease, false, true) && !p.master);
+    CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
+    CHECK(nv_rs_pci_aer_restore_bus_master(lease) == -EIO && !p.master);
     CHECK(p.enables == 1 && nv_rs_pci_set_enabled(lease, true, false) == -EIO);
     CHECK(nv_rs_pci_recovery_error(lease) == -EIO);
     CHECK(nv_rs_pci_write32(lease, 0, 1) == -EIO);

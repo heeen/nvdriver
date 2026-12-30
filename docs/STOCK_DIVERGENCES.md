@@ -824,7 +824,8 @@ Existing entries keep their original numbers.
   read, the driver writes the old straps back, warns (`GPU did not take the ... strap override`) and goes on with the
   BAR1 it has, as long as that matches its assigned size and address. More in
   [PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
-- **Why:** after such a resize the whole video memory is visible to the CPU and to other PCIe devices.
+- **Why:** after such a resize the whole video memory is visible to the CPU, and to other PCIe devices where the
+  platform and the driver allow peer access (not behind a translating IOMMU, for example).
 - **Stock's likely reason:** guess: a product decision, boards of that time were not validated with a large BAR1.
 - **Suspect it when:** `turing_bar1_straps=1` is set and BAR1 has no address, or memory decode stays off after a
   resume or a reset. Or when it was set earlier and CPU accesses above 256 MiB of BAR1 fail after a reset: the override

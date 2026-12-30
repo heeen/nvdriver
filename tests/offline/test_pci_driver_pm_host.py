@@ -490,6 +490,7 @@ extern void *mock_param_pci_target(void);
 struct nv_rs_pci {
     int refcount;
     bool suspend_dma_revoked;
+    bool recovery_failed;
     u64 suspend_dma_gen;
     int resume_depth;
 };
@@ -1070,8 +1071,10 @@ void nv_rs_laptop_tgp_exit(void) {}
 
 int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed) {
     struct pci_dev *pdev = pm_test_device;
-    (void)failed;
-    (void)pci;
+    if (failed)
+        pci->recovery_failed = true; /* for the lease's life, as in pci_adapter.c */
+    if (enable && pci->recovery_failed)
+        return -EIO;
     if (enable)
         return pci_is_enabled(pdev) ? 0 : pci_enable_device_mem(pdev);
     if (pdev->enabled)
