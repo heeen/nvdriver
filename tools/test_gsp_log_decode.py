@@ -292,6 +292,13 @@ class LibOS2CaptureRaces(unittest.TestCase):
         # is dropped with the overwritten edge. 30 and 40 still decode.
         self.assertEqual([r[0] for r in g.records(bytes(data))], [30, 40])
 
+    def test_packed_record_with_a_poisoned_timestamp_is_skipped_whole(self):
+        # the metadata of the middle record survives; its timestamp and the next record's metadata are lost
+        meta = 3 << 56 | 2 << 48 | 0x1000
+        poison = g.LOG_LOST_POISON
+        recs = g.records(ring(16, [meta, 10, meta, poison, poison, 30]), lost=2)
+        self.assertEqual([r[0] for r in recs], [10])
+
     def test_poison_gap_is_not_read_as_zero_arguments(self):
         poison = g.LOG_LOST_POISON
         recs = g.records(ring(16, [SITE, 5, SITE, 10, poison, poison, SITE, 30]), lost=2)

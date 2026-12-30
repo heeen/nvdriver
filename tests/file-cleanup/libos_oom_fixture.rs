@@ -4,6 +4,7 @@ use nv_rs_core::dma::BackendError as Errno;
 use nv_rs_core::gpu::{ga10x_gsp as fw, gsp_gmc};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::ptr;
 use std::rc::Rc;
 
@@ -88,25 +89,15 @@ struct Ga10xGsp {
     gmc: bool,
     strict: bool,
     turing: bool,
-    pci: *mut u8,
+    pci: *mut c_void,
     log_mirror: [*mut u8; 8],
     log_seen: [u64; 8],
 }
-/// Retained-log bookkeeping is out of scope here: nothing is retained by this fixture.
+// libos_init's retained-capture and mirror calls. No capture is retained here, and no host mirror is allocated, so
+// each ring is served live, as when a mirror cannot be had.
+unsafe fn nv_rs_pci_gpu_id(_: *mut c_void) -> u32 { 0 }
 fn drop_retained_logs_for_new_boot(_: u32) {}
-unsafe fn nv_rs_pci_gpu_id(_: *mut u8) -> u32 { 0 }
-fn alloc_zeroed(bytes: usize) -> *mut u8 {
-    // SAFETY: the layout is nonzero and valid; the block is freed by `Drop` below with the same layout.
-    unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(bytes, 1).unwrap()) }
-}
-impl Drop for Ga10xGsp {
-    fn drop(&mut self) {
-        for m in self.log_mirror.iter().filter(|m| !m.is_null()) {
-            // SAFETY: allocated by `alloc_zeroed(LOG_MIRROR_BYTES)` with alignment 1 in `libos_init`.
-            unsafe { std::alloc::dealloc(*m, std::alloc::Layout::from_size_align(LOG_MIRROR_BYTES, 1).unwrap()) }
-        }
-    }
-}
+fn alloc_zeroed(_: usize) -> *mut u8 { ptr::null_mut() }
 impl Ga10xGsp {
     fn tu_falcons(&self) -> bool { self.turing }
     fn queues_init_gmc(&mut self) -> Result<(), i32> { self.dma.step() }
