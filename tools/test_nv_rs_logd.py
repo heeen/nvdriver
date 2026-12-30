@@ -1297,6 +1297,24 @@ class Timeline(unittest.TestCase):
             events, _ = tl.gsp_events_for_members([p])
             self.assertEqual([t for t, _ in events], [3 * 10**12, 3 * 10**12 + 10**9])
 
+    def test_a_ring_held_for_a_poll_is_no_reboot(self):
+        def events(*rows):
+            with tempfile.TemporaryDirectory() as root:
+                p = os.path.join(root, "current.log")
+                with open(p, "w") as f:
+                    for host, gsp, ring in rows:
+                        f.write(f"{d.iso_ns(host)} {host} {gsp} {ring} site 0x1\n")
+                return [t for t, _ in tl.gsp_events_for_members([p])[0]]
+        s, ms = 10**9, 10**6
+        # LOGINIT's tail was poisoned at 111 s, so its record of 10.1 s is logged a poll later: the same boot
+        self.assertEqual(events((111 * s, 11 * s, "LOGRM"), (112 * s, 10_100 * ms, "LOGINIT")), [111 * s, 110_100 * ms])
+        # a reboot half a second back: LOGRM's own step tells it, for LOGINIT's line of the same poll too
+        self.assertEqual(events((110 * s, 9 * s, "LOGINIT"), (111 * s, 10 * s, "LOGRM"),
+                                (112 * s, 9_400 * ms, "LOGINIT"), (112 * s, 9_500 * ms, "LOGRM")),
+                         [110 * s, 111 * s, 111_900 * ms, 112 * s])
+        # a reboot far back whose first poll has only the other ring
+        self.assertEqual(events((111 * s, 11 * s, "LOGRM"), (112 * s, 1 * s, "LOGINIT")), [111 * s, 112 * s])
+
     def test_trace_clock_per_host_boot(self):
         with tempfile.TemporaryDirectory() as root:
             p = os.path.join(root, "current.log")
@@ -1310,6 +1328,8 @@ class Timeline(unittest.TestCase):
             # one boot, slewed by NTP: its median
             self.assertEqual(tl.trace_offset([clock[:2] + [(clock[0][0] + 10**6, 2 * 10**12)]]), clock[0][0])
             self.assertIsNone(tl.trace_offset([]))
+            exact = 1_765_000_000_123_456_789  # more than a float holds
+            self.assertEqual(tl.trace_offset([[(exact, 1), (exact, 2)]]), exact)
             with self.assertRaises(SystemExit):
                 tl.trace_offset([[(100, 50), (101, 2)]])
             self.assertEqual(tl.trace_offset([[(100, 50)], [(101, 2)]]), 100)
