@@ -17,6 +17,11 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gmc_facts import DEFINES, PRELUDE_SOURCE, makefile_flags, tree_version  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group, termination_as_exit  # noqa: E402
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -101,6 +106,16 @@ def harness(root: Path, slots: dict) -> str:
     return text
 
 
+def run_bounded(
+    cmd: list[str], *, timeout: int, cwd: Path | None = None, check: bool = False
+) -> subprocess.CompletedProcess[str]:
+    with termination_as_exit():
+        return run_process_group(
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=check,
+            termination_grace=0.25,
+        )
+
+
 def run(root: Path, text: str, exe_name: str) -> str:
     """Compiles the harness with the tree's flags and returns what it prints."""
     rm = root / "src/nvidia"
@@ -109,12 +124,12 @@ def run(root: Path, text: str, exe_name: str) -> str:
         src.write_text(text)
         flags = ["-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), "-I", str(rm / "arch/nvalloc/common/inc"),
                  "-I", str(root / "src/common/inc/swref")]
-        r = subprocess.run(["gcc", *flags, "-include", "stdatomic.h", str(src), "-o", str(exe)],
-                           cwd=rm, capture_output=True, text=True)
+        r = run_bounded(["gcc", *flags, "-include", "stdatomic.h", str(src), "-o", str(exe)],
+                        cwd=rm, timeout=COMPILE_TIMEOUT)
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-8000:])
             raise SystemExit("compile failed")
-        return subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        return run_bounded([str(exe)], timeout=PROBE_TIMEOUT, check=True).stdout
 
 
 def header(script: str, version: str, sources: str) -> str:
