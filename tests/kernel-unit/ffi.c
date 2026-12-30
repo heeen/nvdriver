@@ -2344,6 +2344,11 @@ static _Thread_local bool evict_mapped;
 void fixture_evict_mapped(bool on);
 void fixture_evict_mapped(bool on) { evict_mapped = on; }
 bool nv_rs_rmapi_evict_mapped_enabled(void) { return evict_mapped; }
+void nv_rs_rmapi_hold_out(u32 tgid);
+static _Thread_local u32 held_out;
+void nv_rs_rmapi_hold_out(u32 tgid) { held_out = tgid; }
+u32 fixture_held_out(void);
+u32 fixture_held_out(void) { return held_out; }
 static _Thread_local bool lock_park;
 void fixture_lock_park(bool on);
 void fixture_lock_park(bool on) { lock_park = on; }
