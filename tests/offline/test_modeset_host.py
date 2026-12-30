@@ -2019,14 +2019,17 @@ TEST_HARNESS_C = textwrap.dedent(
         M.vram_static_bar1_phys = 0;
         M.bar1_map_rc = 0;
         struct nv_rs_kms_memory *dynm = ops.alloc_memory(dev, PAGE_SIZE, 0, 0, 0);
-        assert(dynm != NULL && dynm->is_vidmem == 1 && dynm->bar1_cookie != 0 && dynm->bar1_phys != 0);
+        assert(dynm != NULL && dynm->is_vidmem == 1 && dynm->bar1_phys == 0);
+        assert(ops.map_bar1(dev, dynm) == 0); /* the first CPU mapping asks for it */
+        assert(dynm->bar1_cookie != 0 && dynm->bar1_phys != 0);
         struct test_bar1_revoker dyn_rev;
         register_bar1_revoker(dynm, &dyn_rev);
 
         /* 3. Static BAR1 vidmem allocation (vram_static_bar1_phys != 0 -> bar1_cookie == 0) */
         M.vram_static_bar1_phys = 0xe8000000ULL;
         struct nv_rs_kms_memory *statm = ops.alloc_memory(dev, PAGE_SIZE, 0, 0, 0);
-        assert(statm != NULL && statm->is_vidmem == 1 && statm->bar1_cookie == 0 && statm->bar1_phys == 0xe8000000ULL);
+        assert(statm != NULL && statm->is_vidmem == 1 && ops.map_bar1(dev, statm) == 0);
+        assert(statm->bar1_cookie == 0 && statm->bar1_phys == 0xe8000000ULL);
         struct test_bar1_revoker stat_rev;
         register_bar1_revoker(statm, &stat_rev);
 

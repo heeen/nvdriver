@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_modeset_plane_src_rect import cc_cmd, extract_function
+from _compiler import cc_cmd
+from _modeset_source import extract_function
 
 DRIVER = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 

@@ -891,6 +891,7 @@ MOCK_HEADERS: dict[str, str] = {
             int min_width, min_height, max_width, max_height;
             int cursor_width, cursor_height;
             int preferred_depth;
+            int prefer_shadow;
             bool async_page_flip;
             bool allow_fb_modifiers;
             const struct drm_mode_config_funcs *funcs;
@@ -2644,6 +2645,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (owner) module_put(owner);
         return 0;
     }
+    static int kms_map_bar1(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
+        (void)dev;
+        return mem->bar1_phys ? 0 : -ENOMEM; /* the allocation sets it */
+    }
+
     static void kms_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
         (void)dev;
         M.free_mem_calls++;
@@ -2793,6 +2799,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         out->export_memory_fd = kms_export_memory_fd;
         out->export_dmabuf_sgt_fd = kms_export_dmabuf_sgt_fd;
         out->free_memory = kms_free_memory;
+        out->map_bar1 = kms_map_bar1;
         out->disown_memory = kms_disown_memory;
         out->commit_head = kms_commit_head;
         out->move_cursor = kms_move_cursor;
