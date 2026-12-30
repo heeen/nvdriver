@@ -8657,6 +8657,11 @@ impl Ga10xGsp {
         self.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot42, boot42);
     }
 
+    /// A status queue head that stayed incomplete through the deferred passes, of a transport that is `running` or not.
+    pub(crate) fn set_test_rx_stalled(&mut self, running: bool) {
+        (self.gmc_rx_stalls, self.running) = (GMC_RX_STALL_RETRIES, running);
+    }
+
     /// A full command queue: the next RPC waits for room and times out.
     pub(crate) fn set_test_cmdq_full(&mut self, full: bool) {
         self.shm_wr32(self.queues.cmdq_read_ptr(), u32::from(full)).unwrap();

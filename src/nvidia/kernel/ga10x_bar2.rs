@@ -305,7 +305,12 @@ pub(crate) fn close(g: &mut Ga10xGpu) {
         }
         g.mem.unmap_pt_bar2();
     }
+    let running = g.transport_running();
     if !g.transport_answers() || !live {
+        // the question stops a transport whose status queue is stuck, but the unload request is still sent into it
+        if running {
+            g.keep_transport_for_unload();
+        }
         note(
             g.pci,
             b"BAR2 window: not taken back, GSP-RM or the GPU does not answer (tables)\0",
@@ -339,7 +344,7 @@ mod tests {
     use super::*;
     use crate::ga10x::{get, with_test_control_gpu};
     use crate::ga10x_gsp::{
-        with_test_malformed_reply_transport, with_test_rm_replies, with_test_running_no_send_transport,
+        with_test_gmc_pci, with_test_malformed_reply_transport, with_test_rm_replies, with_test_running_no_send_transport,
     };
     use nv_rs_core::gpu::ga10x_gsp::{StaticInfo, SysmembarFlush};
     use nv_rs_core::gpu::gsp_rpc::func::UPDATE_BAR_PDE;
@@ -466,6 +471,23 @@ mod tests {
                 assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             });
         });
+    }
+
+    /// A status record that is never published whole stops the transport already when `close` asks whether it answers.
+    #[test]
+    fn a_stuck_status_queue_leaves_the_transport_up_for_the_unload_request() {
+        use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC;
+        for running in [true, false] {
+            with_test_gmc_pci(&[(NVDM_TYPE_RM_RPC, &[0; 0x1800])], |gsp| {
+                gsp.set_test_rx_stalled(running);
+                with_test_control_gpu(0x7777_0047, gsp, || {
+                    let g = get(0x7777_0047).expect("test gpu");
+                    g.bar2_tables = 0x1000;
+                    close(g);
+                    assert_eq!((g.bar2_tables, g.transport_running()), (0, running));
+                });
+            });
+        }
     }
 
     /// The reply to the withdrawal has a header that can be neither read nor skipped, which stops the transport.
