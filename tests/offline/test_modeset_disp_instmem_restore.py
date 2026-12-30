@@ -55,9 +55,14 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
 
     def test_teardown_clears_fe_after_rm_free_and_before_dma_free(self) -> None:
         put_fn = extract_function(self.source, "static void kms_put_device_locked(")
-        for helper in ("kms_free_display_channels", "kms_stop_fe_pbclient"):
-            self.assertEqual(put_fn.count(f"{helper}(dev);"), 1)
-            put_fn = put_fn.replace(f"{helper}(dev);", extract_function(self.source, f"static void {helper}("))
+        for call, signature in (
+            ("kms_free_display_channels(dev);", "static void kms_free_display_channels("),
+            ("root_freed = kms_free_client(h_client);", "static bool kms_free_client("),
+            ("kms_stop_fe_pbclient(dev);", "static void kms_stop_fe_pbclient("),
+            ("kms_give_back_buffers(dev, h_client, root_freed, unquiesced_mask);", "static void kms_give_back_buffers("),
+        ):
+            self.assertEqual(put_fn.count(call), 1)
+            put_fn = put_fn.replace(call, extract_function(self.source, signature))
         detach_pos = put_fn.find("nv_rs_modeset_gsp_detach_pushbuf(")
         rm_free_pos = put_fn.find("kms_rm_free_status(h_client, 0, h_client)")
         save_pos = put_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")

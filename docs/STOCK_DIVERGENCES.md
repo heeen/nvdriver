@@ -6938,18 +6938,22 @@ Existing entries keep their original numbers.
   suspends (SD-83). Until it is back, a probe reports what the last one found (nothing connected) without waking the
   GPU. An allocation, a buffer or semaphore import or export, a mode check and a commit that lights a head open the GPU
   and allocate the session again; when that fails they return the error, and the outputs stay off. The 0x81 event brings
-  the session back within 2 s, and so does any other user that keeps the GPU on for about 4 s, because a GPU that is on
-  can report hotplugs. Clients get a hotplug event if a monitor is found. A failed return on such an occasion is tried
-  again after 2 minutes. Without `rtd3_enable=1` nothing changes.
+  the session back at once. Any other user that keeps the GPU on brings it back too, because a GPU that is on can report
+  hotplugs: usually after about 4 s, later on an idle CPU, because the 2 s timer does not wake one. Clients get a
+  hotplug event if a monitor is found. A return that fails after a 0x81 event is tried once more about 2 minutes later,
+  then not before the next event or user. One that fails for another user is tried about every 2 minutes while that user
+  is there. Without `rtd3_enable=1` nothing changes.
 - **Why:** a kernel open keeps the GPU in D0 here, and GSP-RM is unloaded in runtime D3, so no session can be kept over
   it. Desktops probe all connectors at login, and each wake costs a GSP-RM boot.
 - **Stock's likely reason:** it can keep its session, and a probe that asks the hardware is never out of date.
 - **Suspect it when:** a monitor plugged in while the GPU is off is not noticed: only notebooks whose firmware sends the
   0x81 event report it, and stock's README names the same limit for desktops. The way out is the same too:
-  `echo on > /sys/bus/pci/devices/<bdf>/power/control`, wait 5 s, `echo auto >` it again. A monitor plugged in during a
-  system sleep that left the GPU off is missed likewise. Or the first modeset or buffer after an idle time takes
-  seconds. Or the GPU does not power off: a compositor has it open, a buffer or text console is still allocated, a
-  monitor is connected, or the GPU has no physical output and shows the virtual one, which counts as connected.
+  `echo on > /sys/bus/pci/devices/<bdf>/power/control`, wait for the hotplug, `echo auto >` it again. A
+  monitor plugged in during a system sleep that left the GPU off is missed likewise. Or the first modeset or buffer
+  after an idle time takes seconds. Or the GPU does not power off: a compositor has it open, a buffer or text console is
+  still allocated, a monitor is connected, or the GPU has no display to give back. Limit: a GPU without physical outputs
+  shows the virtual one, which counts as connected, and a GPU whose display session did not come up is never released.
+  Both stay on, also in a notebook whose NVIDIA GPU drives no output.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_idle_*`, `kms_drm_*`),
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_modeset_power_users`), `kernel-open/nvidia/acpi_power_adapter.c`.
 - **Status:** open.

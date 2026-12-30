@@ -32,6 +32,7 @@
 #endif
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
 #include <linux/pci.h>
@@ -1072,8 +1073,6 @@ struct nv_rs_rmapi_gpu_node {
     atomic_t gcx_support;
     /* Probe armed RTD3 runtime suspend for the GPU (nv_rs_rmapi_set_rtd3_enabled). */
     atomic_t rtd3_enabled;
-    /* The firmware reported a display change that the display module has not looked at. */
-    atomic_t display_change;
     atomic_t idle_pstate_mode;
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
@@ -17151,7 +17150,6 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         atomic_set(&node->rtd3_enabled, 0);
-        atomic_set(&node->display_change, 0);
         /* GP100/GP104/GP106/GP107 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134 ||
@@ -17367,22 +17365,29 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
-/* ACPI_VIDEO_NOTIFY_PROBE on the GPU's ACPI device. */
+static BLOCKING_NOTIFIER_HEAD(nv_rs_display_change_chain);
+
+/* ACPI_VIDEO_NOTIFY_PROBE on the GPU's ACPI device. The display module listens, with the GPU ID as the event. */
 void nv_rs_rmapi_note_display_change(u32 gpu_id)
 {
-    struct nv_rs_rmapi_gpu_node *node;
-    unsigned long flags;
-
-    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
-    if (node)
-        atomic_set(&node->display_change, 1);
-    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    blocking_notifier_call_chain(&nv_rs_display_change_chain, gpu_id, NULL);
 }
 
+int nv_rs_display_change_register(struct notifier_block *nb)
+{
+    return blocking_notifier_chain_register(&nv_rs_display_change_chain, nb);
+}
+EXPORT_SYMBOL(nv_rs_display_change_register);
+
+int nv_rs_display_change_unregister(struct notifier_block *nb)
+{
+    return blocking_notifier_chain_unregister(&nv_rs_display_change_chain, nb);
+}
+EXPORT_SYMBOL(nv_rs_display_change_unregister);
+
 /* How many runtime PM references keep the GPU on, every kernel open being one, or -ENODEV when it has no runtime D3
- * armed. `display_change` takes the mark of nv_rs_rmapi_note_display_change(). Does not wake the GPU. */
-int nv_rs_modeset_power_users(u32 gpu_id, bool *display_change)
+ * armed. Does not wake the GPU. */
+int nv_rs_modeset_power_users(u32 gpu_id)
 {
     int users = -ENODEV;
 #ifdef CONFIG_PM
@@ -17391,10 +17396,8 @@ int nv_rs_modeset_power_users(u32 gpu_id, bool *display_change)
 
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
-    if (node && node->dev && atomic_read(&node->rtd3_enabled)) {
+    if (node && node->dev && atomic_read(&node->rtd3_enabled))
         users = atomic_read(&node->dev->power.usage_count);
-        *display_change = atomic_xchg(&node->display_change, 0) != 0;
-    }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 #endif
     return users;

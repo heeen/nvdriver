@@ -31,6 +31,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/poll.h>
@@ -66,7 +67,9 @@ extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
-extern int nv_rs_modeset_power_users(u32 gpu_id, bool *display_change);
+extern int nv_rs_modeset_power_users(u32 gpu_id);
+extern int nv_rs_display_change_register(struct notifier_block *nb);
+extern int nv_rs_display_change_unregister(struct notifier_block *nb);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
@@ -1122,7 +1125,9 @@ struct nv_rs_kms_device {
 	bool released;                   /* given back; session_down is set too. Under idle_lock and nv_rs_kms_lock */
 	bool idle_monitor;               /* a monitor was there at the last look; a hotplug clears it */
 	u32 idle_users;                  /* calls of nvidia-drm under way; under idle_lock */
+	bool idle_retry;                 /* the return for a display change failed once; under idle_lock */
 	int idle_ticks;                  /* under idle_lock */
+	atomic_t display_change;         /* the firmware reported one: kms_display_change() */
 	atomic_t semsurf_dups;           /* semaphore surfaces duplicated into h_client */
 	struct nv_rs_kms_connector_info *off_conns; /* what a probe reports while released; under idle_lock */
 	u32 off_count;
@@ -4433,11 +4438,126 @@ static void kms_free_display_channels(struct nv_rs_kms_device *dev)
 	}
 }
 
+/* Frees a client with everything under it. False when RM did not confirm it: GSP-RM then still has the client. */
+static bool kms_free_client(u32 h_client)
+{
+	u32 root_st = 0xffffU;
+	u32 tries;
+
+	/* A channel still mid-flip made the cascading client destroy
+	 * time out (NV_ERR_TIMEOUT 0x65), and the client then stayed in
+	 * GSP-RM with its channels pinned.  The channels are freed before;
+	 * keep a retry here for the client object itself and log the
+	 * status so a leftover stays visible. */
+	for (tries = 0; tries < 40U; tries++) {
+		root_st = kms_rm_free_status(h_client, 0, h_client);
+		if (root_st != 0x65U)
+			break;
+		usleep_range(5000, 10000);
+	}
+	pr_info("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n",
+		root_st, tries);
+	return kms_rm_free_done(root_st);
+}
+
+/* Frees the buffers that the client's channels used and the memory whose free was not confirmed, or, when the client's
+ * own free was not confirmed (`root_freed`), keeps them with it in dev->session_retention: the firmware may still use
+ * them. */
+static void kms_give_back_buffers(struct nv_rs_kms_device *dev, u32 h_client, bool root_freed, u32 unquiesced_mask)
+{
+	int i;
+
+	if (root_freed) {
+		LIST_HEAD(retained_mem);
+		unsigned long flags;
+
+		if (dev->core_pb.os_handle)
+			nv_rs_modeset_dma_free(&dev->core_pb);
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			dev->heads[i].crc_notifier_ready = false;
+			dev->heads[i].crc_notifier_ctxdma = 0;
+			dev->heads[i].crc_stop_pending = false;
+			if (dev->heads[i].crc_notifier_buf.os_handle)
+				nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
+			if (dev->win_pb[i].os_handle)
+				nv_rs_modeset_dma_free(&dev->win_pb[i]);
+		}
+		spin_lock_irqsave(&dev->retained_mem_lock, flags);
+		list_splice_init(&dev->retained_mem_list, &retained_mem);
+		spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+		kms_release_retained_mem_list(&retained_mem, dev->gpu_id);
+	} else {
+		LIST_HEAD(retained_mem);
+		unsigned long flags;
+		bool has_unconfirmed;
+
+		spin_lock_irqsave(&dev->retained_mem_lock, flags);
+		list_splice_init(&dev->retained_mem_list, &retained_mem);
+		spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+
+		has_unconfirmed = (unquiesced_mask != 0U) ||
+				  (dev->core_pb.os_handle != NULL) ||
+				  !list_empty(&retained_mem);
+
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			dev->heads[i].crc_notifier_ready = false;
+			dev->heads[i].crc_notifier_ctxdma = 0;
+			dev->heads[i].crc_stop_pending = false;
+			if (dev->heads[i].crc_notifier_buf.os_handle ||
+			    dev->win_pb[i].os_handle)
+				has_unconfirmed = true;
+		}
+		if (has_unconfirmed) {
+			struct nv_rs_kms_retained_session *ret = dev->session_retention;
+
+			dev->session_retention = NULL;
+			pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
+				h_client, unquiesced_mask);
+			if (ret) {
+				INIT_LIST_HEAD(&ret->link);
+				INIT_LIST_HEAD(&ret->retiring_link);
+				INIT_LIST_HEAD(&ret->retained_mem_list);
+				list_splice_init(&retained_mem, &ret->retained_mem_list);
+				ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
+				ret->gpu_id = dev->gpu_id;
+				ret->dma_session_id = dev->dma_session_id;
+				ret->h_client = h_client;
+				ret->unquiesced_sink_mask =
+					dev->dsc_teardown_sink_mask & unquiesced_mask;
+				ret->unquiesced_fec_mask =
+					dev->dsc_teardown_fec_mask & unquiesced_mask;
+				ret->unquiesced_fec_ready_mask =
+					dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
+				ret->core_pb = dev->core_pb;
+				memset(&dev->core_pb, 0, sizeof(dev->core_pb));
+				for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+					ret->crc_notifier_buf[i] =
+						dev->heads[i].crc_notifier_buf;
+					memset(&dev->heads[i].crc_notifier_buf, 0,
+					       sizeof(dev->heads[i].crc_notifier_buf));
+					ret->win_pb[i] = dev->win_pb[i];
+					memset(&dev->win_pb[i], 0,
+					       sizeof(dev->win_pb[i]));
+				}
+				mutex_lock(&nv_rs_kms_lock);
+				list_add_tail(&ret->link, &nv_rs_retained_session_list);
+				mutex_unlock(&nv_rs_kms_lock);
+			}
+		}
+		dev->dsc_teardown_sink_mask = 0U;
+		dev->dsc_teardown_fec_mask = 0U;
+		dev->dsc_teardown_fec_ready_mask = 0U;
+		dev->dsc_teardown_sleep_mask = 0U;
+	}
+	/* notify_pb is not part of the upstream retained-session set: GSP-RM
+	 * reaches it through a ctxdma of the client that is going away, so it
+	 * is parked when the client free is unconfirmed and freed when it is. */
+	kms_dma_release(&dev->notify_pb, dev->gpu_id, h_client, root_freed);
+}
+
 /* Called with nv_rs_kms_open_lock held throughout close or open rollback. */
 static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 {
-	bool client_freed = true;
-	u32 client_h = 0;
 	int i;
 
 	mutex_lock(&nv_rs_kms_lock);
@@ -4504,7 +4624,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					    dev->core_put, readl(dev->disp_bar0 + 0x004U));
 	}
 
-	if (dev->disp_bar0) {
+	/* a released device's GPU can be off */
+	if (dev->disp_bar0 && !dev->released) {
 		u32 s, hh;
 
 		/* Snapshot the display engine exactly as we hand it back, so the
@@ -4616,30 +4737,9 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			}
 			(void)kms_hdmi_drain_pending_disable(dev, 0U);
 			kms_release_device_mem_list(dev);
-			{
-				u32 root_st = 0xffffU;
-				u32 tries = 0;
-
-				/* A channel still mid-flip made the cascading client destroy
-				 * time out (NV_ERR_TIMEOUT 0x65), and the client then stayed in
-				 * GSP-RM with its channels pinned.  The channels are freed above;
-				 * keep a retry here for the client object itself and log the
-				 * status so a leftover stays visible. */
-				for (tries = 0; tries < 40U; tries++) {
-					root_st = kms_rm_free_status(h_client, 0, h_client);
-					if (root_st != 0x65U)
-						break;
-					usleep_range(5000, 10000);
-				}
-				pr_info("nvidia_rs_modeset: teardown client free rc=0x%x tries=%u\n",
-					root_st, tries);
-				root_freed = (root_st == 0U ||
-					      root_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */);
-				if (root_freed)
-					unquiesced_mask = 0U;
-				client_freed = root_freed;
-				client_h = h_client;
-			}
+			root_freed = kms_free_client(h_client);
+			if (root_freed)
+				unquiesced_mask = 0U;
 			dev->h_client = 0;
 		} else {
 			if (dev->disp_bar0) {
@@ -4658,92 +4758,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			iounmap(dev->disp_fe);
 			dev->disp_fe = NULL;
 		}
-		if (root_freed) {
-			LIST_HEAD(retained_mem);
-			unsigned long flags;
-
-			if (dev->core_pb.os_handle)
-				nv_rs_modeset_dma_free(&dev->core_pb);
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				dev->heads[i].crc_notifier_ready = false;
-				dev->heads[i].crc_notifier_ctxdma = 0;
-				dev->heads[i].crc_stop_pending = false;
-				if (dev->heads[i].crc_notifier_buf.os_handle)
-					nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
-				if (dev->win_pb[i].os_handle)
-					nv_rs_modeset_dma_free(&dev->win_pb[i]);
-			}
-			spin_lock_irqsave(&dev->retained_mem_lock, flags);
-			list_splice_init(&dev->retained_mem_list, &retained_mem);
-			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
-			kms_release_retained_mem_list(&retained_mem, dev->gpu_id);
-		} else {
-			LIST_HEAD(retained_mem);
-			unsigned long flags;
-			bool has_unconfirmed;
-
-			spin_lock_irqsave(&dev->retained_mem_lock, flags);
-			list_splice_init(&dev->retained_mem_list, &retained_mem);
-			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
-
-			has_unconfirmed = (unquiesced_mask != 0U) ||
-					  (dev->core_pb.os_handle != NULL) ||
-					  !list_empty(&retained_mem);
-
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				dev->heads[i].crc_notifier_ready = false;
-				dev->heads[i].crc_notifier_ctxdma = 0;
-				dev->heads[i].crc_stop_pending = false;
-				if (dev->heads[i].crc_notifier_buf.os_handle ||
-				    dev->win_pb[i].os_handle)
-					has_unconfirmed = true;
-			}
-			if (has_unconfirmed) {
-				struct nv_rs_kms_retained_session *ret = dev->session_retention;
-
-				dev->session_retention = NULL;
-				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
-					h_client, unquiesced_mask);
-				if (ret) {
-					INIT_LIST_HEAD(&ret->link);
-					INIT_LIST_HEAD(&ret->retiring_link);
-					INIT_LIST_HEAD(&ret->retained_mem_list);
-					list_splice_init(&retained_mem, &ret->retained_mem_list);
-					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
-					ret->gpu_id = dev->gpu_id;
-					ret->dma_session_id = dev->dma_session_id;
-					ret->h_client = h_client;
-					ret->unquiesced_sink_mask =
-						dev->dsc_teardown_sink_mask & unquiesced_mask;
-					ret->unquiesced_fec_mask =
-						dev->dsc_teardown_fec_mask & unquiesced_mask;
-					ret->unquiesced_fec_ready_mask =
-						dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
-					ret->core_pb = dev->core_pb;
-					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
-					for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-						ret->crc_notifier_buf[i] =
-							dev->heads[i].crc_notifier_buf;
-						memset(&dev->heads[i].crc_notifier_buf, 0,
-						       sizeof(dev->heads[i].crc_notifier_buf));
-						ret->win_pb[i] = dev->win_pb[i];
-						memset(&dev->win_pb[i], 0,
-						       sizeof(dev->win_pb[i]));
-					}
-					mutex_lock(&nv_rs_kms_lock);
-					list_add_tail(&ret->link, &nv_rs_retained_session_list);
-					mutex_unlock(&nv_rs_kms_lock);
-				}
-			}
-			dev->dsc_teardown_sink_mask = 0U;
-			dev->dsc_teardown_fec_mask = 0U;
-			dev->dsc_teardown_fec_ready_mask = 0U;
-			dev->dsc_teardown_sleep_mask = 0U;
-		}
-		/* notify_pb is not part of the upstream retained-session set: GSP-RM
-		 * reaches it through a ctxdma of the client that is going away, so it
-		 * is parked when the client free is unconfirmed and freed when it is. */
-		kms_dma_release(&dev->notify_pb, dev->gpu_id, client_h, client_freed);
+		kms_give_back_buffers(dev, h_client, root_freed, unquiesced_mask);
 		kfree(dev->session_retention);
 		dev->session_retention = NULL;
 	}
@@ -4961,11 +4976,9 @@ static u32 kms_reprobe_connectors(struct nv_rs_kms_device *dev)
 	return connected;
 }
 
-/* Frees the channels' buffers and the LUTs that kms_end_session_locked() left. The channels and their memory objects are
- * gone. The LUTs lose their contents with the video memory; a new session fills new ones. Caller holds commit_lock. */
-static void kms_free_session_buffers_locked(struct nv_rs_kms_device *dev)
+static void kms_free_luts_locked(struct nv_rs_kms_device *dev)
 {
-	int i;
+	u32 i;
 
 	lockdep_assert_held(&dev->commit_lock);
 	for (i = 0; i < NVDISP_LUT_SLOTS; i++) {
@@ -4973,6 +4986,15 @@ static void kms_free_session_buffers_locked(struct nv_rs_kms_device *dev)
 			kms_free_memory(dev, dev->lut_mem[i]);
 		dev->lut_mem[i] = NULL;
 	}
+}
+
+/* Frees the channel buffers and the LUTs that kms_end_session_locked() left. The channels and their memory objects are
+ * gone. The LUTs lose their contents with the video memory; a new session fills new ones. Caller holds commit_lock. */
+static void kms_free_session_buffers_locked(struct nv_rs_kms_device *dev)
+{
+	int i;
+
+	kms_free_luts_locked(dev);
 	dev->notify_slot = 0;
 	if (dev->notify_pb.os_handle)
 		nv_rs_modeset_dma_free(&dev->notify_pb);
@@ -5042,6 +5064,7 @@ static void kms_resume_session(u32 gpu_id)
 		pr_err("nvidia_rs_modeset: gpu_id=0x%x: no display session after the resume, its outputs stay off\n",
 		       gpu_id);
 	} else {
+		WRITE_ONCE(dev->idle_monitor, false); /* it can be gone, and no interrupt told */
 		kms_register_irqs(dev);
 		kms_renew_bar1_windows(dev);
 		kms_reprobe_connectors(dev);
@@ -5062,7 +5085,6 @@ static void kms_resume_session(u32 gpu_id)
 #define KMS_IDLE_RETRY_TICKS	60 /* after a session that did not come back */
 
 static int kms_device_perm_rm_inst(struct nv_rs_kms_device *dev, u32 *out_inst);
-static void kms_free_or_retain_temp_root(u32 h_client, struct nv_rs_kms_retained_session *ret);
 
 static void kms_idle_arm(struct nv_rs_kms_device *dev)
 {
@@ -5101,22 +5123,19 @@ static bool kms_idle_unused(struct nv_rs_kms_device *dev)
 }
 
 /* Gives the RM client and the open back after kms_end_session_locked(). The register mappings stay, as over a system
- * sleep: nothing reads them without a session. `ret` keeps a client whose free RM does not confirm. Caller holds
- * idle_lock and commit_lock, and calls nv_rs_modeset_close_gpu() after it. */
-static void kms_idle_drop_client_locked(struct nv_rs_kms_device *dev, struct nv_rs_kms_retained_session *ret)
+ * sleep: nothing reads them without a session. Caller holds idle_lock and commit_lock, has a session_retention for a
+ * client whose free RM does not confirm, and calls nv_rs_modeset_close_gpu() after it. */
+static void kms_idle_drop_client_locked(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = dev->h_client;
 
-	kms_free_session_buffers_locked(dev);
+	kms_free_luts_locked(dev);
 	mutex_lock(&nv_rs_kms_lock);
 	dev->h_client = 0;
 	dev->rm_open = false;
 	dev->released = true;
 	mutex_unlock(&nv_rs_kms_lock);
-	if (h_client != 0U)
-		kms_free_or_retain_temp_root(h_client, ret);
-	else
-		kfree(ret);
+	kms_give_back_buffers(dev, h_client, h_client == 0U || kms_free_client(h_client), 0U);
 }
 
 /* Releases an unused device, unless a display is connected: that one could go, or be exchanged, unnoticed. Caller holds
@@ -5124,7 +5143,6 @@ static void kms_idle_drop_client_locked(struct nv_rs_kms_device *dev, struct nv_
 static void kms_idle_release(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_connector_info *conns;
-	struct nv_rs_kms_retained_session *ret;
 	u32 count = 0, inst, i;
 	int rc;
 
@@ -5132,9 +5150,8 @@ static void kms_idle_release(struct nv_rs_kms_device *dev)
 	if (READ_ONCE(dev->idle_monitor))
 		return;
 	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
-	ret = kzalloc(sizeof(*ret), GFP_KERNEL);
 	/* the instance is latched for opens that name the device by it while there is no client to ask */
-	if (!conns || !ret || kms_device_perm_rm_inst(dev, &inst) != 0)
+	if (!conns || kms_device_perm_rm_inst(dev, &inst) != 0)
 		goto out_free;
 	/* set before the look, so that a hotplug during it counts as news */
 	WRITE_ONCE(dev->idle_monitor, true);
@@ -5157,7 +5174,7 @@ static void kms_idle_release(struct nv_rs_kms_device *dev)
 	mutex_lock(&dev->commit_lock);
 	dev->session_had_core = dev->core_ch_ready;
 	kms_end_session_locked(dev);
-	kms_idle_drop_client_locked(dev, ret);
+	kms_idle_drop_client_locked(dev);
 	mutex_unlock(&dev->commit_lock);
 	WRITE_ONCE(dev->idle_monitor, false);
 	nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
@@ -5165,7 +5182,6 @@ static void kms_idle_release(struct nv_rs_kms_device *dev)
 	return;
 
 out_free:
-	kfree(ret);
 	kfree(conns);
 }
 
@@ -5173,7 +5189,6 @@ out_free:
  * released. Caller holds idle_lock. */
 static int kms_idle_return(struct nv_rs_kms_device *dev)
 {
-	struct nv_rs_kms_retained_session *ret;
 	bool removing;
 	u32 connected;
 	int rc;
@@ -5184,22 +5199,25 @@ static int kms_idle_return(struct nv_rs_kms_device *dev)
 	mutex_unlock(&nv_rs_kms_lock);
 	if (removing)
 		return -ENODEV;
-	ret = kzalloc(sizeof(*ret), GFP_KERNEL);
-	if (!ret)
+	/* gone if RM did not confirm the free of an earlier client */
+	if (!dev->session_retention)
+		dev->session_retention = kzalloc(sizeof(*dev->session_retention), GFP_KERNEL);
+	if (!dev->session_retention)
 		return -ENOMEM;
 	rc = nv_rs_modeset_open_gpu(dev->gpu_id, NULL);
 	if (rc) {
-		kfree(ret);
 		pr_err("nvidia_rs_modeset: gpu_id=0x%x: the GPU did not wake for its displays (%d)\n", dev->gpu_id, rc);
 		return rc;
 	}
+	/* as an open does: what an earlier client left behind goes before there is a new one */
+	kms_retire_retained_sessions(dev->gpu_id, true);
+	nv_rs_modeset_dma_reclaim(dev->gpu_id);
 	mutex_lock(&dev->commit_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	dev->rm_open = true;
 	mutex_unlock(&nv_rs_kms_lock);
-	nv_rs_modeset_dma_reclaim(dev->gpu_id);
 	if (!kms_renew_session_locked(dev)) {
-		kms_idle_drop_client_locked(dev, ret);
+		kms_idle_drop_client_locked(dev);
 		mutex_unlock(&dev->commit_lock);
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
 		pr_err("nvidia_rs_modeset: gpu_id=0x%x: no display session after the GPU woke, its outputs stay off\n",
@@ -5210,7 +5228,7 @@ static int kms_idle_return(struct nv_rs_kms_device *dev)
 	dev->released = false;
 	mutex_unlock(&nv_rs_kms_lock);
 	mutex_unlock(&dev->commit_lock);
-	kfree(ret);
+	dev->idle_retry = false;
 	kms_register_irqs(dev);
 	connected = kms_reprobe_connectors(dev);
 	/* clients still have the answer from before */
@@ -5222,40 +5240,68 @@ static int kms_idle_return(struct nv_rs_kms_device *dev)
 static void kms_idle_work_fn(struct work_struct *work)
 {
 	struct nv_rs_kms_device *dev = container_of(to_delayed_work(work), struct nv_rs_kms_device, idle_work);
-	bool display_change = false;
+	bool change, due;
 	int users;
 
-	/* held: a call of nvidia-drm wakes the GPU right now, so there is nothing to decide */
-	if (mutex_trylock(&dev->idle_lock)) {
-		users = nv_rs_modeset_power_users(dev->gpu_id, &display_change);
-		if (users < 0 && !dev->released) {
-			/* Not armed: the work ends. A GPU that is bound now is armed at the end of its probe, which can
-			 * be after this device's open, so not at once. */
-			if (--dev->idle_ticks <= -KMS_IDLE_RELEASE_TICKS) {
-				mutex_unlock(&dev->idle_lock);
-				return;
-			}
-		} else if (!dev->released) {
-			/* the one user is this device's own open */
-			dev->idle_ticks = users == 1 && kms_idle_unused(dev) ? max(dev->idle_ticks, 0) + 1 : 0;
-			if (dev->idle_ticks >= KMS_IDLE_RELEASE_TICKS) {
-				dev->idle_ticks = 0;
-				kms_idle_release(dev);
-			}
-		} else {
-			/* A GPU that others keep on gets its displays back, and with them hotplug events. One tick alone
-			 * can be a read of the config space. */
-			if (users > 0 || dev->idle_ticks < 0)
-				dev->idle_ticks++;
-			else
-				dev->idle_ticks = 0;
-			if (display_change || dev->idle_ticks >= KMS_IDLE_RETURN_TICKS)
-				dev->idle_ticks = kms_idle_return(dev) ? -KMS_IDLE_RETRY_TICKS : 0;
+	mutex_lock(&dev->idle_lock);
+	change = atomic_xchg(&dev->display_change, 0) != 0;
+	users = nv_rs_modeset_power_users(dev->gpu_id);
+	if (users < 0 && !dev->released) {
+		/* Not armed: the work ends. A GPU that is bound now is armed at the end of its probe, which can
+		 * be after this device's open, so not at once. */
+		if (--dev->idle_ticks <= -KMS_IDLE_RELEASE_TICKS) {
+			mutex_unlock(&dev->idle_lock);
+			return;
 		}
-		mutex_unlock(&dev->idle_lock);
+	} else if (!dev->released) {
+		/* the one user is this device's own open */
+		dev->idle_ticks = !change && users == 1 && kms_idle_unused(dev) ? max(dev->idle_ticks, 0) + 1 : 0;
+		if (dev->idle_ticks >= KMS_IDLE_RELEASE_TICKS) {
+			dev->idle_ticks = 0;
+			kms_idle_release(dev);
+		}
+	} else {
+		/* A GPU that others keep on gets its displays back, and with them hotplug events. One tick alone
+		 * can be a read of the config space. */
+		due = change;
+		if (dev->idle_ticks < 0)
+			due |= ++dev->idle_ticks == 0 && dev->idle_retry;
+		else if (users > 0)
+			due |= ++dev->idle_ticks >= KMS_IDLE_RETURN_TICKS;
+		else
+			dev->idle_ticks = 0;
+		if (due) {
+			dev->idle_ticks = 0;
+			if (kms_idle_return(dev)) {
+				/* A display change is tried once more: a GPU that fails twice is not woken for ever. */
+				dev->idle_retry = change;
+				dev->idle_ticks = -KMS_IDLE_RETRY_TICKS;
+			}
+		}
 	}
+	mutex_unlock(&dev->idle_lock);
 	kms_idle_arm(dev);
 }
+
+/* The firmware reported a display change, maybe on a GPU that is off. The work timer is deferrable and can be late on
+ * an idle CPU, so it runs now. */
+static int kms_display_change(struct notifier_block *nb, unsigned long gpu_id, void *data)
+{
+	struct nv_rs_kms_device *dev;
+
+	/* a device leaves the list under this lock before its close cancels the work */
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id == gpu_id) {
+			atomic_set(&dev->display_change, 1);
+			mod_delayed_work(system_freezable_wq, &dev->idle_work, 0);
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block kms_display_change_nb = { .notifier_call = kms_display_change };
 
 /* Before a call of nvidia-drm that uses the session, until kms_idle_put(): the device is not released meanwhile. With
  * `wake` a released device gets its session back first; an error says that it did not, and then no put follows. */
@@ -12891,8 +12937,8 @@ static int kms_drm_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev, const stru
 					struct module *release_owner)
 {
 	int wake_rc = kms_idle_get(dev, true);
-	/* without a session it refuses the export, and gives the caller's references back */
-	int rc = kms_export_dmabuf_sgt_fd(dev, sgt, size, fd, release_fn, release_priv, release_owner);
+	/* without a device it refuses the export, and gives the caller's references back */
+	int rc = kms_export_dmabuf_sgt_fd(wake_rc ? NULL : dev, sgt, size, fd, release_fn, release_priv, release_owner);
 
 	if (wake_rc)
 		return wake_rc;
@@ -19877,6 +19923,7 @@ static int __init nv_rs_modeset_init(void)
 				  kms_bar1_rollback_work_fn);
 	}
 	nv_rs_modeset_set_callbacks(&nv_rs_ms_rm_callbacks);
+	nv_rs_display_change_register(&kms_display_change_nb);
 	nv_rs_modeset_register_bar1_revoke(kms_bar1_op);
 
 	devnode_mode = nv_rs_device_file_initial_mode();
@@ -19884,6 +19931,7 @@ static int __init nv_rs_modeset_init(void)
 	nv_rs_modeset_compat_misc.mode = devnode_mode;
 	ret = misc_register(&nv_rs_modeset_misc);
 	if (ret) {
+		nv_rs_display_change_unregister(&kms_display_change_nb);
 		nv_rs_modeset_register_bar1_revoke(NULL);
 		nv_rs_modeset_set_callbacks(NULL);
 		destroy_workqueue(nv_rs_kms_wq);
@@ -19908,6 +19956,7 @@ static int __init nv_rs_modeset_init(void)
 
 static void __exit nv_rs_modeset_exit(void)
 {
+	nv_rs_display_change_unregister(&kms_display_change_nb);
 	nv_rs_modeset_register_bar1_revoke(NULL);
 	nv_rs_modeset_set_callbacks(NULL);
 	/* Drains kms_deferred_put_work and BAR1 rollback work before sessions are parked. */

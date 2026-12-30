@@ -2459,6 +2459,8 @@ def close_device(source):
         extract_function(source, "static void kms_unregister_irqs("),
         extract_function(source, "static void kms_stop_fe_pbclient("),
         extract_function(source, "static void kms_free_display_channels("),
+        extract_function(source, "static bool kms_free_client("),
+        extract_function(source, "static void kms_give_back_buffers("),
         extract_function(source, signature),
         extract_function(source, "static void kms_close_device("),
     ))
@@ -2481,7 +2483,8 @@ def close_dependencies(source):
 #define pr_warn_ratelimited pr_info
 static void pr_info(const char *fmt, ...) { (void)fmt; }
 static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *d, u32 skip) { (void)d; (void)skip; return true; }
-static u32 readl(const void *p) { return *(const u32 *)p; }
+static bool gpu_off; /* a released device's GPU, in D3cold */
+static u32 readl(const void *p) { assert(!gpu_off); return *(const u32 *)p; }
 /* Kept only from the FE block, which these probes never reach without an FE mapping. */
 static void kms_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr) {
     (void)gpu_id; (void)cfg; (void)addr;
@@ -2513,6 +2516,7 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u64 session_id, u32 client
 }
 """ + "\n".join((
         extract_function(source, "static void kms_dma_release("),
+        extract_function(source, "static bool kms_rm_free_done("),
         extract_function(source, "static void kms_retained_session_release("),
         extract_function(source, "static void kms_retire_retained_sessions("),
     ))
@@ -3165,7 +3169,9 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    int scanout_bind_lock, commit_lock, retained_mem_lock, dp_aux_lock[32];
+    int scanout_bind_lock, commit_lock, retained_mem_lock, dp_aux_lock[32], idle_lock, idle_work;
+    bool released;
+    void *off_conns;
     struct list_head retained_mem_list;
 }};
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
@@ -3410,6 +3416,18 @@ int main(void) {{
     assert(dma_free_calls == 1U && list_empty(&nv_rs_retained_session_list));
     assert(released_client == 0xc1d00000U);
     assert(nv_rs_retained_dsc_cleanups[0].sink_mask == (0x0800U | 0x2000U));
+
+    /* Case 5: a device given back while idle has no session, and its GPU can be off: the close reads no register. */
+    ev_n = 0;
+    struct nv_rs_kms_device *d5 = make_dev(bar0, &pb);
+    d5->released = true;
+    d5->hw_channels_ready = false;
+    d5->h_client = 0U;
+    d5->core_pb.cpu_va = NULL;
+    gpu_off = true;
+    kms_close_device(d5);
+    gpu_off = false;
+    assert(ev_n == 1U && ev_log[0] == EV_IOUNMAP);
 
     return 0;
 }}
@@ -3943,7 +3961,10 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32];
+    mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32], idle_lock;
+    int idle_work;
+    bool released;
+    void *off_conns;
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
     struct list_head bar1_put_link;
@@ -3975,6 +3996,9 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define kms_vblank_work_fn NULL
 #define INIT_WORK(w, fn) ((void)(w), (void)(fn))
 #define kms_hotplug_work_fn NULL
+#define INIT_DEFERRABLE_WORK(w, fn) INIT_DELAYED_WORK(w, fn)
+#define kms_idle_work_fn NULL
+#define kms_idle_arm(d) assert((d)->rm_open)
 #define kms_hotplug_irq_trampoline NULL
 #define kms_vblank_irq_trampoline NULL
 static bool rm_open_fails;
@@ -6516,7 +6540,7 @@ struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
 struct nv_rs_kms_device {{
     struct nv_rs_kms_device *link;
     u32 refcount; u32 gpu_id; u32 h_client; u32 num_heads;
-    bool removing; bool is_placeholder; bool rm_open;
+    bool removing; bool is_placeholder; bool rm_open; bool released;
     bool perm_rm_inst_latched; u32 perm_rm_inst;
     struct nv_rs_kms_gpu_caps caps;
 }};
@@ -6607,6 +6631,20 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
     return 0;
 }}
 static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; mock_closed_count++; }}
+static int mock_wake_rc, idle_users;
+/* As the driver's: a wake gives a released device its session back, and only a successful get is put. */
+static int kms_idle_get(struct nv_rs_kms_device *d, bool wake) {{
+    assert(wake);
+    if (d->released) {{
+        if (mock_wake_rc) return mock_wake_rc;
+        d->released = false;
+        d->rm_open = true;
+        d->h_client = 0xc1d00099U;
+    }}
+    idle_users++;
+    return 0;
+}}
+static void kms_idle_put(struct nv_rs_kms_device *d) {{ (void)d; assert(idle_users > 0); idle_users--; }}
 static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst) {{
     for (u32 i = 0; i < mock_gpu_count; i++) {{
         if (mock_gpu_ids[i] == gpu_id) {{
@@ -7032,6 +7070,24 @@ int main(void) {{
     assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys);
     assert(f.devices[0].rm_device_id == 3U);
     assert(mock_root_live == 0);
+
+    /* A device given back while idle has neither: the open wakes it, or fails with the wake's error and closes it. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_dev_phys.released = true;
+    mock_dev_phys.rm_open = false;
+    mock_dev_phys.h_client = 0U;
+    mock_wake_rc = -EIO;
+    mock_closed_count = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 3U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EIO);
+    assert(!f.devices[0].in_use && mock_closed_count == 1 && idle_users == 0);
+    mock_wake_rc = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 3U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].kms_dev == &mock_dev_phys && !mock_dev_phys.released && idle_users == 0);
 
     /* Unpinned client-bearing device (rm_open == false && h_client != 0) is
      * rejected (-ENODEV) on both RM-matched opens and sole-GPU -ENODATA opens. */

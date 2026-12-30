@@ -84,7 +84,8 @@ struct nv_rs_kms_device { struct list_head link; u32 refcount, gpu_id, h_client,
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; struct list_head mem_list;
     struct nv_rs_kms_memory *lut_mem[NVDISP_LUT_SLOTS]; bool color_ready; int hotplug_work; u32 notify_slot;
     struct mutex commit_lock, scanout_bind_lock, conn_probe_lock, idle_lock;
-    bool drm_ref, released, idle_monitor, bar1_quiesced; u32 idle_users, off_count; int idle_ticks, semsurf_dups, vblank_sem_count;
+    bool drm_ref, released, idle_monitor, idle_retry, bar1_quiesced; u32 idle_users, off_count; int idle_ticks, display_change, semsurf_dups, vblank_sem_count;
+    u32 dsc_teardown_fec_ready_mask; int retained_mem_lock; struct nv_rs_kms_retained_session *session_retention;
     struct list_head retained_mem_list; struct nv_rs_kms_connector_info *off_conns; struct delayed_work idle_work; };
 struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; struct nv_rs_kms_memory *primary_mem, *cursor_mem; };
 
@@ -186,9 +187,14 @@ static u32 nv_rs_modeset_gsp_register_mem(u32 g, u32 c, u32 d, u32 h, u32 class,
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 v) {
     (void)m; (void)v; assert(pb->os_handle); *put += 8; }
 #define nvdisp_pb_kickoff(c, put) ((void)(c), (void)(put))
+static u32 client_free_status;
 static u32 kms_rm_free_status(u32 client, u32 parent, u32 h) {
     (void)parent;
     assert(client == 0xc1 && gsp_up && !nv_rs_kms_lock.held && h);
+    if (h == client) { /* the client goes with everything under it */
+        if (!client_free_status) { memset(objects, 0, sizeof(objects)); live_channels = 0; hotplug_action = 0; }
+        return client_free_status;
+    }
     if (!object(h))
         return 0x57U;
     *object(h) = 0;
@@ -455,48 +461,69 @@ IDLE_MOCK = r"""
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 #define atomic_read(v) (*(v))
 #define list_empty(h) ((h)->next == (h))
-static int system_freezable_wq, queued, trylock_fails;
+static int system_freezable_wq, queued, kicked;
+#define mod_delayed_work(wq, w, t) ((void)(wq), (void)(w), assert((t) == 0), kicked++)
+#define atomic_set(v, n) (*(v) = (n))
+static int atomic_xchg(int *v, int n) { int o = *v; *v = n; return o; }
 #define queue_delayed_work(wq, w, t) ((void)(wq), (void)(w), (void)(t), queued++)
-static bool mutex_trylock(struct mutex *m) { if (trylock_fails) return false; mutex_lock(m); return true; }
 static int hotplug_busy;
 #define work_busy(w) ((void)(w), hotplug_busy)
 static u32 pending_dsc;
 #define kms_dp_pending_dsc_mask(d) ((void)(d), pending_dsc)
 #define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
-struct nv_rs_kms_retained_session { int r; };
+#define spin_lock_irqsave(l, f) ((void)(l), (void)((f) = 0))
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+#define INIT_LIST_HEAD(h) LIST_INIT(h)
+#define list_splice_init(from, to) assert(list_empty(from) && list_empty(to))
+#define kms_release_retained_mem_list(l, gpu) assert(list_empty(l) && (gpu) == 0x100)
+static u64 nv_rs_retire_seq_gen;
+#define atomic64_inc_return(v) (++*(v))
+#define NOTIFY_DONE 0
+struct notifier_block { int n; };
+static LIST_HEAD(nv_rs_retained_session_list);
 struct sg_table; struct module; struct nv_rs_kms_semsurf;
 /* the core: the opens of this module, the other users of the GPU, and what the firmware reported */
 static int opens = 1, open_rc, others, wakes;
-static bool armed = true, acpi_change;
+static bool armed = true;
+static int kept; /* buffers of a client that GSP-RM did not confirm freed */
+static void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 gpu, u32 client) {
+    assert(gpu == 0x100 && client == 0xc1); memset(b, 0, sizeof(*b)); kept++; }
 static int nv_rs_modeset_open_gpu(u32 gpu, void *sp) {
     (void)sp; assert(gpu == 0x100 && !opens && !dev.commit_lock.held && !nv_rs_kms_lock.held);
     if (open_rc) return open_rc;
-    opens++; wakes++; gsp_up = true; return 0;
+    opens++; wakes++; memset(objects, 0, sizeof(objects)); hotplug_action = 0; gsp_up = true; return 0;
 }
 static void nv_rs_modeset_close_gpu(u32 gpu, void *sp) {
-    (void)sp; assert(gpu == 0x100 && opens == 1 && !dev.h_client && !dev.rm_open && !live_channels && !dma_live && !luts && !irqs);
-    for (int i = 0; i < 64; i++) assert(!objects[i]);
+    (void)sp; assert(gpu == 0x100 && opens == 1 && !dev.h_client && !dev.rm_open && !live_channels && !luts && !irqs);
+    for (struct list_head *l = nv_rs_retained_session_list.next; l != &nv_rs_retained_session_list; l = l->next) {
+        struct nv_rs_kms_retained_session *k = container_of(l, struct nv_rs_kms_retained_session, link);
+        assert(k->gpu_id == 0x100 && k->h_client == 0xc1);
+        kept += k->core_pb.os_handle != NULL;
+        for (int i = 0; i < NV_RS_KMS_MAX_HEADS; i++) kept += (k->win_pb[i].os_handle != NULL) + (k->crc_notifier_buf[i].os_handle != NULL);
+    }
+    assert(dma_live == kept && !kept == !client_free_status);
+    for (int i = 0; i < 64 && !kept; i++) assert(!objects[i]);
     opens--; gsp_up = others > 0;
 }
-static int nv_rs_modeset_power_users(u32 gpu, bool *change) {
-    assert(gpu == 0x100);
-    if (!armed) return -ENODEV;
-    *change = acpi_change; acpi_change = false; return opens + others;
+static int nv_rs_modeset_power_users(u32 gpu) { assert(gpu == 0x100); return armed ? opens + others : -ENODEV; }
+/* the GPU is awake again with a new GSP-RM, so what was kept can go */
+static void kms_retire_retained_sessions(u32 gpu, bool filter) {
+    assert(gpu == 0x100 && filter && opens == 1 && gsp_up && !dev.h_client && !dev.commit_lock.held);
+    if (!list_empty(&nv_rs_retained_session_list)) free(container_of(nv_rs_retained_session_list.next, struct nv_rs_kms_retained_session, link));
+    LIST_INIT(&nv_rs_retained_session_list); dma_live -= kept; kept = 0;
 }
 static int kms_device_perm_rm_inst(struct nv_rs_kms_device *d, u32 *inst) { assert(d->h_client); *inst = 0; return 0; }
-static void kms_free_or_retain_temp_root(u32 client, struct nv_rs_kms_retained_session *ret) {
-    assert(client == 0xc1 && ret && !live_channels && gsp_up && !nv_rs_kms_lock.held);
-    memset(objects, 0, sizeof(objects)); hotplug_action = 0; free(ret);
-}
 static struct nv_rs_kms_mem_entry vram = { .mem = { .size = 4096, .is_vidmem = 1, .rm_mem_handle = 7 }, .fb_slot = 1, .scanout_vram_valid = 1 };
 static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *d, u64 size, u8 bl, u8 comp, u32 flags) {
     (void)size; (void)bl; (void)comp; (void)flags; assert(d->h_client && !d->session_down && d->idle_users == 1);
     list_add_tail(&vram.link, &d->mem_list); return &vram.mem; }
 static int released_refs;
+static struct nv_rs_kms_device *export_dev;
 static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *d, const struct sg_table *t, u64 size, u32 fd,
                                     void (*rel)(void *), void *priv, struct module *own) {
     (void)t; (void)size; (void)fd; (void)rel; (void)priv; (void)own;
-    released_refs++; return d->h_client ? 0 : -EINVAL; }
+    released_refs++; export_dev = d; return d ? 0 : -EINVAL; }
 static void drm_suspend(u32 gpu) { (void)gpu; }
 static void drm_resume(u32 gpu) { (void)gpu; }
 """
@@ -510,6 +537,7 @@ static bool off(void) {
     assert(dev.released == !opens && dev.released == !dev.rm_open && dev.released == dev.session_down);
     return dev.released;
 }
+static void acpi_event(void) { int k = kicked; kms_display_change(NULL, 0x200, NULL); assert(kicked == k); kms_display_change(NULL, 0x100, NULL); assert(kicked == k + 1); }
 static void go_off(void) { ticks(20); assert(off()); wakes = 0; }
 
 int main(void) {
@@ -530,15 +558,27 @@ int main(void) {
     trace[0] = 0;
     ticks(20);
     assert(!off() && !strcmp(trace, "p") && irqs == 3);
+    /* It is unplugged while the system sleeps, which no interrupt tells. */
+    nv_rs_ms_cb_suspend(0x100);
+    monitor = false;
+    nv_rs_ms_cb_resume(0x100);
+    ticks(5);
+    assert(off());
+    monitor = true;
+    acpi_event();
+    ticks(20);
+    assert(!off() && dev.idle_monitor);
     /* It is unplugged: the interrupt makes the next look possible. Not in one tick, and nothing is left behind. */
     monitor = false;
     dev.idle_monitor = false;
+    dev.idle_ticks = 0;
     ticks(4);
     assert(!off());
     ticks(1);
     assert(off() && !errors && dev.disp_bar0);
 
     /* Probes, an EDID read's guard and the switch-off of a dark head do not wake it. A sleep passes it by. */
+    wakes = hotplugs = 0;
     ticks(50);
     count = 9;
     assert(kms_drm_query_connectors(&dev, conns, 32, &count) == 0 && count == 1 && conns[0].dpy_id == 0x100 && !conns[0].connected);
@@ -582,7 +622,6 @@ int main(void) {
     hotplug_busy = 1; ticks(20); assert(!off() && irqs == 3); hotplug_busy = 0;
     probe_fails = true; ticks(20); assert(!off() && irqs == 3); probe_fails = false;
     ticks(4); assert(kms_idle_get(&dev, true) == 0); kms_idle_put(&dev); ticks(4); assert(!off()); /* starts over */
-    trylock_fails = 1; ticks(20); assert(!off()); trylock_fails = 0;
     go_off();
 
     /* A short use of the GPU by others does not bring the session back, a longer one does; the firmware's event at once. */
@@ -591,7 +630,7 @@ int main(void) {
     ticks(1); assert(!off() && wakes == 1);
     others = 0;
     go_off();
-    acpi_change = monitor = true; hotplugs = 0;
+    monitor = true; hotplugs = 0; acpi_event();
     ticks(1); assert(!off() && wakes == 1 && hotplugs == 0x100);
     monitor = false; dev.idle_monitor = false;
     go_off();
@@ -603,21 +642,38 @@ int main(void) {
     assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == -EIO && kms_drm_commit_head(&dev, &on) == -EIO);
     assert(!kms_drm_alloc_memory(&dev, 4096, 0, 0, 0) && off());
     assert(kms_drm_export_dmabuf_sgt_fd(&dev, NULL, 0, 0, NULL, NULL, NULL) == -EIO && released_refs == 1 && errors == 4);
-    acpi_change = true;
-    others = 1;
+    assert(!export_dev); /* no export that works while the caller hears an error */
+    acpi_event();
     ticks(1); assert(errors == 5);
-    ticks(50); assert(errors == 5 && off());
-    ticks(20); assert(errors == 6 && off());
-    others = open_rc = 0; dev.idle_ticks = 0;
+    /* The event is not lost: one more attempt, and then no more, also with nobody else on the GPU. */
+    ticks(59); assert(errors == 5 && off());
+    ticks(1); assert(errors == 6 && off());
+    ticks(200); assert(errors == 6);
+    others = 1; ticks(2); assert(errors == 7); ticks(59); assert(errors == 7); ticks(3); assert(errors == 8);
+    others = 0; ticks(100); assert(errors == 8);
+    acpi_event(); ticks(1); assert(errors == 9);
+    open_rc = 0; ticks(60); assert(!off() && !dev.idle_retry);
+    go_off();
     windows = 1; /* a session that is not complete is none */
     assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == -EIO && off() && !live_channels && !dma_live && !irqs);
     windows = 2;
     assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0 && !off());
+
+    /* RM does not confirm the free of the client, at a release and at a return that fails: the firmware may still use
+     * the channels' buffers, so they stay until the GPU has been on again. */
+    client_free_status = 0xffff;
+    go_off();
+    assert(kept == 6 && dma_live == 6 && !dev.core_pb.os_handle && !dev.notify_pb.os_handle);
+    windows = 1;
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == -EIO && off() && kept > 0 && dma_live == kept);
+    windows = 2;
+    client_free_status = 0;
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0 && !off() && !kept && dma_live == 6);
     go_off();
 
     /* A GPU that is being removed is not opened again. */
     dev.removing = true;
-    acpi_change = true;
+    acpi_event();
     ticks(1);
     assert(kms_drm_commit_head(&dev, &on) == -ENODEV && off() && !wakes);
     dev.removing = false; dev.idle_ticks = 0;
@@ -851,14 +907,14 @@ class ModesetSessionResume(unittest.TestCase):
         source = MODESET_SOURCE.read_text().replace("\n} while (0)", "\n\t} while (0)")
         defines = re.findall(r"^#define (?:NV_KMS_H_|NV01_EVENT_|NV2080_|NVDISP_|NV_UDISP_|NV0073_CMD_|KMS_IDLE_)\w+[ \t]+[^\n]*[^\\\n]$", source, re.M)
         structs = [re.search(r"^struct %s \{.*?^\}[^;]*;" % name, source, re.M | re.S).group() for name in (
-            "nv0073_get_num_heads_params", "nv_rs_kms_event_alloc_params", "nvdisp_dma_ch_alloc_params", "nvdisp_pio_ch_alloc_params")]
+            "nv0073_get_num_heads_params", "nv_rs_kms_event_alloc_params", "nvdisp_dma_ch_alloc_params", "nvdisp_pio_ch_alloc_params", "nv_rs_kms_retained_session")]
         header, rm_side = HEADER.split("/* what happened, in order */")
         funcs = [extract_function(source, f"static {name}(") for name in (
             "bool kms_rm_free_done", "void kms_rm_free", "u32 kms_register_sysmem_ctxdma", "bool kms_alloc_bind_ctxdma", "bool kms_core_session_complete", "void kms_register_irqs", "void kms_unregister_irqs",
             "void kms_stop_fe_pbclient", "u32 kms_set_hotplug_notification", "void kms_register_hotplug_event", "void kms_free_display_channels",
             "struct nv_rs_kms_device *kms_get_rm_device", "u32 kms_dp_sink_bump_obs_locked", "void kms_forget_connectors",
             "void kms_init_rm_display_session", "void kms_end_session_locked", "u32 kms_reprobe_connectors",
-            "void kms_suspend_session", "void kms_free_session_buffers_locked", "bool kms_renew_session_locked",
+            "void kms_suspend_session", "void kms_free_luts_locked", "void kms_free_session_buffers_locked", "bool kms_renew_session_locked",
             "void kms_resume_session", "void nv_rs_ms_cb_suspend", "void nv_rs_ms_cb_resume", "int kms_prepare_scanout",
             "int kms_validate_mode", "int kms_commit_head", *extra)]
         funcs.append(extract_function(source, "bool nv_rs_kms_head_lit("))
@@ -870,8 +926,9 @@ class ModesetSessionResume(unittest.TestCase):
 
     def test_an_idle_gpu_is_given_back_and_taken_again(self):
         self.build_and_run(self.session_program(IDLE_MOCK, (
+            "void kms_dma_release", "bool kms_free_client", "void kms_give_back_buffers",
             "void kms_idle_arm", "bool kms_idle_unused", "void kms_idle_drop_client_locked", "void kms_idle_release",
-            "int kms_idle_return", "void kms_idle_work_fn", "int kms_idle_get", "void kms_idle_put",
+            "int kms_idle_return", "void kms_idle_work_fn", "int kms_display_change", "int kms_idle_get", "void kms_idle_put",
             "int kms_drm_query_connectors", "struct nv_rs_kms_memory *kms_drm_alloc_memory", "int kms_drm_export_dmabuf_sgt_fd",
             "int kms_drm_commit_head", "int kms_drm_validate_mode"), IDLE_MAIN))
 
