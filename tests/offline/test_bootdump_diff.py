@@ -240,6 +240,27 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertEqual((dump.attempts, dump.blob("WPRMETA")), (2, [None, 4, 5]))
         self.assertIsNone(dump.blob("GSPARGS"))
 
+    def test_a_record_that_goes_back_in_the_print_order_starts_a_retry(self):
+        """The first attempt lost its WPRMETA, so the retry's repeats nothing; the arguments before it are not its."""
+        dump = bootdump_diff.parse_dump(["P GSPARGS 0 02", "P LIBOSARGS 0 03", "P WPRMETA 0 01"], "P")
+        self.assertEqual((dump.attempts, dump.blob("WPRMETA")), (2, [1]))
+        self.assertIsNone(dump.blob("GSPARGS"))
+        self.assertIsNone(dump.blob("LIBOSARGS"))
+
+    def test_a_garbled_offset_still_starts_the_retry(self):
+        dump = bootdump_diff.parse_dump(["P WPRMETA 0 01", "P BOOTERLOAD.t0_ns = 1", "P WPRMETA 0x10000000 03"], "P")
+        self.assertEqual(dump.attempts, 2)
+        self.assertIsNone(dump.blob("WPRMETA"))
+
+    def test_zero_padded_numbers_are_decimal(self):
+        dump = bootdump_diff.parse_dump(["P WPRMETA 0016 01", "P INITDONE.wait_s = 01"], "P")
+        self.assertEqual((dump.blob("WPRMETA")[16], dump.scalars["INITDONE.wait_s"]), (1, 1))
+
+    def test_a_start_record_cut_off_after_its_tag_ends_the_attempt(self):
+        for cut in ("P BOOT.start_ns", "P BOOT.start_ns ="):
+            dump = bootdump_diff.parse_dump(["P BOOT.start_ns = 1", "P WPRMETA 0 01", cut], "P")
+            self.assertEqual((dump.attempts, dump.blob("WPRMETA")), (2, None), cut)
+
     def test_fmc_boots_count_as_attempts(self):
         """An FMC boot prints INITDONE.* alone: each is an attempt, and one after a Booter boot inherits nothing."""
         two = bootdump_diff.parse_dump(["P INITDONE.dt_ns = 5", "P INITDONE.dt_ns = 6"], "P")

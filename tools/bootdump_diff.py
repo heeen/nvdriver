@@ -29,8 +29,10 @@ only. Without them (stock, older captures) attempts are inferred: each printer e
 pre-Booter records up to BOOTERLOAD.t0_ns, then only BOOTERLOAD_RESULT.*, MSGQ.* and INITDONE.*,
 so any other record after BOOTERLOAD.t0_ns starts a new attempt, and so does a record the
 attempt already has (an interrupted boot followed by another, or a second FMC boot that prints
-INITDONE.* alone), except the once-a-second INITDONE.wait_* ones. The report says when attempts
-were inferred. Only the last attempt of each capture is compared, and the report says how many
+INITDONE.* alone), except the once-a-second INITDONE.wait_* ones, and one that goes back in the
+printers' order (WPRMETA, GSPARGS, LIBOSARGS, BOOTERLOAD.*). A retry whose lost first records are
+just those the attempt before it had cannot be told from that attempt. The report says when
+attempts were inferred. Only the last attempt of each capture is compared, and the report says how many
 there were. The records carry no device: capture one GPU (an interleaved multi-GPU log cannot be
 told apart).
 
@@ -192,47 +194,57 @@ ATTEMPT_START = "BOOT.start_ns"
 ATTEMPT_PRE_BOOTER_END = "BOOTERLOAD.t0_ns"
 ATTEMPT_TAIL_TAGS = ("BOOTERLOAD_RESULT.", "MSGQ.", "INITDONE.")
 ATTEMPT_REPEATED_TAGS = ("INITDONE.wait_",)
+# Both printers emit these once per attempt, in this order.
+ATTEMPT_ORDER = ("WPRMETA", "GSPARGS", "LIBOSARGS", "BOOTERLOAD.")
 # No structure compared here is that large: a higher offset is a garbled line, and its bytes count as missing.
 MAX_BLOB_OFFSET = 1 << 20
 
 
+def _number(text):
+    """A decimal or 0x number; a leading zero, as a garbled line can have, is no error."""
+    return int(text, 16 if text[:2].lower() == "0x" else 10)
+
+
 def parse_dump(lines, prefix):
     """Reassemble the blobs and scalars printed with `prefix` in `lines`, of the last boot attempt."""
-    pattern = re.compile(re.escape(prefix) + r"\s+(\S+)\s+(.*?)\s*$")
-    records = [m.groups() for m in map(pattern.search, lines) if m]
+    pattern = re.compile(re.escape(prefix) + r"\s+(\S+)(.*)$")
+    records = [(m.group(1), m.group(2).strip()) for m in map(pattern.search, lines) if m]
     explicit = any(tag == ATTEMPT_START for tag, _ in records)
     dump = Dump(attempts=0, inferred=not explicit)
     pre_booter_done = False
     last_blob = None
+    last_rank = -1
     for tag, tail in records:
         s = _SCALAR_TAIL.match(tail)
         b = None if s else _BLOB_TAIL.match(tail)
-        if b and int(b.group(1), 0) > MAX_BLOB_OFFSET:
-            continue
         # a start record that was cut off still ends the attempt before it
         if not s and not b and tag != ATTEMPT_START:
             continue
         if tag.startswith("RESUME_BOOTERLOAD_RESULT."):
             continue
+        rank = next((i for i, first in enumerate(ATTEMPT_ORDER) if tag.startswith(first)), last_rank)
         if explicit:
             new = tag == ATTEMPT_START
         else:
-            at = 0 if s else int(b.group(1), 0)
+            at = _number(b.group(1)) if b else 0
             # the lines of a blob come together, so a blob that goes on after another record belongs to a retry
             goes_on = b and tag != last_blob and not tag.startswith(ATTEMPT_TAIL_TAGS)
             repeated = (dump.has(tag) and (at == 0 or goes_on or at in dump.blobs.get(tag, ()))
                         and not tag.startswith(ATTEMPT_REPEATED_TAGS))
-            new = repeated or (pre_booter_done and not tag.startswith(ATTEMPT_TAIL_TAGS))
+            new = repeated or rank < last_rank or (pre_booter_done and not tag.startswith(ATTEMPT_TAIL_TAGS))
         if new or dump.attempts == 0:
             dump = Dump(attempts=dump.attempts + 1, inferred=not explicit)
             pre_booter_done = False
         last_blob = tag if b else None
+        last_rank = rank
         if s:
-            dump.scalars[tag] = int(s.group(1), 0)
+            dump.scalars[tag] = _number(s.group(1))
             pre_booter_done = pre_booter_done or tag == ATTEMPT_PRE_BOOTER_END
         if not b:
             continue
-        offset = int(b.group(1), 0)
+        offset = _number(b.group(1))
+        if offset > MAX_BLOB_OFFSET:
+            continue
         values = [int(tok, 16) for tok in b.group(2).split()]
         if offset == 0:
             dump.blobs[tag] = {}
