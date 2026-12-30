@@ -27,14 +27,14 @@ A capture may hold several boot attempts (a log across reloads). nvidia_rs start
 BOOT.start_ns record, Booter and FMC boots alike. Where such a record is missing (stock, older
 captures, a lost line) the start of an attempt is inferred: each printer emits an attempt's
 pre-Booter records up to BOOTERLOAD.t0_ns, then only BOOTERLOAD_RESULT.*, MSGQ.* and INITDONE.*,
-so any other record after BOOTERLOAD.t0_ns starts a new attempt, and so does a record the
-attempt already has (an interrupted boot followed by another, or a second FMC boot that prints
-INITDONE.* alone), except the once-a-second INITDONE.wait_* ones, and one that goes back in the
-printers' order (WPRMETA, GSPARGS, LIBOSARGS, BOOTERLOAD.*). A retry whose lost first records are
-just those the attempt before it had cannot be told from that attempt. The report says when
-the start of the compared attempt was inferred. Only the last attempt of each capture is compared,
-and the report says how many there were. The records carry no device: capture one GPU (an interleaved multi-GPU log cannot be
-told apart).
+so any other record after BOOTERLOAD.t0_ns starts a new attempt, and so does a record the attempt
+already has, as bytes or as a read error (an interrupted boot followed by another, or a second FMC
+boot that prints INITDONE.* alone), except the once-a-second INITDONE.wait_* ones, and one that goes
+back in the printers' order (WPRMETA, GSPARGS, LIBOSARGS, BOOTERLOAD.*). A retry whose lost first
+records are just those the attempt before it had cannot be told from that attempt. The report says
+when the start of the compared attempt was inferred. Only the last attempt of each capture is
+compared, and the report says how many there were. The records carry no device: capture one GPU (an
+interleaved multi-GPU log cannot be told apart).
 
 Usage:
     python3 tools/bootdump_diff.py STOCK_DMESG OUR_DMESG
@@ -196,6 +196,8 @@ ATTEMPT_TAIL_TAGS = ("BOOTERLOAD_RESULT.", "MSGQ.", "INITDONE.")
 ATTEMPT_REPEATED_TAGS = ("INITDONE.wait_",)
 # Both printers emit these once per attempt, in this order.
 ATTEMPT_ORDER = ("WPRMETA", "GSPARGS", "LIBOSARGS", "BOOTERLOAD.")
+# nvidia_rs prints a region it could not read as <tag>.read_error_offset and <tag>.read_error.
+READ_ERROR = ".read_error"
 # No structure compared here is that large: a higher offset is a garbled line, and its bytes count as missing.
 MAX_BLOB_OFFSET = 1 << 20
 
@@ -228,7 +230,9 @@ def parse_dump(lines, prefix):
         goes_on = b and tag != last_blob and not tag.startswith(ATTEMPT_TAIL_TAGS)
         repeated = (dump.has(tag) and (at == 0 or goes_on or at in dump.blobs.get(tag, ()))
                     and not tag.startswith(ATTEMPT_REPEATED_TAGS))
-        new = (started or repeated or rank < last_rank
+        # an attempt prints a region's bytes or its read error, never both
+        both = dump.has(tag + READ_ERROR) if b else tag.removesuffix("_offset").removesuffix(READ_ERROR) in dump.blobs
+        new = (started or repeated or both or rank < last_rank
                or (pre_booter_done and not tag.startswith(ATTEMPT_TAIL_TAGS)))
         if new or dump.attempts == 0:
             dump = Dump(attempts=dump.attempts + 1, inferred=not started)
