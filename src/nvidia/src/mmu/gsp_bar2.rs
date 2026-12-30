@@ -38,7 +38,8 @@ pub trait Io {
     /// Entry 0 of GSP-RM's BAR2 root, read through the BAR0 window.
     fn read_root(&mut self) -> u64;
     fn invalidate(&mut self) -> Result<(), i32>;
-    fn map_bar2(&mut self) -> Result<(), i32>;
+    /// Maps the BAR2 window that starts at video memory address `window` at BAR2 offset 0.
+    fn map_bar2(&mut self, window: u64) -> Result<(), i32>;
     fn unmap_bar2(&mut self);
     fn read_bar2(&mut self, offset: u32) -> Result<u32, i32>;
     fn write_bar2(&mut self, offset: u32, value: u32) -> Result<(), i32>;
@@ -168,7 +169,7 @@ fn link_and_check<I: Io>(
     if io.read_root() != entry {
         return Err((Step::RootEntry, EIO));
     }
-    io.map_bar2().map_err(|e| (Step::Map, e))?;
+    io.map_bar2(window).map_err(|e| (Step::Map, e))?;
     let checked = exchange(io, (probe - window) as u32, probe);
     io.unmap_bar2();
     let (bar0, bar2) = checked.map_err(|e| (Step::Check, e))?;

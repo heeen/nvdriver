@@ -103,9 +103,10 @@ impl Io for Gpu {
         }
         self.step(Step::Invalidate)
     }
-    fn map_bar2(&mut self) -> Result<(), i32> {
+    fn map_bar2(&mut self, window: u64) -> Result<(), i32> {
         self.step(Step::Map)?;
         assert!(!self.mapped);
+        assert_eq!(window, WINDOW, "the window's own start, not the pool's");
         self.mapped = true;
         Ok(())
     }
