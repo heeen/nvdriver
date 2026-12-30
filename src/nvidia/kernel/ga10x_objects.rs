@@ -5636,7 +5636,10 @@ pub(crate) mod tests {
             fn fixture_gsp_regs(on: bool);
             fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
         }
-        let set = |offset: u64, value: u32| assert_eq!(unsafe { nv_rs_pci_write32_irq(core::ptr::null_mut(), offset, value) }, 0);
+        let set = |offset: u64, value: u32| {
+            // SAFETY: the fixture never dereferences the PCI handle; a null one means its own register list.
+            assert_eq!(unsafe { nv_rs_pci_write32_irq(core::ptr::null_mut(), offset, value) }, 0);
+        };
         for family in [Family::Ga10x, Family::Ad10x] {
             crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
                 gsp.fw_family = family;
@@ -5660,6 +5663,10 @@ pub(crate) mod tests {
                         g.runlist_bases[slot] = RunlistBases { runlist: u32::from(runlist), runlist_pri_base: base, chram_pri_base: base + 0x2000 };
                         g.runlist_bases_len = slot + 1;
                     }
+                    let known = core::mem::replace(&mut g.runlist_bases[0].chram_pri_base, 0);
+                    assert_eq!(at(g, 0), None, "a channel RAM at 0 is not known");
+                    g.runlist_bases[0].chram_pri_base = known;
+                    // SAFETY: takes no pointer, and `with_test_control_gpu` lets one test at a time use the fixture.
                     unsafe { fixture_gsp_regs(true) };
                     for offset in [0x10_2020, 0x20_2020] {
                         set(offset, 0xc6);
@@ -5676,6 +5683,7 @@ pub(crate) mod tests {
                         assert_eq!((at(g, 0), at(g, 1)), (None, None), "not measured there");
                         assert!(!program_idle(g, client, 100) && !program_in_use(g, client, 100));
                     }
+                    // SAFETY: as above.
                     unsafe { fixture_gsp_regs(false) };
                 })
             });

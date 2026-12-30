@@ -2827,7 +2827,13 @@ impl Ga10xGpu {
 
     /// GA102 to GA107.
     pub(crate) fn ga10x_family(&self) -> bool {
-        !self.gsp.is_null() && unsafe { (*self.gsp).fw_family } == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
+        if self.gsp.is_null() {
+            return false;
+        }
+        // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown (`fini`,
+        // `abandon_dma`) frees only after it set the pointer to null; this shared read holds it only for the call.
+        let family = unsafe { (*self.gsp).fw_family };
+        family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x
     }
 
     pub(crate) fn turing(&self) -> bool {
@@ -5134,7 +5140,7 @@ impl Ga10xGpu {
     pub(crate) fn engine_chram(&self, engine: u32) -> Option<u32> {
         let runlist = self.engine_topology().observed_runlist(engine)?;
         let known = &self.runlist_bases[..self.runlist_bases_len];
-        r620_nonreplay::bases_of(known, u32::from(runlist)).map(|bases| bases.chram_pri_base)
+        r620_nonreplay::bases_of(known, u32::from(runlist)).map(|bases| bases.chram_pri_base).filter(|base| *base != 0)
     }
 
     /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
