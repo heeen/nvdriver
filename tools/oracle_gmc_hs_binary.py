@@ -85,7 +85,7 @@ MAIN = """    GspLoadExecHsBinaryParams p;
 def c_case(name, params, fail, mode):
     names = ["imemPhysAddr", "dmemPhysAddr", "ucodeImemVA", "ucodeImemPA", "ucodeImemSize", "ucodeDmemVA",
              "ucodeDmemPA", "ucodeDmemSize", "hsSigDmemAddr", "engineIdMask", "ucodeId"]
-    sets = " ".join(f"p.{n} = {v:#x}ull;" for n, v in zip(names, params))
+    sets = " ".join(f"p.{n} = {v:#x}ull;" for n, v in zip(names, params, strict=True))
     return (f'    memset(regFile, 0, sizeof(regFile)); regFile[0x600 / 4] = 0xffffffffu; regFile[0x624 / 4] = 0x5a5a5a5a; '
             f'memset(&p, 0, sizeof(p)); {sets} failStep = "{fail}"; dmaMode = "{mode}"; dmaReads = 0; '
             f'printf("case {name}\\n"); s = kgspLoadAndExecuteHsBinary_GA102(NULL, NULL, &p); '
