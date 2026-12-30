@@ -311,8 +311,6 @@ const HS_HALT_TIMEOUT_US: u64 = GPU_TIMEOUT_US;
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
 const NV_ERR_TIMEOUT: u32 = 0x65;
-/// `NV_ERR_NOT_READY`
-const NV_ERR_NOT_READY: u32 = 0x55;
 /// `OS_HYPERVISOR_UNKNOWN` (`nv-hypervisor.h`): what `hypervisorGetHypervisorType` returns on bare metal.
 const OS_HYPERVISOR_UNKNOWN: u32 = 4;
 
@@ -1360,7 +1358,6 @@ impl Ga10xGsp {
     fn flcn_halted(&self, b: u32) -> bool {
         matches!(self.regs.try_rd(b + 0x100), Ok(v) if v != u32::MAX && v & 0x10 != 0)
     }
-
 
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
         self.mask(b + o, m, v);
@@ -5218,7 +5215,7 @@ impl Ga10xGsp {
             if e == ETIMEDOUT {
                 NV_ERR_TIMEOUT
             } else {
-                NV_ERR_NOT_READY
+                crate::rmapi::status::NOT_READY.0
             }
         })?;
         self.fwr(GSP, 0x040, self.libos.addr() as u32);

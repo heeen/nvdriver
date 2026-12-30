@@ -728,6 +728,21 @@ fn fwsec_rejects_short_imem_before_writing_code() {
     assert_eq!(io.regs[0x104 / 4], 0);
 }
 
+/// An empty IMEM copy still writes the control register (`IMEMC`, as the GV100 loader and the replaced `pio_imem` did),
+/// and an unaligned destination is refused before that write.
+#[test]
+fn empty_imem_copy_still_writes_the_control_register() {
+    use crate::gpu::gsp_hs_falcon::flcn_off;
+    let mut writes = std::vec::Vec::new();
+    let r = imem_copy_tu102(&mut |o, v| writes.push((o, v)), 0x100, &[], false, 0);
+    assert_eq!(r, Ok(()));
+    assert_eq!(writes, [(flcn_off::IMEMC_0, 0x0100_0100)]);
+    let mut writes = std::vec::Vec::new();
+    let r = imem_copy_tu102(&mut |o, v| writes.push((o, v)), 0x101, &[], false, 0);
+    assert_eq!(r, Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT.0));
+    assert!(writes.is_empty());
+}
+
 #[test]
 fn bundled_generic_bl_fits_its_code_size() {
     let bl = GenericBl::TU102;
