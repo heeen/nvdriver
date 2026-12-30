@@ -214,8 +214,8 @@ class BootdumpDiffTest(unittest.TestCase):
         one = bootdump_diff.parse_dump(first, "P")
         self.assertEqual((one.attempts, one.scalars["INITDONE.wait_s"]), (1, 2))
         report, _ = bootdump_diff.build_report(dump, one)
-        self.assertIn("stock: 2 boot attempts in the capture, the last one compared (inferred: no BOOT.start_ns "
-                      "records)", report)
+        self.assertIn("stock: 2 boot attempts in the capture, the last one compared (inferred: it has no "
+                      "BOOT.start_ns record)", report)
 
     def test_an_interrupted_attempt_does_not_lend_its_blobs(self):
         """A boot cut off before BOOTERLOAD.t0_ns and the retry: the repeated WPRMETA starts the retry, whose
@@ -274,7 +274,7 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertEqual(bootdump_diff.parse_dump(booter, "P").attempts, 1)  # wait_s repeats within its attempt
 
     def test_boot_start_records_split_the_capture(self):
-        """With BOOT.start_ns records the capture is split there only, so a retry that repeats nothing still
+        """A BOOT.start_ns record always starts an attempt, so a retry that repeats nothing still
         starts afresh, and nothing is inferred."""
         lines = ["P BOOT.start_ns = 0x1", "P WPRMETA 0 01", "P GSPARGS 0 02",
                  "P BOOT.start_ns = 0x2", "P INITDONE.dt_ns = 0x10"]
@@ -290,6 +290,22 @@ class BootdumpDiffTest(unittest.TestCase):
             self.assertEqual((dump.attempts, dump.blobs, dump.scalars), (2, {}, {}), cut)
             dump = bootdump_diff.parse_dump(first + [cut, "P WPRMETA 0 03"], "P")
             self.assertEqual((dump.attempts, dump.blobs), (2, {"WPRMETA": {0: 3}}), cut)
+
+    def test_a_lost_start_record_does_not_lend_the_earlier_blobs(self):
+        first = ["P BOOT.start_ns = 1", "P WPRMETA 0 01", "P GSPARGS 0 02", "P BOOTERLOAD.t0_ns = 3"]
+        dump = bootdump_diff.parse_dump(first + ["P WPRMETA 0 04"], "P")
+        self.assertEqual((dump.attempts, dump.inferred, dump.blobs), (2, True, {"WPRMETA": {0: 4}}))
+        resumed = bootdump_diff.parse_dump(first + ["P RESUME_BOOTERLOAD_RESULT.status = 0"], "P")
+        self.assertEqual((resumed.attempts, resumed.inferred), (1, False))
+
+    def test_the_report_says_when_a_single_attempt_was_inferred(self):
+        def notes(*lines):
+            dump = bootdump_diff.parse_dump(lines, "P")
+            return [line for line in bootdump_diff.build_report(dump, dump)[0] if "boot attempt" in line]
+        self.assertEqual(notes("P WPRMETA 0 01")[0],
+                         "stock: 1 boot attempt in the capture, the last one compared (inferred: it has no "
+                         "BOOT.start_ns record)")
+        self.assertEqual((notes("P BOOT.start_ns = 1", "P WPRMETA 0 01"), notes()), ([], []))
 
     def test_a_garbled_offset_does_not_make_a_huge_blob(self):
         dump = bootdump_diff.parse_dump(["P WPRMETA 0 01 02", "P WPRMETA 0x10000000 03"], "P")
