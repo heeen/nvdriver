@@ -454,7 +454,7 @@ class Drain(unittest.TestCase):
         (kept,) = glob.glob(os.path.join(gpu.segs.dir, "partial-*.kept"))
         with open(kept, "rb") as f:
             self.assertEqual(f.read()[:len(b"committed\n")], b"committed\n")
-        self.assertIn(kept, log.call_args[0][0])
+        self.assertTrue(any(f"head -c 10 {kept}" in c[0][0] for c in log.call_args_list), log.call_args_list)
         with open(gpu.segs.path) as f:
             self.assertEqual(f.read(), "retry\n")
 
@@ -1334,7 +1334,7 @@ class Timeline(unittest.TestCase):
             # link/.. is else/, so this is else/gpu/current.log, not the gpu/current.log beside link
             moved = os.path.join(root, "link", "..", "gpu", "current.log")
             self.assertEqual(tl.norm_path(moved), os.path.join(root, "else", "gpu", "current.log"))
-            events, _ = tl.gsp_events_for_members([os.path.join(root, "else", "gpu", "current.log"), moved])
+            events, _ = tl.gsp_events_for_members([os.path.join(root, "gpu", "current.log"), moved])
             self.assertEqual(len(events), 2)
 
     def test_parse_time(self):

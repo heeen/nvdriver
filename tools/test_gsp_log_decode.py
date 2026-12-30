@@ -207,7 +207,7 @@ class CaptureAcrossTeardown(unittest.TestCase):
 
     def test_marked_slots_are_counted_as_lost(self):
         old = [g.LOG_LOST_POISON, SITE, 1, SITE, 2]
-        first, second = (self.stream((b"LOGRM", ring(8, q))) for q in (old, old + [SITE, 3, SITE, 4, 5]))
+        first, second = (self.stream((b"LOGRM", ring(8, q))) for q in (old, old + [SITE, 3, 4, SITE, 5]))
         ((_, _, lost),) = g.rings(self.capture(first, second)[0])
         self.assertEqual(lost, 1)  # the slot the driver marked is not counted twice
 

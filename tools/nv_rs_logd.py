@@ -527,16 +527,9 @@ class Gpu:
                 continue  # GSP-RM booted again while we read; the next poll starts over
             if put_after > put and lap < put and put_after - put <= cap:
                 # A stale put can point at arguments. Prove the boundary from the later tail.
-                end = put_after
-                meta = 0
-                while end >= put + 2:
-                    meta = struct.unpack("<Q", self.pread(8, ring_off + g.slot(end - 2, cap)))[0]
-                    n = (meta >> 48) & 255
-                    if not 2 <= n <= g.RECORD_MAX_QWORDS:
-                        break
-                    end -= n
+                live = lambda i: struct.unpack("<Q", self.pread(8, ring_off + g.slot(i, cap)))[0]
                 packed = 2 <= (struct.unpack_from("<Q", data, len(data) - 16)[0] >> 48) & 255 <= g.RECORD_MAX_QWORDS if len(data) >= 16 else False
-                if end != put and (packed or not g.META_LO <= meta < g.META_HI):
+                if not g.tail_verified(live, put, put_after, packed):
                     continue
                 if struct.unpack("<Q", self.pread(8, ring_off))[0] != put_after:
                     continue

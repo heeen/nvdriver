@@ -164,7 +164,7 @@ def log_intact_from(size, put, put_after):
 
 def tail_verified(q, put, now, packed):
     """Whether the records of a later read (`q` reads it, `now` is its `put`) end exactly at an earlier `put` when
-    walked back from `now`. A stale `put` inside a packed record is no boundary. As in tools/nv_rs_logd.py, an
+    walked back from `now`. A stale `put` inside a packed record is no boundary. An
     unpacked ring is accepted when its word where the walk stops is a call site."""
     end, meta = now, 0
     while end >= put + 2:
