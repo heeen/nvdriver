@@ -61,7 +61,10 @@ load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release> (firmware installed
 yes|no)`), with a warning when its report still has open items and, for an explicit `<release>` / `<major>`, when
 neither pair is installed (the profile is selected anyway: the firmware is loaded at the first open). The GPU is not known at load, so a profile that names GB20x FMC and bootloader
 files is selected without them too, with a warning that a GB20x GPU's first open fails until they are installed
-(under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). Under
+(under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). No driver
+package installs them: extract them from that release's open kernel module with `sudo python3
+tools/extract_gsp_boot_ucode.py --rm-object /usr/src/nvidia-<release>/nvidia/nv-kernel.o_binary --chip gb202 --suffix
+<release>`. Under
 a profile that names none, GB20x boots with the 580 files, `fmc-580.bin` and `bootloader-580.bin`.
 
 For RPC comparisons, use the exact release: `615.71.09`, `620.73.04`, `620.85.02`, and `621.73.03` each use
