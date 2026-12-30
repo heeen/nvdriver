@@ -50,6 +50,9 @@ key so the default build is unchanged:
 - `MSGQ.*` and `INITDONE.*` in `message_queue_cpu.c` (the queue headers; the `GspStatusQueueInit` wait loop and after
   it).
 
+Print the records in the order ours has (`RECORD_ORDER` in `tools/bootdump_diff.py`): the tool takes a record that
+goes back in it for the start of another boot. Only `MSGQ.*` may also come after the Booter.
+
 The patch and the instrumented modules are local artifacts: do not commit them, nor any NVIDIA binary. Loading a
 stock build replaces the running driver; follow the machine-safety rules in `AGENTS.md` §2.
 
