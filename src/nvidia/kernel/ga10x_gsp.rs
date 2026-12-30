@@ -315,8 +315,6 @@ const HS_HALT_TIMEOUT_US: u64 = GPU_TIMEOUT_US;
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`
 const NV_ERR_TIMEOUT: u32 = 0x65;
-/// `NV_ERR_NOT_READY`
-const NV_ERR_NOT_READY: u32 = 0x55;
 /// `OS_HYPERVISOR_UNKNOWN` (`nv-hypervisor.h`): what `hypervisorGetHypervisorType` returns on bare metal.
 const OS_HYPERVISOR_UNKNOWN: u32 = 4;
 
@@ -1367,7 +1365,6 @@ impl Ga10xGsp {
     fn flcn_halted(&self, b: u32) -> bool {
         matches!(self.regs.try_rd(b + 0x100), Ok(v) if v != u32::MAX && v & 0x10 != 0)
     }
-
 
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
         self.mask(b + o, m, v);
@@ -5218,15 +5215,17 @@ impl Ga10xGsp {
     /// `kgspExecuteCoreResume_TU102` (580: sequencer op `CORE_RESUME`; 615: the end of `EXEC_HS_BINARY`): GSP reset
     /// into RISC-V, LibOS arguments in its mailboxes, SEC2 started to reload GSP-RM, wait for
     /// `NV_PGC6_BSI_SECURE_SCRATCH_14_BOOT_STAGE_3_HANDOFF`, SEC2 mailbox0 must be 0, `FALCON_OS` = the bootloader's
-    /// `appVersion` (0), RISC-V active. The RM status is [`gsp_gmc::core_resume_status`]'s.
+    /// `appVersion` (0), RISC-V active. Returns the errno the 580 sequencer reports (ETIMEDOUT only for a reload that
+    /// did not complete, else EIO, as before) and the RM status, [`gsp_gmc::core_resume_status`]'s.
     #[inline(never)]
-    fn core_resume(&mut self, timeout_us: u64) -> Result<(), u32> {
+    fn core_resume(&mut self, timeout_us: u64) -> Result<(), (i32, u32)> {
         self.reset_riscv().map_err(|e| {
-            if e == ETIMEDOUT {
+            let status = if e == ETIMEDOUT {
                 NV_ERR_TIMEOUT
             } else {
-                NV_ERR_NOT_READY
-            }
+                nv_rs_core::rmapi::status::NOT_READY.0
+            };
+            (e, status)
         })?;
         self.fwr(GSP, 0x040, self.libos.addr() as u32);
         self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
@@ -5249,7 +5248,8 @@ impl Ga10xGsp {
             // FALCON_OS: 580's kgspExecuteSequencerCommand_GA102, and 615's kgspExecuteCoreResume_TU102 on every chip
             self.fwr(GSP, 0x080, 0);
         }
-        gsp_gmc::core_resume_status(reloaded, mailbox0, reloaded && mailbox0 == 0 && self.riscv_active())
+        let status = gsp_gmc::core_resume_status(reloaded, mailbox0, reloaded && mailbox0 == 0 && self.riscv_active());
+        status.map_err(|s| (if reloaded { EIO } else { ETIMEDOUT }, s))
     }
 
     /// `kflcnResetIntoRiscv_HAL`.
@@ -5347,13 +5347,7 @@ impl Ga10xGsp {
                     counts[3] += 1;
                 }
                 Command::CoreResume => {
-                    self.core_resume(2_000_000).map_err(|status| {
-                        if status == NV_ERR_TIMEOUT {
-                            ETIMEDOUT
-                        } else {
-                            EIO
-                        }
-                    })?;
+                    self.core_resume(2_000_000).map_err(|(errno, _)| errno)?;
                     counts[3] += 1;
                 }
             }
@@ -7329,7 +7323,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
         }
     }
     fn core_resume(&mut self) -> Result<(), u32> {
-        self.0.core_resume(GPU_TIMEOUT_US)
+        self.0.core_resume(GPU_TIMEOUT_US).map_err(|(_, status)| status)
     }
 }
 
