@@ -5237,19 +5237,20 @@ static bool nv_rs_is_fbdev_ttm_client(const struct drm_file *file_priv,
  * divergence SD-241). Video memory behind a dynamic BAR1 window (bar1_cookie != 0)
  * loses the window at suspend and runtime teardown (kms_revoke_dyn_bar1) and
  * nothing maps it again: from then on every console draw fails. A static BAR1
- * mapping survives. Window classes before C97E keep the dynamic window all the
- * same, as stock keeps its console in video memory: a TU104 (C57E) refuses
+ * mapping survives. The Turing window class (C57E) keeps the dynamic window
+ * all the same, as stock keeps its console in video memory: a TU104 refuses
  * every update that shows system memory (Xid 56, CMDre 1 0x200 1 5 0x1d), also
- * with a bound context DMA. System memory returned by a non-forced allocation
- * also needs NV_RS_KMS_ALLOC_FORCE_SYSMEM so pre-C97E gets that context DMA
- * and C97E+ builds its DMA-mapped fbdev_sgt. */
+ * with a bound context DMA. Other classes keep the system memory fallback.
+ * System memory returned by a non-forced allocation also needs
+ * NV_RS_KMS_ALLOC_FORCE_SYSMEM so pre-C97E gets that context DMA and C97E+
+ * builds its DMA-mapped fbdev_sgt. */
 static bool nv_rs_fbdev_mem_needs_sysmem(const struct nv_rs_drm_device *nv_dev,
 					 const struct nv_rs_kms_memory *mem)
 {
 	if (mem->is_vidmem)
 		return !mem->bar1_phys || mem->bar1_revoked ||
-		       (mem->bar1_cookie != 0 && (nv_rs_has_c97e_window(nv_dev) ||
-						  !nv_rs_has_window(nv_dev)));
+		       (mem->bar1_cookie != 0 && (!nv_rs_has_window(nv_dev) ||
+						  nv_dev->caps.window_channel_class != 0xc57eU));
 	if (nv_rs_has_c97e_window(nv_dev))
 		return true;
 	return mem->rm_ctxdma_handle == 0U && nv_rs_has_window(nv_dev);
