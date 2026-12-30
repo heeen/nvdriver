@@ -74,6 +74,10 @@ KEPT = ".kept"  # ends the name of a file that privatize_tree set aside
 LOOKBACK = g.MAX_ARGS + 4
 
 
+# nv_rs_timeline.py reads it: the ring's records of this poll may be older than other rings' records logged before
+HELD_NOTE = "# held back by one poll: its newest record was not readable"
+
+
 def log(msg):
     print(f"nv_rs_logd: {msg}", file=sys.stderr, flush=True)
 
@@ -566,7 +570,8 @@ class Gpu:
                 elif lost:
                     self.state[name] = [0, 0, lost, put, done[1]]
                 continue  # no record of it was logged or saved, so the next poll reads the same qwords again
-            self.held.pop(name, None)
+            if self.held.pop(name, None) and batch:
+                notes.append(f"{name} {HELD_NOTE}")
             self.state[name] = done
             if skipped:
                 notes.append(f"{name} # {skipped} qwords overwritten in the host mirror before this daemon read them")

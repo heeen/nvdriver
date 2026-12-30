@@ -258,7 +258,7 @@ class Drain(unittest.TestCase):
                         write_stream(self.path, [ring])
                     recs, notes = parsed(gpu.poll())
                     self.assertEqual([(ts, s, a) for _, ts, s, a in recs], want)
-                    self.assertEqual(len(notes), 1, notes)
+                    self.assertEqual(["not decoded" in n or n.endswith(d.HELD_NOTE) and "held" for n in notes], ["held", True], notes)
                     self.assertEqual(gpu.poll(), [])
                     gpu.close()
 
@@ -1305,11 +1305,21 @@ class Timeline(unittest.TestCase):
                 p = os.path.join(root, "current.log")
                 with open(p, "w") as f:
                     for host, gsp, ring in rows:
-                        f.write(f"{d.iso_ns(host)} {host} {gsp} {ring} site 0x1\n")
-                return [t for t, _ in tl.gsp_events_for_members([p])[0]]
+                        f.write(f"{d.iso_ns(host)} {host} {gsp} {ring} " + (d.HELD_NOTE if gsp == "-" else "site 0x1") + "\n")
+                return [t for t, text in tl.gsp_events_for_members([p])[0] if "gsp=" in text]
         s, ms = 10**9, 10**6
-        # LOGINIT's tail was poisoned at 111 s, so its record of 10.1 s is logged a poll later: the same boot
-        self.assertEqual(events((111 * s, 11 * s, "LOGRM"), (112 * s, 10_100 * ms, "LOGINIT")), [111 * s, 110_100 * ms])
+        # LOGINIT's tail was poisoned at 111 s, so its older record is logged a poll later: the same boot
+        def late(wall, gsp):
+            return (wall, "-", "LOGINIT"), (wall, gsp, "LOGINIT")
+        first = (111 * s, 11 * s, "LOGRM")
+        self.assertEqual(events(first, *late(112 * s, 10_100 * ms)), [111 * s, 110_100 * ms])
+        self.assertEqual(events(first, *late(114 * s, 8_100 * ms)), [111 * s, 108_100 * ms])
+        # only the ring that was held, and only in that poll
+        self.assertEqual(events(first, (112 * s, 10_100 * ms, "LOGINTR")), [111 * s, 112 * s])
+        self.assertEqual(events(first, *late(112 * s, 10_100 * ms), (113 * s, 10_200 * ms, "LOGINIT")),
+                         [111 * s, 110_100 * ms, 113 * s])
+        # a held ring that a reboot started over
+        self.assertEqual(events((110 * s, 10 * s, "LOGINIT"), *late(112 * s, 9 * s)), [110 * s, 112 * s])
         # a reboot half a second back: LOGRM's own step tells it, for LOGINIT's line of the same poll too
         self.assertEqual(events((110 * s, 9 * s, "LOGINIT"), (111 * s, 10 * s, "LOGRM"),
                                 (112 * s, 9_400 * ms, "LOGINIT"), (112 * s, 9_500 * ms, "LOGRM")),

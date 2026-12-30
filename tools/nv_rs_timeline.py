@@ -35,10 +35,10 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from nv_rs_logd import COMPRESSED, iso_ns  # noqa: E402
+from nv_rs_logd import COMPRESSED, HELD_NOTE, iso_ns  # noqa: E402
 
 CLOCK_STEP_NS = 1_000_000_000  # (wall - monotonic) grows by more over a reboot or a suspend
-HELD_RING_NS = 2_000_000_000  # shortcut: a ring held back longer, as by a stalled daemon, still reads as a reboot
+GSP_STEP_NS = 10_000_000  # shortcut: not measured on hardware; raise it if one boot splits often
 SNAPSHOT_TRIES = 100  # a pass is two directory listings; a rotation needs a full segment of new log
 TRACE_LINE = re.compile(r"^\s*(?P<task>.+?)\s+\[(?P<cpu>\d+)\]\s+(?:\S+\s+)?(?P<ts>\d+\.\d+):\s+(?P<rest>.*)$")
 
@@ -162,11 +162,10 @@ def gsp_rows(f, text, label):
 def gsp_events_from_rows(rows):
     """Place GSP records on the host clock with one minimum offset per boot."""
     # per GSP boot, the smallest (host - GSP) is the tightest offset. The rings of one poll are read at slightly
-    # different times, so the GSP time may step back a little between polls; a step back of over 10 ms within one
-    # ring is taken as a new boot (shortcut: not measured on hardware; raise it if one boot splits often). The
-    # daemon can hold a ring back for a poll while it logs the others, so between rings the step must be over
-    # HELD_RING_NS. The lines of one poll have the same stamps and belong to one boot. A host reboot
-    # resets CLOCK_MONOTONIC, which can land the new GSP timestamp at or above the previous boot's largest
+    # different times, so the GSP time may step back a little between polls; a step back of over GSP_STEP_NS is
+    # taken as a new boot. A ring that the daemon held back (HELD_NOTE) while it logged the others is compared only
+    # with itself in the poll that logs it. The lines of one poll have the same stamps and belong to one boot. A host
+    # reboot resets CLOCK_MONOTONIC, which can land the new GSP timestamp at or above the previous boot's largest
     # value, so a decrease of the host monotonic stamp also starts a new boot, and so does a growth of (wall -
     # monotonic), which a reboot adds the old boot's uptime to even if both clocks are past their old values by
     # the first line. It shrinks when a clock that was ahead is set back: the minimum offset corrects the lines
@@ -176,17 +175,18 @@ def gsp_events_from_rows(rows):
     # the old boot's offset.
     offsets, boot, last, prev = [], 0, {}, None  # last: the newest GSP time of each ring in this boot
     for (wall, mono), poll in itertools.groupby(rows, key=lambda r: (r[0], r[2])):
-        poll = [(gsp, ring) for _, gsp, _, _, ring in poll]
-        records = [r for r in poll if r[0] is not None]
+        poll = list(poll)
+        records = [(gsp, ring) for _, gsp, _, _, ring in poll if gsp is not None]
+        held = {ring for *_, text, ring in poll if text.endswith(HELD_NOTE)}
+        newest = max(last.values(), default=0)
         if (prev is not None and (mono < prev[1] or wall - mono - (prev[0] - prev[1]) > CLOCK_STEP_NS)
-                or any(gsp < last.get(ring, gsp) - 10_000_000 for gsp, ring in records)
-                or last and records and min(records)[0] < max(last.values()) - HELD_RING_NS):
+                or any(gsp < (last.get(ring, gsp) if ring in held else newest) - GSP_STEP_NS for gsp, ring in records)):
             boot += 1
             last = {}
         prev = wall, mono
         for gsp, ring in records:
             last[ring] = max(last.get(ring, gsp), gsp)
-        offsets += [None if gsp is None else boot for gsp, _ in poll]
+        offsets += [None if r[1] is None else boot for r in poll]
     best = {}
     for (wall, gsp, *_), b in zip(rows, offsets):
         if b is not None:
