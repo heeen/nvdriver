@@ -326,7 +326,7 @@ class LibOS3Poison(unittest.TestCase):
     def test_a_timestamp_is_not_metadata(self):
         # bits 48 to 55 of the timestamp below the gap are a valid record length
         meta, poison = self.packed(2), g.LOG_LOST_POISON
-        for ts in (2 << 48, 0x1902_1234_5678_9ABC):
+        for ts in (2 << 48, (2 << 48) + 1, 0x1902_1234_5678_9ABC):
             recs = g.records(ring(16, [meta, ts, poison, poison, meta, ts + 1]), lost=2)
             self.assertEqual([r[0] for r in recs], [ts, ts + 1])
 

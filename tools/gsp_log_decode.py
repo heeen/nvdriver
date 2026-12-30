@@ -232,7 +232,8 @@ def _poison_floor(q, end, stop):
             known = 2 <= n <= RECORD_MAX_QWORDS and end - n <= i
             if known:
                 i = end - n
-            elif i - 1 >= stop and (m := _packed_len(q(i - 1))):
+            elif i - 1 >= stop and (m := _packed_len(q(i - 1))) and not (i - 2 >= stop and _packed_len(q(i - 2))):
+                # the word below is no metadata, so `i - 1` is not the timestamp of a record that ends at the gap
                 i = i + 1 - m
             return (i if i >= stop else None), known
         i -= 1
