@@ -2118,7 +2118,10 @@ Existing entries keep their original numbers.
   down. Slots overwritten during a read are marked per chunk of the read only, so a saved copy can hold newer data
   that is not marked: decode the debugfs file itself where possible (`tools/gsp_log_decode.py`). At teardown such a
   ring drops out of the stream and the mirrors behind it move up. A sequential read that spans the teardown fails with
-  `ESTALE` and gets nothing of the chunk that noticed it: discard what was read and read the file again from the start.
+  `ESTALE` and gets nothing of the chunk that noticed it. Keep the complete rings read before that, marked as an
+  incomplete capture, as `gsp_log_decode.py` does: a live ring among them cannot be read again. Then read the file again
+  from the start for the mirrors. Without any mirror, as with a GMC profile, the read fails with `ENODEV` after the
+  teardown and there is nothing left to read again.
 - **Also unlike stock:** stock samples `put` once and trusts the copy (`libosExtractLogs`); the mirror reads
   `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`). It starts
   over when GSP-RM booted again: `put` went back, or the last qword copied before is another one now. A new log
