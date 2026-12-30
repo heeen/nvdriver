@@ -485,6 +485,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV01_EVENT_KERNEL_CALLBACK_EX         0x0000007eU
 #define NV2080_NOTIFIERS_HOTPLUG              1U
 #define NV2080_CMD_EVENT_SET_NOTIFICATION     0x20800301U
+#define NV2080_EVENT_SET_NOTIFICATION_DISABLE 0U
 #define NV2080_EVENT_SET_NOTIFICATION_REPEAT  2U
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
 #define NV0073_CMD_SYSTEM_GET_SUPPORTED       0x00730107U
@@ -2072,6 +2073,14 @@ struct nv_rs_kms_event_alloc_params {
 	u64 data;
 };
 
+static u32 kms_set_hotplug_notification(u32 h_client, u32 action)
+{
+	/* NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS (20 bytes): event, action, bNotifyState, info32, info16. */
+	u32 set[5] = { NV2080_NOTIFIERS_HOTPLUG, action, 0, 0, 0 };
+
+	return kms_rm_control(h_client, NV_KMS_H_SUBDEVICE, NV2080_CMD_EVENT_SET_NOTIFICATION, set, sizeof(set));
+}
+
 /* Ask GSP-RM for hotplug events of the subdevice: the event object, then EVENT_SET_NOTIFICATION with
  * ACTION_REPEAT (nvkms-rm.c AllocDisplays). Without both, GSP-RM posts nothing when a monitor is plugged
  * in or pulled. A failure is logged and the session goes on without hotplug, as stock does. */
@@ -2083,8 +2092,6 @@ static void kms_register_hotplug_event(u32 h_client)
 		.notify_index = NV2080_NOTIFIERS_HOTPLUG,
 		.data = (u64)(uintptr_t)&kms_rm_hotplug_kcb,
 	};
-	/* NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS (20 bytes): event, action, bNotifyState, info32, info16. */
-	u32 set[5] = { NV2080_NOTIFIERS_HOTPLUG, NV2080_EVENT_SET_NOTIFICATION_REPEAT, 0, 0, 0 };
 	u32 st;
 
 	BUILD_BUG_ON(sizeof(ev) != 24);
@@ -2094,8 +2101,7 @@ static void kms_register_hotplug_event(u32 h_client)
 		pr_warn("nvidia_rs_modeset: failed to register the display hotplug event: 0x%x\n", st);
 		return;
 	}
-	st = kms_rm_control(h_client, NV_KMS_H_SUBDEVICE, NV2080_CMD_EVENT_SET_NOTIFICATION,
-			    set, sizeof(set));
+	st = kms_set_hotplug_notification(h_client, NV2080_EVENT_SET_NOTIFICATION_REPEAT);
 	if (st != 0)
 		pr_warn("nvidia_rs_modeset: failed to enable display hotplug notifications: 0x%x\n", st);
 }
@@ -4809,12 +4815,18 @@ static void kms_forget_connectors(struct nv_rs_kms_device *dev)
 static void kms_end_session_locked(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry;
+	u32 st;
 	int i;
 
 	lockdep_assert_held(&dev->commit_lock);
 	kms_free_display_channels(dev);
 	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY);
 	kms_rm_free(dev->h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER);
+	/* The subdevice stays and keeps its action, also over a sleep that saves GSP-RM's state: RM refuses REPEAT unless
+	 * the action is DISABLE, and takes DISABLE only while the event exists. */
+	st = kms_set_hotplug_notification(dev->h_client, NV2080_EVENT_SET_NOTIFICATION_DISABLE);
+	if (st != 0)
+		pr_warn("nvidia_rs_modeset: failed to disable display hotplug notifications: 0x%x\n", st);
 	kms_rm_free(dev->h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_HOTPLUG_EVENT);
 	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON);
 	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, NV_KMS_H_SYNC_PB_MEM);

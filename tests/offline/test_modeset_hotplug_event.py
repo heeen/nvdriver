@@ -147,6 +147,7 @@ class ModesetHotplugEventTests(unittest.TestCase):
             block(source, "static void kms_rm_hotplug_event("),
             block(source, "static struct nv_rs_rm_kernel_cb_ex kms_rm_hotplug_kcb", ";\n"),
             block(source, "struct nv_rs_kms_event_alloc_params {", "\n};\n"),
+            block(source, "static u32 kms_set_hotplug_notification("),
             block(source, "static void kms_register_hotplug_event("),
             HARNESS_MAIN,
         ]

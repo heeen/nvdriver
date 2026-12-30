@@ -131,13 +131,20 @@ static u32 kms_rm_alloc(u32 client, u32 parent, u32 h, u32 class, void *params) 
 #define kms_rm_alloc_sized(c, p, h, class, params, size) kms_rm_alloc(c, p, h, class, params)
 static int roots, hotplug_events;
 static u32 kms_rm_alloc_root(u32 *client) { *client = 0xc1; roots++; return 0U; }
-/* GSP-RM sends hotplug events only after this; it needs the handle to be free */
-static void kms_register_hotplug_event(u32 client) {
-    assert(kms_rm_alloc(client, NV_KMS_H_SUBDEVICE, NV_KMS_H_HOTPLUG_EVENT, 0x7e, NULL) == 0U);
-    hotplug_events++;
-}
+#define BUILD_BUG_ON(c) _Static_assert(!(c), #c)
+static int kms_rm_hotplug_kcb;
+/* the subdevice's action outlives the event, and a sleep that saves GSP-RM's state */
+static u32 hotplug_action;
 static u32 kms_rm_control(u32 client, u32 h, u32 cmd, void *params, u32 size) {
-    (void)size; assert(client == 0xc1 && object(h));
+    assert(client == 0xc1 && object(h));
+    if (cmd == NV2080_CMD_EVENT_SET_NOTIFICATION) { /* subdeviceCtrlCmdEventSetNotification_IMPL */
+        const u32 *set = params;
+        assert(gsp_up && size == 20 && h == NV_KMS_H_SUBDEVICE && set[0] == NV2080_NOTIFIERS_HOTPLUG);
+        assert(object(NV_KMS_H_HOTPLUG_EVENT) && (!set[1] || !hotplug_action)); /* else NV_ERR_INVALID_STATE */
+        hotplug_action = set[1];
+        hotplug_events += set[1] == NV2080_EVENT_SET_NOTIFICATION_REPEAT;
+        return 0U;
+    }
     assert(cmd == NV0073_CMD_SYSTEM_GET_NUM_HEADS);
     ((struct nv0073_get_num_heads_params *)params)->num_heads = 2;
     return 0U;
@@ -642,13 +649,13 @@ class ModesetSessionResume(unittest.TestCase):
     def test_session_goes_down_and_comes_back_around_a_sleep(self):
         # extract_function() ends at the first brace in column 0, and a macro inside a function has one
         source = MODESET_SOURCE.read_text().replace("\n} while (0)", "\n\t} while (0)")
-        defines = re.findall(r"^#define (?:NV_KMS_H_|NVDISP_|NV_UDISP_|NV0073_CMD_)\w+[ \t]+[^\n]*[^\\\n]$", source, re.M)
+        defines = re.findall(r"^#define (?:NV_KMS_H_|NV01_EVENT_|NV2080_|NVDISP_|NV_UDISP_|NV0073_CMD_)\w+[ \t]+[^\n]*[^\\\n]$", source, re.M)
         structs = [re.search(r"^struct %s \{.*?^\}[^;]*;" % name, source, re.M | re.S).group() for name in (
-            "nv0073_get_num_heads_params", "nvdisp_dma_ch_alloc_params", "nvdisp_pio_ch_alloc_params")]
+            "nv0073_get_num_heads_params", "nv_rs_kms_event_alloc_params", "nvdisp_dma_ch_alloc_params", "nvdisp_pio_ch_alloc_params")]
         header, rm_side = HEADER.split("/* what happened, in order */")
         funcs = [extract_function(source, f"static {name}(") for name in (
             "bool kms_rm_free_done", "void kms_rm_free", "u32 kms_register_sysmem_ctxdma", "bool kms_alloc_bind_ctxdma", "bool kms_core_session_complete", "void kms_register_irqs", "void kms_unregister_irqs",
-            "void kms_stop_fe_pbclient", "void kms_free_display_channels",
+            "void kms_stop_fe_pbclient", "u32 kms_set_hotplug_notification", "void kms_register_hotplug_event", "void kms_free_display_channels",
             "struct nv_rs_kms_device *kms_get_rm_device", "u32 kms_dp_sink_bump_obs_locked", "void kms_forget_connectors",
             "void kms_init_rm_display_session", "void kms_end_session_locked", "void kms_reprobe_connectors",
             "void kms_suspend_session",
