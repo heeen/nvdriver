@@ -323,6 +323,22 @@ class LibOS3Poison(unittest.TestCase):
         recs = g.records(ring(16, [meta, 10, meta, 20, poison, poison]), lost=2)
         self.assertEqual([r[0] for r in recs], [10, 20])
 
+    def test_a_timestamp_is_not_metadata(self):
+        # bits 48 to 55 of the timestamp below the gap are a valid record length
+        meta, poison = self.packed(2), g.LOG_LOST_POISON
+        for ts in (2 << 48, 0x1902_1234_5678_9ABC):
+            recs = g.records(ring(16, [meta, ts, poison, poison, meta, ts + 1]), lost=2)
+            self.assertEqual([r[0] for r in recs], [ts, ts + 1])
+
+    def test_possible_arguments_below_a_gap_are_uncertain(self):
+        # `m2, 20` are the arguments of a record whose metadata and timestamp are lost
+        m2, poison = self.packed(2), g.LOG_LOST_POISON
+        old = [v for ts in range(1, 13) for v in (m2, ts)]
+        recs = g.records(ring(64, [*old, m2, 20, poison, poison, m2, 40]), lost=2)
+        self.assertEqual([r[0] for r in recs], [*range(1, 13), 20, 40])
+        # up to 20 arguments: 20 and the nine records before it, not older ones nor the one above the gap
+        self.assertEqual([r[0] for r in recs if r[1] == 0xFF], [*range(4, 13), 20])
+
     def test_packed_zero_arguments_survive(self):
         meta = self.packed(4)
         recs = g.records(ring(16, [0, 0, meta, 30]))
