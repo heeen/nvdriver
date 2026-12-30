@@ -5849,7 +5849,8 @@ Existing entries keep their original numbers.
   lock, and the mailbox bit that says "suspended for a sleep" would be ambiguous.
 - **Stock's likely reason:** guess: a request can fail without leaving GSP-RM suspended, and the timeout count already
   ends the other case.
-- **Suspect it when:** the log has `GSP-RM transport stopped after a failed falcon request` and every RM call fails from
-  there on, where stock logs one failed event and keeps working.
+- **Suspect it when:** the log has `GSP-RM transport stopped after a failed falcon request` and every RM call that
+  needs GSP-RM fails from there on, where stock logs one failed event and keeps working. Calls the kernel side answers
+  itself, such as `GPU_GET_ID` on an existing subdevice, still succeed.
 - **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`failed_falcon_request`).
 - **Status:** open.
