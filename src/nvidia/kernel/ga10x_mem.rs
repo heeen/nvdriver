@@ -1835,6 +1835,8 @@ impl Ga10xMem {
                 if step == 1
                     && (last & 63) == 63
                     && i >= 64
+                    // SAFETY: `last < int_pages` (`i + n <= max_start + n = int_pages`), so `last / 64` is a word of
+                    // the bitmap `self.map` that holds `int_pages` bits; the read is a plain `u64` load.
                     && unsafe { *self.map.add(last / 64) } == u64::MAX
                 {
                     i -= 64;
