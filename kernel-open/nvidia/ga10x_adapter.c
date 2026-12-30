@@ -281,8 +281,10 @@ static bool nv_rs_fw_custom_path(const struct path *root, char *buf, size_t len)
     return n > 0;
 }
 
-bool nv_rs_firmware_installed(const u8 *name);
-bool nv_rs_firmware_installed(const u8 *name)
+/* 1 when the firmware file is found, 0 when it is not, -ENOMEM when the lookup buffers could not be allocated (the
+ * probe then says nothing about the file). */
+int nv_rs_firmware_installed(const u8 *name);
+int nv_rs_firmware_installed(const u8 *name)
 {
     static const char *const suffixes[] = {
         "",
@@ -301,13 +303,13 @@ bool nv_rs_firmware_installed(const u8 *name)
     size_t i, j;
 
     if (!name || !name[0])
-        return false;
+        return 0;
     full = kmalloc(PATH_MAX, GFP_KERNEL);
     custom = kmalloc(PATH_MAX, GFP_KERNEL);
     if (!full || !custom) {
         kfree(full);
         kfree(custom);
-        return false;
+        return -ENOMEM;
     }
 #if defined(NV_RS_FW_SCOPED_INIT_FS)
     /* nv_rs_fw_open() resolves under scoped_with_init_fs() */
@@ -354,7 +356,7 @@ bool nv_rs_firmware_installed(const u8 *name)
 #endif
     kfree(custom);
     kfree(full);
-    return found;
+    return found ? 1 : 0;
 }
 
 bool nv_rs_ga10x_events_enabled(void);
