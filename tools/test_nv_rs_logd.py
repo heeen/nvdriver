@@ -454,7 +454,9 @@ class Drain(unittest.TestCase):
         (kept,) = glob.glob(os.path.join(gpu.segs.dir, "partial-*.kept"))
         with open(kept, "rb") as f:
             self.assertEqual(f.read()[:len(b"committed\n")], b"committed\n")
-        self.assertTrue(any(f"head -c 10 {kept}" in c[0][0] for c in log.call_args_list), log.call_args_list)
+        (told,) = [c[0][0] for c in log.call_args_list if f"head -c 10 {os.path.abspath(kept)} >" in c[0][0]]
+        # the commands work from any directory
+        self.assertTrue(os.path.isabs(told.split("python3 ")[1]) and os.path.exists(told.split("python3 ")[1].split()[0]))
         with open(gpu.segs.path) as f:
             self.assertEqual(f.read(), "retry\n")
 
