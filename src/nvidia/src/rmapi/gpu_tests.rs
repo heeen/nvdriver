@@ -26269,8 +26269,10 @@ mod pr10_tests {
                 let calls = parts.map(|(first, count)| [(first, 0), (first, count)]);
                 assert_eq!(os.lookups, calls.as_flattened());
             }
-            os.fail_dma_at = Some(pages - 1);
-            assert_eq!(get(&mut os).err(), Some(status::NOT_SUPPORTED));
+            for failing in [4096, 8192, pages - 1] {
+                os.fail_dma_at = Some(failing);
+                assert_eq!(get(&mut os).err(), Some(status::NOT_SUPPORTED));
+            }
         }
     }
 
