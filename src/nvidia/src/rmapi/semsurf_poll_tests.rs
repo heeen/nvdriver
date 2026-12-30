@@ -710,6 +710,9 @@ impl World {
             }
             Op::Recreate => {
                 let id = self.scan.surfaces[ALIAS].id;
+                // as the free of the last handle does
+                self.classes
+                    .remove_client_semsurf_waiters(CLIENT, id, &mut self.pages);
                 self.classes
                     .release_semsurf_ref(id, &mut self.pages, &mut NoEngine);
                 for model in [&mut self.scan, &mut self.indexed] {

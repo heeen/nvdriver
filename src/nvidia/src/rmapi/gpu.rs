@@ -9833,8 +9833,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
 
-    /// Frees the surfaces that [`Self::remove_gpu_except`] left without an entry. One that a kernel callback still waits
-    /// on stays for the poll, and for the next call.
+    /// Frees the surfaces that [`Self::remove_gpu_except`] left without an entry.
     pub fn reap_semsurfs(&mut self, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if !self.semsurfs_orphaned {
             return;
@@ -9850,18 +9849,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let left = self.entries.iter().flatten().filter(|e| names(e)).count();
             if left > 0 {
                 surface.refcount = left as u32;
-                continue;
-            }
-            let calls = |w: &SemSurfWaiter| w.callback_fn != 0 && w.semsurf_id == id;
-            if self.semsurf_waiters.iter().flatten().any(calls) {
-                self.semsurfs_orphaned = true;
             } else {
                 self.drop_semsurf(id, os, engine);
             }
         }
     }
 
+    /// Frees a surface without references. One that a kernel callback still waits on, of a client whose entry a GPU
+    /// teardown dropped, stays for the poll and for the next [`Self::reap_semsurfs`].
     fn drop_semsurf(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
+        let calls = |w: &SemSurfWaiter| w.callback_fn != 0 && w.semsurf_id == id;
+        if self.semsurf_waiters.iter().flatten().any(calls) {
+            self.semsurfs_orphaned = true;
+            return;
+        }
         for slot in self.semsurfs.iter_mut() {
             if slot.is_some_and(|s| s.id == id) {
                 *slot = None;
