@@ -324,10 +324,6 @@ struct nv_rs_kms_ops {
 	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
-	/* Gives vidmem a BAR1 address (`bar1_phys`, maybe an arena `bar1_cookie`) before a
-	 * CPU mapping; 0 when it has one. */
-	int (*map_bar1)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
-
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
@@ -369,6 +365,9 @@ struct nv_rs_kms_ops {
 	/* 0 and the caps (os_device_ptr set) of a GPU that nvidia_rs has bound and whose removal has not begun, without
 	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
 	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
+	/* Gives vidmem a BAR1 address (`bar1_phys`, maybe an arena `bar1_cookie`) before a
+	 * CPU mapping; 0 when it has one. Appended last so earlier member offsets stay put. */
+	int (*map_bar1)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,

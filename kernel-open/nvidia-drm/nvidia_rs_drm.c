@@ -1825,12 +1825,16 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			unsigned long size = vma->vm_end - vma->vm_start;
 			u64 off_bytes;
 			int rc = nv_rs_kms_mem_bar1(nv_gem->nv_dev, mem);
+			bool has_bar1;
 
 			if (rc) {
 				ret = rc;
 				goto nvkms_out;
 			}
-			if (!mem->bar1_phys) {
+			mutex_lock(&mem->bar1_lock);
+			has_bar1 = mem->bar1_phys != 0;
+			mutex_unlock(&mem->bar1_lock);
+			if (!has_bar1) {
 				ret = -ENODEV;
 				goto nvkms_out;
 			}

@@ -1681,9 +1681,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (M.owner_file_id == fid) { M.owner_file_id = 0; M.owner_dev_handle = 0; }
     }
     int nv_rs_nvkms_surface_register(u64 f, u32 d, u32 r, u8 u, s32 fd, u64 o, u32 p, u64 sz,
-                                     u32 w, u32 h, u32 l, u32 fm, u64 bt, u32 *out) {
+                                     u32 w, u32 h, u32 l, u32 fm, u32 it, u64 bt, u32 *out) {
         (void)f; (void)d; (void)r; (void)u; (void)fd; (void)o; (void)p; (void)sz;
-        (void)w; (void)h; (void)l; (void)fm; (void)bt; *out = 1; return 0;
+        (void)w; (void)h; (void)l; (void)fm; (void)it; (void)bt; *out = 1; return 0;
     }
     int nv_rs_nvkms_surface_unregister(u64 f, u32 d, u32 s, u8 sk) { (void)f; (void)d; (void)s; (void)sk; return 0; }
     int nv_rs_nvkms_surface_grant(u64 f, u32 d, u32 s, u64 g) { (void)f; (void)d; (void)s; (void)g; return 0; }
