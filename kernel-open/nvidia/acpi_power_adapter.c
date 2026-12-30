@@ -31,6 +31,7 @@ extern int nv_rs_ga10x_set_aux_power_state(u32 gpu_id,
 extern void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate,
                                                  bool force_rollback);
 extern void nv_rs_ga10x_nvpcf_event(void);
+extern void nv_rs_rmapi_note_display_change(u32 gpu_id);
 
 #define NV_RS_ACPI_MAX_GPUS 32
 #define NV_RS_PSR_RETRY_MS  250u
@@ -38,6 +39,7 @@ extern void nv_rs_ga10x_nvpcf_event(void);
 
 #define NV_RS_ACPI_POWER_SOURCE_BUS_CHANGE 0x00u
 #define NV_RS_ACPI_POWER_SOURCE_CHANGE     0x80u
+#define NV_RS_ACPI_VIDEO_NOTIFY_PROBE      0x81u
 #define NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1   0xd1u
 #define NV_RS_ACPI_NOTIFY_POWER_LEVEL_D5   0xd5u
 #define NV_RS_ACPI_NVPCF_EVENT_CHANGE      0xc0u
@@ -315,6 +317,12 @@ static void nv_rs_acpi_dev_notify(acpi_handle handle, u32 event_type, void *data
     if (!slot || READ_ONCE(slot->removing) || atomic_read(&psr_exiting))
         return;
 
+    /* Stock wakes a GPU that is off and reports a hotplug (580.178.04 osapi.c:1987, dynamic-power.c:2708). Here the
+     * display module does, when it has let the GPU go (stock divergence SD-9998). */
+    if (event_type == NV_RS_ACPI_VIDEO_NOTIFY_PROBE) {
+        nv_rs_rmapi_note_display_change(slot->gpu_id);
+        return;
+    }
     if (event_type >= NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1 &&
         event_type <= NV_RS_ACPI_NOTIFY_POWER_LEVEL_D5) {
         spin_lock_irqsave(&slot->dnot_lock, flags);

@@ -3052,7 +3052,7 @@ Existing entries keep their original numbers.
   self-refresh or saved to system memory (`nv-reg.h:640-654`).
 - **nvdriver**: `rtd3_enable=1` (default 0) allows runtime PM at probe, with an autosuspend delay of `rtd3_delay_ms`
   (default 500). Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only
-  without a client, as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
+  without a client (the display module gives its open back while nothing is shown, SD-9998), as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
   (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
   D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
   the suspend needs. `NVreg_DynamicPowerManagement` has no effect.
@@ -6926,4 +6926,30 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_cb_gpu_suspend`, `nv_rs_drm_check_lit`,
   `nv_rs_drm_cb_gpu_resume`),
   `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_suspend_session`, `kms_resume_session`).
+- **Status:** open.
+
+### SD-9998: an idle display module gives its session back, and a connector probe does not wake the GPU
+- **Stock:** nvidia-modeset keeps its RM client and display channels while the GPU sleeps; RM saves and restores what is
+  behind them. Every RM call takes a dynamic power reference (`rmapiPrologue`), so a connector probe of nvidia-drm
+  (`getDynamicDisplayInfo`) wakes the GPU. When the firmware notifies the GPU's ACPI device of a display change (0x81)
+  while it sleeps, RM wakes it and posts a hotplug event (580.178.04 `osapi.c:1987`, `dynamic-power.c:2708`).
+- **nvdriver:** with `rtd3_enable=1`, a device with no lit head, no connected monitor, no memory of its own and no other
+  user for 10 s frees its display session and RM client, as before a system sleep, and closes the GPU, which then
+  suspends (SD-83). Until it is back, a probe reports what the last one found (nothing connected) without waking the
+  GPU. An allocation, a buffer or semaphore import or export, a mode check and a commit that lights a head open the GPU
+  and allocate the session again; when that fails they return the error, and the outputs stay off. The 0x81 event brings
+  the session back within 2 s, and so does any other user that keeps the GPU on for about 4 s, because a GPU that is on
+  can report hotplugs. Clients get a hotplug event if a monitor is found. A failed return on such an occasion is tried
+  again after 2 minutes. Without `rtd3_enable=1` nothing changes.
+- **Why:** a kernel open keeps the GPU in D0 here, and GSP-RM is unloaded in runtime D3, so no session can be kept over
+  it. Desktops probe all connectors at login, and each wake costs a GSP-RM boot.
+- **Stock's likely reason:** it can keep its session, and a probe that asks the hardware is never out of date.
+- **Suspect it when:** a monitor plugged in while the GPU is off is not noticed: only notebooks whose firmware sends the
+  0x81 event report it, and stock's README names the same limit for desktops. The way out is the same too:
+  `echo on > /sys/bus/pci/devices/<bdf>/power/control`, wait 5 s, `echo auto >` it again. A monitor plugged in during a
+  system sleep that left the GPU off is missed likewise. Or the first modeset or buffer after an idle time takes
+  seconds. Or the GPU does not power off: a compositor has it open, a buffer or text console is still allocated, a
+  monitor is connected, or the GPU has no physical output and shows the virtual one, which counts as connected.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_idle_*`, `kms_drm_*`),
+  `kernel-open/nvidia/rmapi_node.c` (`nv_rs_modeset_power_users`), `kernel-open/nvidia/acpi_power_adapter.c`.
 - **Status:** open.

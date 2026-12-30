@@ -1,5 +1,5 @@
 """System sleep: the display session is taken down while GSP-RM runs, set up again on the new GSP-RM before DRM lights
-its heads, and refused cleanly when that fails."""
+its heads, and refused cleanly when that fails. Idle power-off: the same session is given back while nothing is shown."""
 
 import re
 import subprocess
@@ -59,6 +59,8 @@ static void list_add_tail(struct list_head *n, struct list_head *h) {
 #define list_for_each_entry(p, h, m) \
     for (p = container_of((h)->next, __typeof__(*p), m); &p->m != (h); p = container_of(p->m.next, __typeof__(*p), m))
 
+struct work_struct { int w; };
+struct delayed_work { struct work_struct work; };
 struct nv_rs_modeset_dma_buf { void *os_handle; u32 *cpu_va; u64 dma_addr, size; };
 struct nv_rs_kms_dp_sink { u8 state; };
 struct nv_rs_kms_connector_info { u32 dpy_id; u8 connected; };
@@ -81,7 +83,9 @@ struct nv_rs_kms_device { struct list_head link; u32 refcount, gpu_id, h_client,
     u32 boot_display_mask, ca_boot_dpy, ca_boot_head, ca_boot_sor; int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS]; struct list_head mem_list;
     struct nv_rs_kms_memory *lut_mem[NVDISP_LUT_SLOTS]; bool color_ready; int hotplug_work; u32 notify_slot;
-    struct mutex commit_lock, scanout_bind_lock, conn_probe_lock; };
+    struct mutex commit_lock, scanout_bind_lock, conn_probe_lock, idle_lock;
+    bool drm_ref, released, idle_monitor, bar1_quiesced; u32 idle_users, off_count; int idle_ticks, semsurf_dups, vblank_sem_count;
+    struct list_head retained_mem_list; struct nv_rs_kms_connector_info *off_conns; struct delayed_work idle_work; };
 struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; struct nv_rs_kms_memory *primary_mem, *cursor_mem; };
 
 static struct mutex nv_rs_kms_lock, nv_rs_dp_sink_lock;
@@ -98,7 +102,8 @@ static void writel(u32 v, void *p) { (void)v; (void)p; }
 #define kms_dp_adopt_retained_cleanups_locked(d) ((void)(d))
 #define kms_virtual_set_period(hs) ((void)(hs))
 #define nvdisp_pb_wait_idle(c, p) ((void)(p), (c) != NULL)
-static void kms_hotplug_irq_trampoline(unsigned long d, u32 m) { (void)d; (void)m; }
+static u32 hotplugs;
+static void kms_hotplug_irq_trampoline(unsigned long d, u32 m) { (void)d; hotplugs |= m; }
 static void kms_vblank_irq_trampoline(unsigned long d, u32 h) { (void)d; (void)h; }
 
 /* what happened, in order */
@@ -219,11 +224,16 @@ static void kms_close_device(struct nv_rs_kms_device *d) { assert(!d->commit_loc
 
 /* the outputs as the running GSP-RM sees them */
 static bool monitor = true, probe_fails;
+#ifndef IDLE_TEST /* the idle check also looks at a session that has been probed */
+#define check_fresh(d) assert(!(d)->connector_probe_ok && !(d)->dp_dpy_mask && !(d)->dp_sink[8].state && !(d)->dsc_disconnected_mask); \
+    assert(!(d)->dsc_teardown_fec_mask && (d)->dsc_teardown_sink_mask == 0x100)
+#else
+#define check_fresh(d) ((void)0)
+#endif
 static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, u32 *n) {
     assert(gsp_up && !d->session_down && d->rm_disp_ready && !d->commit_lock.held && max == 32 && irqs == 3);
     /* nothing is left of what was known before the sleep, but for the state of the monitor itself */
-    assert(!d->connector_probe_ok && !d->dp_dpy_mask && !d->dp_sink[8].state && !d->dsc_disconnected_mask);
-    assert(!d->dsc_teardown_fec_mask && d->dsc_teardown_sink_mask == 0x100);
+    check_fresh(d);
     step('p');
     if (probe_fails)
         return -EIO;
@@ -430,6 +440,196 @@ int main(void) {
     dev.rm_disp_ready = false;
     nv_rs_ms_cb_suspend(0x100);
     assert(!trace[0] && !dev.session_down && irqs == 3 && dev.refcount == 1);
+    return 0;
+}
+"""
+
+IDLE_MOCK = r"""
+#define IDLE_TEST 1
+#define NV_RS_KMS_MAX_CONNECTORS 32
+#define kzalloc(size, flags) calloc(1, size)
+#define kms_dev_removing_locked(d) ((d)->removing)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define msecs_to_jiffies(ms) (ms)
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+#define atomic_read(v) (*(v))
+#define list_empty(h) ((h)->next == (h))
+static int system_freezable_wq, queued, trylock_fails;
+#define queue_delayed_work(wq, w, t) ((void)(wq), (void)(w), (void)(t), queued++)
+static bool mutex_trylock(struct mutex *m) { if (trylock_fails) return false; mutex_lock(m); return true; }
+static int hotplug_busy;
+#define work_busy(w) ((void)(w), hotplug_busy)
+static u32 pending_dsc;
+#define kms_dp_pending_dsc_mask(d) ((void)(d), pending_dsc)
+#define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
+struct nv_rs_kms_retained_session { int r; };
+struct sg_table; struct module; struct nv_rs_kms_semsurf;
+/* the core: the opens of this module, the other users of the GPU, and what the firmware reported */
+static int opens = 1, open_rc, others, wakes;
+static bool armed = true, acpi_change;
+static int nv_rs_modeset_open_gpu(u32 gpu, void *sp) {
+    (void)sp; assert(gpu == 0x100 && !opens && !dev.commit_lock.held && !nv_rs_kms_lock.held);
+    if (open_rc) return open_rc;
+    opens++; wakes++; gsp_up = true; return 0;
+}
+static void nv_rs_modeset_close_gpu(u32 gpu, void *sp) {
+    (void)sp; assert(gpu == 0x100 && opens == 1 && !dev.h_client && !dev.rm_open && !live_channels && !dma_live && !luts && !irqs);
+    for (int i = 0; i < 64; i++) assert(!objects[i]);
+    opens--; gsp_up = others > 0;
+}
+static int nv_rs_modeset_power_users(u32 gpu, bool *change) {
+    assert(gpu == 0x100);
+    if (!armed) return -ENODEV;
+    *change = acpi_change; acpi_change = false; return opens + others;
+}
+static int kms_device_perm_rm_inst(struct nv_rs_kms_device *d, u32 *inst) { assert(d->h_client); *inst = 0; return 0; }
+static void kms_free_or_retain_temp_root(u32 client, struct nv_rs_kms_retained_session *ret) {
+    assert(client == 0xc1 && ret && !live_channels && gsp_up && !nv_rs_kms_lock.held);
+    memset(objects, 0, sizeof(objects)); hotplug_action = 0; free(ret);
+}
+static struct nv_rs_kms_mem_entry vram = { .mem = { .size = 4096, .is_vidmem = 1, .rm_mem_handle = 7 }, .fb_slot = 1, .scanout_vram_valid = 1 };
+static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *d, u64 size, u8 bl, u8 comp, u32 flags) {
+    (void)size; (void)bl; (void)comp; (void)flags; assert(d->h_client && !d->session_down && d->idle_users == 1);
+    list_add_tail(&vram.link, &d->mem_list); return &vram.mem; }
+static int released_refs;
+static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *d, const struct sg_table *t, u64 size, u32 fd,
+                                    void (*rel)(void *), void *priv, struct module *own) {
+    (void)t; (void)size; (void)fd; (void)rel; (void)priv; (void)own;
+    released_refs++; return d->h_client ? 0 : -EINVAL; }
+static void drm_suspend(u32 gpu) { (void)gpu; }
+static void drm_resume(u32 gpu) { (void)gpu; }
+"""
+
+IDLE_MAIN = r"""
+static struct nv_rs_kms_connector_info conns[32];
+static u32 count;
+static void ticks(int n) { while (n--) { int q = queued; kms_idle_work_fn(&dev.idle_work.work); assert(queued == q + 1); } }
+static bool off(void) {
+    assert(!dev.idle_lock.held && !dev.commit_lock.held && !nv_rs_kms_lock.held && !dev.idle_users);
+    assert(dev.released == !opens && dev.released == !dev.rm_open && dev.released == dev.session_down);
+    return dev.released;
+}
+static void go_off(void) { ticks(20); assert(off()); wakes = 0; }
+
+int main(void) {
+    LIST_INIT(&nv_rs_kms_devices);
+    LIST_INIT(&dev.mem_list);
+    LIST_INIT(&dev.retained_mem_list);
+    dev.refcount = 1; dev.gpu_id = 0x100; dev.rm_open = dev.has_physical_connectors = dev.drm_ref = true;
+    dev.caps.core_channel_class = 0xc57d; dev.caps.window_channel_class = 0xc57e; dev.caps.cursor_channel_class = 0xc57a;
+    dev.caps.disp_class = 0xc570; dev.caps.sf_user_class = 0xc571; dev.caps.display_present = 1; dev.disp_bar0 = dev.disp_fe = page;
+    for (int i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+        dev.heads[i].vblank_irq_slot = -1;
+    list_add_tail(&dev.link, &nv_rs_kms_devices);
+    kms_init_rm_display_session(&dev);
+    kms_register_irqs(&dev);
+    struct nv_rs_kms_head_commit on = { .enable = 1, .primary_mem = &vram.mem }, dark = { 0 };
+
+    /* A connected monitor keeps the GPU on, and is looked at once, not at every tick. */
+    trace[0] = 0;
+    ticks(20);
+    assert(!off() && !strcmp(trace, "p") && irqs == 3);
+    /* It is unplugged: the interrupt makes the next look possible. Not in one tick, and nothing is left behind. */
+    monitor = false;
+    dev.idle_monitor = false;
+    ticks(4);
+    assert(!off());
+    ticks(1);
+    assert(off() && !errors && dev.disp_bar0);
+
+    /* Probes, an EDID read's guard and the switch-off of a dark head do not wake it. A sleep passes it by. */
+    ticks(50);
+    count = 9;
+    assert(kms_drm_query_connectors(&dev, conns, 32, &count) == 0 && count == 1 && conns[0].dpy_id == 0x100 && !conns[0].connected);
+    assert(kms_drm_query_connectors(&dev, conns, 0, &count) == 0 && count == 0);
+    assert(kms_drm_commit_head(&dev, &dark) == 0);
+    nv_rs_ms_cb_suspend(0x100);
+    nv_rs_ms_cb_resume(0x100);
+    assert(off() && !wakes && dev.refcount == 1);
+
+    /* A buffer wakes it, with a complete session, and keeps it on; so does a lit head. */
+    monitor = true;
+    assert(kms_drm_alloc_memory(&dev, 4096, 0, 0, 0) == &vram.mem && wakes == 1 && !off());
+    assert(irqs == 3 && live_channels == 5 && kms_core_session_complete(&dev) && hotplugs == 0x100); /* and clients probe again */
+    monitor = false; dev.idle_monitor = false;
+    ticks(20);
+    assert(!off());
+    monitor = true;
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0 && kms_drm_commit_head(&dev, &on) == 0 && dev.heads[0].hw_active);
+    LIST_INIT(&dev.mem_list);
+    monitor = false; dev.idle_monitor = false;
+    ticks(20);
+    assert(!off());
+    assert(kms_drm_commit_head(&dev, &dark) == 0);
+    go_off();
+
+    /* The modeset itself wakes it too. */
+    monitor = true;
+    assert(kms_drm_commit_head(&dev, &on) == 0 && wakes == 1 && dev.heads[0].hw_active);
+    monitor = false; dev.idle_monitor = false;
+    assert(kms_drm_commit_head(&dev, &dark) == 0);
+    go_off();
+
+    /* Each of these keeps the session: another user of the GPU, of the device, a call under way, a cleanup that waits,
+     * a semaphore surface, a hotplug under way, and a failed look. */
+    assert(kms_idle_get(&dev, true) == 0);
+    ticks(20); assert(!dev.released); kms_idle_put(&dev);
+    others = 1; ticks(20); assert(!off()); others = 0;
+    dev.refcount = 2; ticks(20); assert(!off()); dev.refcount = 1;
+    pending_dsc = 1; ticks(20); assert(!off()); pending_dsc = 0;
+    dev.semsurf_dups = 1; ticks(20); assert(!off()); dev.semsurf_dups = 0;
+    hotplug_busy = 1; ticks(20); assert(!off() && irqs == 3); hotplug_busy = 0;
+    probe_fails = true; ticks(20); assert(!off() && irqs == 3); probe_fails = false;
+    ticks(4); assert(kms_idle_get(&dev, true) == 0); kms_idle_put(&dev); ticks(4); assert(!off()); /* starts over */
+    trylock_fails = 1; ticks(20); assert(!off()); trylock_fails = 0;
+    go_off();
+
+    /* A short use of the GPU by others does not bring the session back, a longer one does; the firmware's event at once. */
+    others = 1; gsp_up = true; ticks(1); others = 0; gsp_up = false; ticks(1);
+    others = 1; gsp_up = true; ticks(1); assert(off());
+    ticks(1); assert(!off() && wakes == 1);
+    others = 0;
+    go_off();
+    acpi_change = monitor = true; hotplugs = 0;
+    ticks(1); assert(!off() && wakes == 1 && hotplugs == 0x100);
+    monitor = false; dev.idle_monitor = false;
+    go_off();
+
+    /* The wake fails: the caller hears it, the exporter's references are given back, the device stays released, and the
+     * work does not try again at once. */
+    errors = 0;
+    open_rc = -EIO;
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == -EIO && kms_drm_commit_head(&dev, &on) == -EIO);
+    assert(!kms_drm_alloc_memory(&dev, 4096, 0, 0, 0) && off());
+    assert(kms_drm_export_dmabuf_sgt_fd(&dev, NULL, 0, 0, NULL, NULL, NULL) == -EIO && released_refs == 1 && errors == 4);
+    acpi_change = true;
+    others = 1;
+    ticks(1); assert(errors == 5);
+    ticks(50); assert(errors == 5 && off());
+    ticks(20); assert(errors == 6 && off());
+    others = open_rc = 0; dev.idle_ticks = 0;
+    windows = 1; /* a session that is not complete is none */
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == -EIO && off() && !live_channels && !dma_live && !irqs);
+    windows = 2;
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0 && !off());
+    go_off();
+
+    /* A GPU that is being removed is not opened again. */
+    dev.removing = true;
+    acpi_change = true;
+    ticks(1);
+    assert(kms_drm_commit_head(&dev, &on) == -ENODEV && off() && !wakes);
+    dev.removing = false; dev.idle_ticks = 0;
+
+    /* Without runtime D3 the work ends by itself, and nothing is given back. */
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0);
+    armed = false;
+    dev.idle_ticks = 0;
+    ticks(4);
+    int q = queued;
+    kms_idle_work_fn(&dev.idle_work.work);
+    assert(queued == q && !off());
     return 0;
 }
 """
@@ -646,10 +846,10 @@ class ModesetSessionResume(unittest.TestCase):
                            input=program, text=True, check=True)
             subprocess.run([probe], check=True, timeout=15)
 
-    def test_session_goes_down_and_comes_back_around_a_sleep(self):
+    def session_program(self, mock, extra, main):
         # extract_function() ends at the first brace in column 0, and a macro inside a function has one
         source = MODESET_SOURCE.read_text().replace("\n} while (0)", "\n\t} while (0)")
-        defines = re.findall(r"^#define (?:NV_KMS_H_|NV01_EVENT_|NV2080_|NVDISP_|NV_UDISP_|NV0073_CMD_)\w+[ \t]+[^\n]*[^\\\n]$", source, re.M)
+        defines = re.findall(r"^#define (?:NV_KMS_H_|NV01_EVENT_|NV2080_|NVDISP_|NV_UDISP_|NV0073_CMD_|KMS_IDLE_)\w+[ \t]+[^\n]*[^\\\n]$", source, re.M)
         structs = [re.search(r"^struct %s \{.*?^\}[^;]*;" % name, source, re.M | re.S).group() for name in (
             "nv0073_get_num_heads_params", "nv_rs_kms_event_alloc_params", "nvdisp_dma_ch_alloc_params", "nvdisp_pio_ch_alloc_params")]
         header, rm_side = HEADER.split("/* what happened, in order */")
@@ -657,12 +857,30 @@ class ModesetSessionResume(unittest.TestCase):
             "bool kms_rm_free_done", "void kms_rm_free", "u32 kms_register_sysmem_ctxdma", "bool kms_alloc_bind_ctxdma", "bool kms_core_session_complete", "void kms_register_irqs", "void kms_unregister_irqs",
             "void kms_stop_fe_pbclient", "u32 kms_set_hotplug_notification", "void kms_register_hotplug_event", "void kms_free_display_channels",
             "struct nv_rs_kms_device *kms_get_rm_device", "u32 kms_dp_sink_bump_obs_locked", "void kms_forget_connectors",
-            "void kms_init_rm_display_session", "void kms_end_session_locked", "void kms_reprobe_connectors",
-            "void kms_suspend_session",
+            "void kms_init_rm_display_session", "void kms_end_session_locked", "u32 kms_reprobe_connectors",
+            "void kms_suspend_session", "void kms_free_session_buffers_locked", "bool kms_renew_session_locked",
             "void kms_resume_session", "void nv_rs_ms_cb_suspend", "void nv_rs_ms_cb_resume", "int kms_prepare_scanout",
-            "int kms_validate_mode", "int kms_commit_head")]
+            "int kms_validate_mode", "int kms_commit_head", *extra)]
         funcs.append(extract_function(source, "bool nv_rs_kms_head_lit("))
-        self.build_and_run("\n".join([*defines, header, *structs, rm_side, *funcs, MAIN]))
+        marker = "#define IDLE_TEST 1\n" if mock else ""
+        return "\n".join([marker, *defines, header, *structs, rm_side, mock.replace(marker, ""), *funcs, main])
+
+    def test_session_goes_down_and_comes_back_around_a_sleep(self):
+        self.build_and_run(self.session_program("", (), MAIN))
+
+    def test_an_idle_gpu_is_given_back_and_taken_again(self):
+        self.build_and_run(self.session_program(IDLE_MOCK, (
+            "void kms_idle_arm", "bool kms_idle_unused", "void kms_idle_drop_client_locked", "void kms_idle_release",
+            "int kms_idle_return", "void kms_idle_work_fn", "int kms_idle_get", "void kms_idle_put",
+            "int kms_drm_query_connectors", "struct nv_rs_kms_memory *kms_drm_alloc_memory", "int kms_drm_export_dmabuf_sgt_fd",
+            "int kms_drm_commit_head", "int kms_drm_validate_mode"), IDLE_MAIN))
+
+    def test_the_last_close_stops_the_idle_work_before_it_takes_the_session_down(self):
+        put = extract_function(MODESET_SOURCE.read_text(), "static void kms_put_device_locked(")
+        stop = put.index("cancel_delayed_work_sync(&dev->idle_work);")
+        self.assertLess(put.index("list_del"), stop) # nobody finds the device and arms it again
+        self.assertLess(stop, put.index("kms_unregister_irqs(dev);"))
+        self.assertLess(stop, put.index("dev->rm_open"))
 
     def test_the_console_gets_a_new_bar1_window(self):
         source = MODESET_SOURCE.read_text()

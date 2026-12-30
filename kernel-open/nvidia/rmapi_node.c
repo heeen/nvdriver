@@ -1072,6 +1072,8 @@ struct nv_rs_rmapi_gpu_node {
     atomic_t gcx_support;
     /* Probe armed RTD3 runtime suspend for the GPU (nv_rs_rmapi_set_rtd3_enabled). */
     atomic_t rtd3_enabled;
+    /* The firmware reported a display change that the display module has not looked at. */
+    atomic_t display_change;
     atomic_t idle_pstate_mode;
     atomic64_t idle_pstate_transitions;
     atomic64_t idle_pstate_total_secs;
@@ -17149,6 +17151,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         atomic_set(&node->rtd3_enabled, 0);
+        atomic_set(&node->display_change, 0);
         /* GP100/GP104/GP106/GP107 use a dedicated BAR1 root in the opt-in legacy runtime. */
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134 ||
@@ -17363,6 +17366,40 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled)
         atomic_set(&node->rtd3_enabled, enabled ? 1 : 0);
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
+
+/* ACPI_VIDEO_NOTIFY_PROBE on the GPU's ACPI device. */
+void nv_rs_rmapi_note_display_change(u32 gpu_id)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node)
+        atomic_set(&node->display_change, 1);
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+}
+
+/* How many runtime PM references keep the GPU on, every kernel open being one, or -ENODEV when it has no runtime D3
+ * armed. `display_change` takes the mark of nv_rs_rmapi_note_display_change(). Does not wake the GPU. */
+int nv_rs_modeset_power_users(u32 gpu_id, bool *display_change)
+{
+    int users = -ENODEV;
+#ifdef CONFIG_PM
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node && node->dev && atomic_read(&node->rtd3_enabled)) {
+        users = atomic_read(&node->dev->power.usage_count);
+        *display_change = atomic_xchg(&node->display_change, 0) != 0;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+#endif
+    return users;
+}
+EXPORT_SYMBOL(nv_rs_modeset_power_users);
 
 static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(struct pci_dev *port)
 {

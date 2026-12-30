@@ -33,6 +33,7 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define pr_info(...) ((void)0)
 #define ktime_get_boottime_ns() 0ULL
 #define GFP_KERNEL 0
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define kzalloc(n, flags) calloc(1, (n))
 #define kfree free
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
@@ -70,6 +71,7 @@ struct nv_rs_kms_device {
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
     atomic_t dp_unplug_seq[32];
+    bool idle_monitor;
     struct mutex conn_probe_lock, dp_aux_lock[32];
 };
 struct nv0073_specific_get_edid_v2_params { u32 display_id, buffer_size; u8 edid_buffer[2048]; };

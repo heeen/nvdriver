@@ -328,6 +328,7 @@ int nv_rs_ga10x_set_power_source(u32 gpu_id, u32 on_battery, u32 *out_aux_state,
 int nv_rs_ga10x_set_aux_power_state(u32 gpu_id, u32 aux_state, u32 *out_aux_state, bool *out_has_aux);
 void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediate, bool force_rollback);
 void nv_rs_ga10x_nvpcf_event(void);
+void nv_rs_rmapi_note_display_change(u32 gpu_id);
 
 /* ---------------- Global mock state ---------------- */
 
@@ -757,6 +758,12 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
 }
 
 static int mock_nvpcf_event_calls = 0;
+static int mock_display_changes;
+void nv_rs_rmapi_note_display_change(u32 gpu_id)
+{
+    assert(gpu_id == 0x00000100u);
+    mock_display_changes++;
+}
 void nv_rs_ga10x_nvpcf_event(void)
 {
     assert(mock_rmapi_lock_depth == 1);
@@ -939,6 +946,9 @@ static void test_register_psr_sync_and_dnotifier(void)
     /* D-notifier 0xD3 -> aux=2 delivered to nv_rs_ga10x_set_aux_power_state + post callback. */
     mock_mod_delayed_calls = 0;
     mock_dev_notify_fn(&mock_gpu_dev_tok, 0xd0u, mock_dev_notify_ctx); /* out of range -> ignored */
+    assert(mock_display_changes == 0);
+    mock_dev_notify_fn(&mock_gpu_dev_tok, 0x81u, mock_dev_notify_ctx); /* ACPI_VIDEO_NOTIFY_PROBE */
+    assert(mock_display_changes == 1);
     assert(mock_mod_delayed_calls == 0);
     mock_dev_notify_fn(&mock_gpu_dev_tok, 0xd3u, mock_dev_notify_ctx);
     assert(mock_mod_delayed_calls == 1 && mock_last_delayed_work != NULL);

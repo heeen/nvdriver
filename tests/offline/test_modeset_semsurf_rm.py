@@ -113,7 +113,9 @@ enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_S
 static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
 { (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
 
-struct nv_rs_kms_device { int dummy; };
+typedef struct { int v; } atomic_t;
+static void atomic_dec(atomic_t *a) { a->v--; }
+struct nv_rs_kms_device { atomic_t semsurf_dups; };
 struct nv_rs_rm_kernel_cb_ex {
     void (*func)(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
     void *arg;
