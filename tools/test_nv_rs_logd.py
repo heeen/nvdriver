@@ -423,6 +423,33 @@ class Drain(unittest.TestCase):
         with open(gpu.segs.path) as f:
             self.assertEqual(sorted(r[0] for r in parsed(f)[0]), ["LOGINIT", "LOGRM"])
 
+    def test_a_restart_after_a_held_poll_keeps_the_note(self):
+        ring, _ = self.rings()
+        for first in (True, False):  # nothing of the ring was logged before, or something was
+            with self.subTest(first=first):
+                if not first:
+                    self.gpu().collect()
+                lo = ring.put
+                ring.record(0x1000, [])
+                ring.record(0x1000, [])
+                ring.poison(lo + 2, ring.put)
+                write_stream(self.path, [ring])
+                gpu = self.gpu()
+                gpu.collect()
+                self.assertEqual(d.load_state(gpu.state_path)[d.LATE], ["LOGINIT"])
+                gpu.close()
+                ring.record(0x1000, [])  # the tail is readable again before the new daemon's first poll
+                write_stream(self.path, [ring])
+                gpu = self.gpu()
+                with unittest.mock.patch.object(gpu.segs, "write", side_effect=OSError(errno.ENOSPC, "full")):
+                    gpu.collect()  # a poll that cannot be written keeps it too
+                recs, notes = parsed(gpu.poll())
+                self.assertEqual([ts for _, ts, _, _ in recs][-1], ring.ts)
+                self.assertEqual(sum(n.endswith(d.HELD_NOTE) for n in notes), 1, notes)
+                gpu.save_state()
+                self.assertNotIn(d.LATE, d.load_state(gpu.state_path))
+                gpu.close()
+
     def test_first_held_loss_survives_restart(self):
         ring, _ = self.rings()
         ring.record(0x1000, [])
@@ -936,7 +963,8 @@ class RotationBudget(unittest.TestCase):
             path, link = os.path.join(root, "state.json"), os.path.join(root, "link")
             os.symlink(path, link)
             for text, good in (('{"LOGRM": [7, 9, 0]}', True), ("[1, 2]", False), ('{"LOGRM": 7}', False),
-                               ('{"LOGRM": [7, 9]}', False), ('{"LOGRM": [7, -1, 0]}', False), ('{"LOGRM": ["7", 9, 0]}', False)):
+                               ('{"LOGRM": [7, 9]}', False), ('{"LOGRM": [7, -1, 0]}', False), ('{"LOGRM": ["7", 9, 0]}', False),
+                               ('{"held": [7]}', False), ('{"held": "LOGRM"}', False)):
                 with open(path, "w") as f:
                     f.write(text)
                 if good:

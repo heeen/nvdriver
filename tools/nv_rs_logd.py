@@ -76,6 +76,7 @@ LOOKBACK = g.MAX_ARGS + 4
 
 
 # nv_rs_timeline.py reads it: the ring's records of this poll may be older than other rings' records logged before
+LATE = "held"  # its key in the state file, beside the ring names
 HELD_NOTE = "# held back by one poll: its newest record was not readable"
 
 
@@ -236,11 +237,14 @@ def lock_root(root):
 
 
 def load_state(path):
-    """{ring: [put, timestamp before it, qwords lost until then]} as saved by an earlier run."""
+    """{ring: [put, timestamp before it, qwords lost until then]} as saved by an earlier run, and under LATE the names
+    of the rings it held back."""
     with os.fdopen(open_regular(path, os.O_RDONLY)) as f:
         state = json.load(f)
     if not isinstance(state, dict) or not all(
-            isinstance(v, list) and len(v) in (3, 5) and all(type(n) is int and 0 <= n < 1 << 64 for n in v) for v in state.values()):
+            isinstance(v, list) and (all(type(n) is str for n in v) if k == LATE else
+                                     len(v) in (3, 5) and all(type(n) is int and 0 <= n < 1 << 64 for n in v))
+            for k, v in state.items()):
         raise ValueError("not a saved state")
     return state
 
@@ -440,6 +444,8 @@ class Gpu:
         except (OSError, ValueError) as e:
             log(f"{self.state_path}: unreadable ({e!r}), starting from each ring's oldest record")
             self.saved = {}
+        # rings that were held back and not logged since, for HELD_NOTE; kept in the state file for the next daemon
+        self.late = self.saved_late = frozenset(self.saved.pop(LATE, ()))
         self.fd = None
         self.cursors, self.state = {}, {}
         self.held = {}  # ring whose newest record the last poll could not decode: its state then
@@ -566,13 +572,16 @@ class Gpu:
                 continue
             if cur.tail_lost and name not in self.held:
                 self.held[name] = done
+                self.late |= {name}
                 if seen:  # the loss is reported: a daemon started before the retry must not report it again
                     self.state[name] = [*self.last(name)[:2], lost]
                 elif lost:
                     self.state[name] = [0, 0, lost, put, done[1]]
                 continue  # no record of it was logged or saved, so the next poll reads the same qwords again
-            if self.held.pop(name, None) and batch:
+            self.held.pop(name, None)
+            if name in self.late and batch:
                 notes.append(f"{name} {HELD_NOTE}")
+            self.late -= {name}
             self.state[name] = done
             if skipped:
                 notes.append(f"{name} # {skipped} qwords overwritten in the host mirror before this daemon read them")
@@ -602,19 +611,19 @@ class Gpu:
 
     def collect(self):
         """One poll into the log. What cannot be written is read again by the next poll."""
-        state, held = dict(self.state), dict(self.held)
+        state, held, late = dict(self.state), dict(self.held), self.late
         written = False
         try:
             written = self.append(self.poll())
         finally:  # a read that fails in a later ring has moved the earlier ones on already
             if not written:
-                self.state, self.held = state, held
+                self.state, self.held, self.late = state, held, late
         if written:
             self.save_state()
 
     def save_state(self):
         """A failure is logged and tried again at the next poll: the other GPUs' rings must not wait for it."""
-        if not self.state:
+        if not self.state and self.late == self.saved_late:
             return
         tmp = self.state_path + ".tmp"
         try:
@@ -623,7 +632,7 @@ class Gpu:
             except FileNotFoundError:
                 pass
             with open_private(tmp, "w") as f:
-                json.dump({**self.saved, **self.state}, f)
+                json.dump({**self.saved, **self.state, **({LATE: sorted(self.late)} if self.late else {})}, f)
             os.replace(tmp, self.state_path)
             os.chmod(self.state_path, FILE_MODE)
         except OSError as e:
@@ -633,7 +642,7 @@ class Gpu:
             return
         self.unsaved = None
         self.saved.update(self.state)
-        self.state = {}
+        self.state, self.saved_late = {}, self.late
 
 
 class TraceRecorder:
