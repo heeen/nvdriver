@@ -3363,8 +3363,8 @@ pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
 }
 
 /// BAR0 offset of the status of channel slot `c`, and what tells its busy bit.
-/// shortcut: Turing and GA10x only. Nobody has measured the bit on another family yet: there it is `None`, so every
-/// program counts as in use and its memory stays.
+/// shortcut, stock divergence SD-5129: Turing and GA10x only. Nobody has measured the bit on another family yet: there
+/// it is `None`, so every program counts as in use and its memory stays.
 fn channel_status(g: &Ga10xGpu, c: usize) -> Option<(u32, fn(u32) -> bool)> {
     use nv_rs_core::gpu::channel_idle::{ccsr_busy, chram_busy};
     let chid = g.objs.chan[c].chid;
