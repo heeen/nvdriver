@@ -15,7 +15,7 @@
 
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
-extern ssize_t nv_rs_ga10x_gsp_log_read(u32 gpu_id, u64 off, u8 *dst, size_t len);
+extern ssize_t nv_rs_ga10x_gsp_log_read(u32 gpu_id, u64 off, u8 *dst, size_t len, u32 *layout);
 
 #define NV_RS_GSP_LOG_CHUNK (64u * 1024u)
 
@@ -23,10 +23,35 @@ static DEFINE_MUTEX(nv_rs_gsp_log_lock);
 static struct dentry *nv_rs_gsp_log_root;
 static unsigned int nv_rs_gsp_log_users;
 
+struct nv_rs_log_reader {
+	struct mutex lock;
+	u32 gpu_id;
+	u32 layout;
+};
+
+static int nv_rs_log_open(struct inode *inode, struct file *file)
+{
+	struct nv_rs_log_reader *reader = kzalloc(sizeof(*reader), GFP_KERNEL);
+
+	if (!reader)
+		return -ENOMEM;
+	mutex_init(&reader->lock);
+	reader->gpu_id = (u32)(uintptr_t)inode->i_private;
+	file->private_data = reader;
+	return 0;
+}
+
+static int nv_rs_log_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
+}
+
 static ssize_t nv_rs_gsp_log_file_read(struct file *file, char __user *ubuf, size_t count,
 				       loff_t *ppos)
 {
-	u32 gpu_id = (u32)(uintptr_t)file->private_data;
+	struct nv_rs_log_reader *reader = file->private_data;
+	u32 layout;
 	size_t n = min_t(size_t, count, NV_RS_GSP_LOG_CHUNK);
 	ssize_t got;
 	u8 *buf;
@@ -38,22 +63,28 @@ static ssize_t nv_rs_gsp_log_file_read(struct file *file, char __user *ubuf, siz
 	buf = kvmalloc(n, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
+	mutex_lock(&reader->lock);
+	layout = reader->layout;
 	nv_rs_rmapi_node_lock();
-	got = nv_rs_ga10x_gsp_log_read(gpu_id, (u64)*ppos, buf, n);
+	got = nv_rs_ga10x_gsp_log_read(reader->gpu_id, (u64)*ppos, buf, n, &layout);
 	nv_rs_rmapi_node_unlock();
 	if (got > 0) {
 		if (copy_to_user(ubuf, buf, got))
 			got = -EFAULT;
-		else
+		else {
+			reader->layout = layout;
 			*ppos += got;
+		}
 	}
+	mutex_unlock(&reader->lock);
 	kvfree(buf);
 	return got;
 }
 
 static const struct file_operations nv_rs_gsp_log_fops = {
 	.owner = THIS_MODULE,
-	.open = simple_open,
+	.open = nv_rs_log_open,
+	.release = nv_rs_log_release,
 	.read = nv_rs_gsp_log_file_read,
 	.llseek = default_llseek,
 };

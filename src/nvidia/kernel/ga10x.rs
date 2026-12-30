@@ -7668,24 +7668,29 @@ pub(crate) fn hwmon_poll(
     0
 }
 
-/// Copies part of GPU `gpu_id`'s GSP log stream ([`Ga10xGsp::log_read`]) into `dst[..len]`.
+/// Copies part of GPU `gpu_id`'s GSP log stream (`Ga10xGsp::log_read_layout`) into `dst[..len]`.
 /// After GSP-RM teardown the live GPU is unpublished; the host mirrors retained from that session are served
 /// until the GPU is removed or a new boot is attempted.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
-pub(crate) fn gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize) -> isize {
-    if dst.is_null() {
+pub(crate) fn gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize, layout: *mut u32) -> isize {
+    if dst.is_null() || layout.is_null() {
         return EINVAL as isize;
     }
     // SAFETY: `dst` is non-null and the caller (`gsp_log_adapter.c`) allocated `len` writable bytes.
     let dst = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-    if let Some(g) = get(gpu_id).filter(|g| !g.gsp.is_null()) {
+    let mut current = 0;
+    let n = if let Some(g) = get(gpu_id).filter(|g| !g.gsp.is_null()) {
         // SAFETY: `g.gsp` is this published GPU's live `Ga10xGsp`; the caller holds the RM API node lock.
-        return unsafe { (*g.gsp).log_read(off, dst) as isize };
-    }
-    match ga10x_gsp::retained_log_read(gpu_id, off, dst) {
-        Some(n) => n as isize,
-        None => -19, // -ENODEV
-    }
+        unsafe { (*g.gsp).log_read_layout(off, dst, &mut current) }
+    } else {
+        let Some(n) = ga10x_gsp::retained_log_read(gpu_id, off, dst, &mut current) else {
+            return -19; // -ENODEV
+        };
+        n
+    };
+    // SAFETY: the adapter passes a separate writable per-file layout under its mutex.
+    let layout = unsafe { &mut *layout };
+    ga10x_gsp::check_log_layout(off, layout, current, n)
 }
 
 #[inline(never)]

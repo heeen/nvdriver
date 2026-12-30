@@ -63,7 +63,7 @@ def parsed(lines):
         if cols[2] == "-":
             notes.append(line)
             continue
-        args = [int(x, 16) for x in cols[6:]]
+        args = [int(x, 16) for x in cols[6:] if x != "?"]
         recs.append((cols[3], int(cols[2]), int(cols[5], 16), args))
     return recs, notes
 
