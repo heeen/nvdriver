@@ -24,16 +24,16 @@ count as mismatches. Every other field (sizes, flags, constants) should match; a
 there is marked `DIFF` and counted in the summary.
 
 A capture may hold several boot attempts (a log across reloads). nvidia_rs starts each with a
-BOOT.start_ns record, Booter and FMC boots alike, and a capture with such records is split there
-only. Without them (stock, older captures) attempts are inferred: each printer emits an attempt's
+BOOT.start_ns record, Booter and FMC boots alike. Where such a record is missing (stock, older
+captures, a lost line) the start of an attempt is inferred: each printer emits an attempt's
 pre-Booter records up to BOOTERLOAD.t0_ns, then only BOOTERLOAD_RESULT.*, MSGQ.* and INITDONE.*,
 so any other record after BOOTERLOAD.t0_ns starts a new attempt, and so does a record the
 attempt already has (an interrupted boot followed by another, or a second FMC boot that prints
 INITDONE.* alone), except the once-a-second INITDONE.wait_* ones, and one that goes back in the
 printers' order (WPRMETA, GSPARGS, LIBOSARGS, BOOTERLOAD.*). A retry whose lost first records are
 just those the attempt before it had cannot be told from that attempt. The report says when
-attempts were inferred. Only the last attempt of each capture is compared, and the report says how many
-there were. The records carry no device: capture one GPU (an interleaved multi-GPU log cannot be
+the start of the compared attempt was inferred. Only the last attempt of each capture is compared,
+and the report says how many there were. The records carry no device: capture one GPU (an interleaved multi-GPU log cannot be
 told apart).
 
 Usage:
@@ -173,7 +173,7 @@ class Dump:
         self.blobs = {}    # tag -> {byte index: value}
         self.scalars = {}  # tag -> int
         self.attempts = attempts  # boot attempts in the capture (this is the last)
-        self.inferred = inferred  # no BOOT.start_ns records: attempts inferred from the record order
+        self.inferred = inferred  # this attempt has no BOOT.start_ns record: its start was inferred
 
     def has(self, tag):
         return tag in self.blobs or tag in self.scalars
@@ -188,9 +188,9 @@ class Dump:
 
 # the record nvidia_rs starts each boot attempt with
 ATTEMPT_START = "BOOT.start_ns"
-# Without it: the last pre-Booter record of an attempt, the tags that may follow it in the same attempt (a stock patch
-# that prints the queue headers from the GspStatusQueueInit wait loop prints MSGQ.* after the Booter), and the ones
-# printed repeatedly within one attempt.
+# Where it is missing: the last pre-Booter record of an attempt, the tags that may follow it in the same attempt (a
+# stock patch that prints the queue headers from the GspStatusQueueInit wait loop prints MSGQ.* after the Booter), and
+# the ones printed repeatedly within one attempt.
 ATTEMPT_PRE_BOOTER_END = "BOOTERLOAD.t0_ns"
 ATTEMPT_TAIL_TAGS = ("BOOTERLOAD_RESULT.", "MSGQ.", "INITDONE.")
 ATTEMPT_REPEATED_TAGS = ("INITDONE.wait_",)
@@ -209,8 +209,7 @@ def parse_dump(lines, prefix):
     """Reassemble the blobs and scalars printed with `prefix` in `lines`, of the last boot attempt."""
     pattern = re.compile(re.escape(prefix) + r"\s+(\S+)(.*)$")
     records = [(m.group(1), m.group(2).strip()) for m in map(pattern.search, lines) if m]
-    explicit = any(tag == ATTEMPT_START for tag, _ in records)
-    dump = Dump(attempts=0, inferred=not explicit)
+    dump = Dump(attempts=0)
     pre_booter_done = False
     last_blob = None
     last_rank = -1
@@ -222,18 +221,17 @@ def parse_dump(lines, prefix):
             continue
         if tag.startswith("RESUME_BOOTERLOAD_RESULT."):
             continue
-        rank = next((i for i, first in enumerate(ATTEMPT_ORDER) if tag.startswith(first)), last_rank)
-        if explicit:
-            new = tag == ATTEMPT_START
-        else:
-            at = _number(b.group(1)) if b else 0
-            # the lines of a blob come together, so a blob that goes on after another record belongs to a retry
-            goes_on = b and tag != last_blob and not tag.startswith(ATTEMPT_TAIL_TAGS)
-            repeated = (dump.has(tag) and (at == 0 or goes_on or at in dump.blobs.get(tag, ()))
-                        and not tag.startswith(ATTEMPT_REPEATED_TAGS))
-            new = repeated or rank < last_rank or (pre_booter_done and not tag.startswith(ATTEMPT_TAIL_TAGS))
+        started = tag == ATTEMPT_START
+        rank = -1 if started else next((i for i, first in enumerate(ATTEMPT_ORDER) if tag.startswith(first)), last_rank)
+        at = _number(b.group(1)) if b else 0
+        # the lines of a blob come together, so a blob that goes on after another record belongs to a retry
+        goes_on = b and tag != last_blob and not tag.startswith(ATTEMPT_TAIL_TAGS)
+        repeated = (dump.has(tag) and (at == 0 or goes_on or at in dump.blobs.get(tag, ()))
+                    and not tag.startswith(ATTEMPT_REPEATED_TAGS))
+        new = (started or repeated or rank < last_rank
+               or (pre_booter_done and not tag.startswith(ATTEMPT_TAIL_TAGS)))
         if new or dump.attempts == 0:
-            dump = Dump(attempts=dump.attempts + 1, inferred=not explicit)
+            dump = Dump(attempts=dump.attempts + 1, inferred=not started)
             pre_booter_done = False
         last_blob = tag if b else None
         last_rank = rank
@@ -415,9 +413,10 @@ def build_report(stock, ours, show_scalars=False, release=DEFAULT_RELEASE):
     out, total = [], Tally()
     facts = load_facts(release)
     for who, d in (("stock", stock), ("ours", ours)):
-        if d.attempts > 1:
-            out.append("%s: %d boot attempts in the capture, the last one compared%s" % (
-                who, d.attempts, " (inferred: no BOOT.start_ns records)" if d.inferred else ""))
+        if d.attempts > 1 or d.inferred:
+            out.append("%s: %d boot attempt%s in the capture, the last one compared%s" % (
+                who, d.attempts, "s" if d.attempts > 1 else "",
+                " (inferred: it has no BOOT.start_ns record)" if d.inferred else ""))
     fields, size = wprmeta_table(facts)
     total.add(section_fixed(out, "GspFwWprMeta", "WPRMETA", fields, size, stock, ours))
     out.append("")
