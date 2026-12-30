@@ -275,6 +275,7 @@ struct nv_rs_kms_device {
     u32 dp_sink_gen[32];
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
+    bool idle_monitor;
     atomic_t dp_unplug_seq[32];
     struct mutex conn_probe_lock;
     struct mutex commit_lock;

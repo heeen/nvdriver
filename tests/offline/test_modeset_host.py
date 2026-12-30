@@ -396,6 +396,10 @@ MOCK_HEADERS: dict[str, str] = {
         extern struct workqueue_struct *system_freezable_wq;
         #define INIT_WORK(w, f) do { (w)->func = (f); } while (0)
         #define INIT_DELAYED_WORK(dw, f) do { (dw)->work.func = (f); } while (0)
+        #define INIT_DEFERRABLE_WORK(dw, f) INIT_DELAYED_WORK(dw, f)
+        static inline unsigned int work_busy(struct work_struct *work) { (void)work; return 0; }
+        #define NOTIFY_DONE 0
+        struct notifier_block { int (*notifier_call)(struct notifier_block *nb, unsigned long event, void *data); };
         #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f) }
         #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f) } }
         static inline signed long schedule_timeout_uninterruptible(signed long timeout) {
@@ -876,6 +880,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/mm.h": '#include "mock_modeset_state.h"\n',
     "linux/module.h": '#include "mock_modeset_state.h"\n',
     "linux/mutex.h": '#include "mock_modeset_state.h"\n',
+    "linux/notifier.h": '#include "mock_modeset_state.h"\n',
     "linux/pci.h": '#include "mock_modeset_state.h"\n',
     "linux/pm_runtime.h": '#include "mock_modeset_state.h"\n',
     "linux/poll.h": '#include "mock_modeset_state.h"\n',
@@ -905,7 +910,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     struct mock_modeset_state M;
     struct bus_type pci_bus_type = { .name = "pci" };
     static struct workqueue_struct g_kms_wq = { 1 };
-    struct workqueue_struct *system_freezable_wq = &g_kms_wq;
+    static struct workqueue_struct g_freezable_wq;
+    struct workqueue_struct *system_freezable_wq = &g_freezable_wq;
     static struct work_struct *g_pending_works[32];
     static int g_pending_work_count = 0;
     static struct delayed_work *g_pending_dworks[16];
@@ -1142,7 +1148,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         dwork->work.func(&dwork->work);
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
-        (void)wq; (void)delay;
+        (void)delay;
+        if (wq == system_freezable_wq) /* the idle check of a device, which these tests do not run */
+            return true;
         bool was_pending = pending_dwork_add(dwork);
         M.last_delayed_work = dwork;
         return !was_pending;
@@ -1368,6 +1376,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return M.gpu_count;
     }
+    /* No runtime D3: the idle release is never armed here. */
+    int nv_rs_modeset_power_users(u32 gpu_id) { (void)gpu_id; return -ENODEV; }
+    int nv_rs_display_change_register(struct notifier_block *nb) { (void)nb; return 0; }
+    int nv_rs_display_change_unregister(struct notifier_block *nb) { (void)nb; return 0; }
     int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp) {
         (void)sp;
         M.open_gpu_calls++;

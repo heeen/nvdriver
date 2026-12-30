@@ -3052,7 +3052,8 @@ Existing entries keep their original numbers.
   self-refresh or saved to system memory (`nv-reg.h:640-654`).
 - **nvdriver**: `rtd3_enable=1` (default 0) allows runtime PM at probe, with an autosuspend delay of `rtd3_delay_ms`
   (default 500). Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only
-  without a client (the display module gives its open back while nothing is shown, SD-9998), as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
+  without a client (the display module gives its open back while nothing is shown, SD-9998), as stock's mode 1, and
+  `power` reports `Enabled (coarse-grained)` as stock does for that mode
   (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
   D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
   the suspend needs. `NVreg_DynamicPowerManagement` has no effect.

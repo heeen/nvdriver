@@ -1042,7 +1042,7 @@ fn a_close_frees_the_surfaces_that_a_gpu_teardown_left() {
     assert!(classes.add_semsurf_waiter(waiter).is_ok());
 
     // client 2 is pinned: its entry keeps the surface, with the one reference it has
-    classes.remove_gpu_except(GPU, |client| client == 2);
+    classes.remove_gpu_except(GPU, |entry| entry.client == 2);
     node.close_full(&mut os, &mut NoEngine, 99);
     let refs = |node: &crate::rmapi::node::ControlNode<0, 0>| {
         node.classes.find_semsurf(rec.id).map(|s| s.refcount)

@@ -840,7 +840,9 @@ MOCK_HEADERS: dict[str, str] = {
         struct drm_connector_state {
             struct drm_connector *connector;
             struct drm_crtc *crtc;
+            int link_status;
         };
+        #define DRM_LINK_STATUS_BAD 1
         struct drm_connector_funcs {
             enum drm_connector_status (*detect)(struct drm_connector *, bool);
             int (*fill_modes)(struct drm_connector *, u32, u32);
@@ -855,6 +857,7 @@ MOCK_HEADERS: dict[str, str] = {
         };
         struct drm_connector {
             struct drm_mode_object base;
+            const char *name;
             struct drm_device *dev;
             const struct drm_connector_funcs *funcs;
             const struct drm_connector_helper_funcs *helper_private;
@@ -916,6 +919,7 @@ MOCK_HEADERS: dict[str, str] = {
             struct list_head plane_list;
             struct list_head crtc_list;
             struct list_head connector_list;
+            struct drm_atomic_state *suspend_state;
         };
 
         struct drm_client_dev {
@@ -1344,6 +1348,11 @@ MOCK_HEADERS: dict[str, str] = {
 
         void drm_mode_config_init(struct drm_device *dev);
         void drm_mode_config_cleanup(struct drm_device *dev);
+        int drm_mode_config_helper_suspend(struct drm_device *dev);
+        int drm_mode_config_helper_resume(struct drm_device *dev);
+        void drm_atomic_state_put(struct drm_atomic_state *state);
+        static inline void drm_modeset_lock_all(struct drm_device *dev) { (void)dev; }
+        static inline void drm_modeset_unlock_all(struct drm_device *dev) { (void)dev; }
         void drm_mode_config_reset(struct drm_device *dev);
         int drm_universal_plane_init(struct drm_device *dev, struct drm_plane *plane, u32 possible_crtcs,
                                      const struct drm_plane_funcs *funcs, const u32 *formats,
@@ -2528,6 +2537,20 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void drm_kms_helper_poll_fini(struct drm_device *dev) { (void)dev; }
     void drm_kms_helper_poll_disable(struct drm_device *dev) { (void)dev; M.poll_disable_calls++; }
     void drm_kms_helper_poll_enable(struct drm_device *dev) { (void)dev; M.poll_enable_calls++; }
+    static int g_suspend_state;
+    int drm_mode_config_helper_suspend(struct drm_device *dev) {
+        drm_kms_helper_poll_disable(dev);
+        dev->mode_config.suspend_state = (struct drm_atomic_state *)&g_suspend_state;
+        return 0;
+    }
+    int drm_mode_config_helper_resume(struct drm_device *dev) {
+        assert(dev->mode_config.suspend_state == (struct drm_atomic_state *)&g_suspend_state);
+        dev->mode_config.suspend_state = NULL;
+        drm_kms_helper_poll_enable(dev);
+        return 0;
+    }
+    void drm_atomic_state_put(struct drm_atomic_state *state) { assert(state == NULL); /* no failed resume here */ }
+    bool nv_rs_kms_head_lit(struct nv_rs_kms_device *dev, u32 head) { (void)dev; (void)head; return true; }
     void drm_kms_helper_hotplug_event(struct drm_device *dev) { (void)dev; M.hotplug_event_calls++; }
     void drm_fbdev_ttm_setup(struct drm_device *dev, unsigned int preferred_bpp) {
         (void)dev; (void)preferred_bpp; M.fbdev_setup_calls++;

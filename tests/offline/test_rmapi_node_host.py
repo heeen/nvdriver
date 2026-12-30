@@ -1193,6 +1193,11 @@ MOCK_HEADERS: dict[str, str] = {
         void spin_unlock(spinlock_t *l);
         void _spin_lock_irqsave(spinlock_t *l, unsigned long *f);
         void _spin_unlock_irqrestore(spinlock_t *l, unsigned long f);
+        struct notifier_block;
+        #define BLOCKING_NOTIFIER_HEAD(n) int n
+        #define blocking_notifier_chain_register(h, nb) ((void)(h), (void)(nb), 0)
+        #define blocking_notifier_chain_unregister(h, nb) ((void)(h), (void)(nb), 0)
+        #define blocking_notifier_call_chain(h, ev, data) ((void)(h), (void)(ev), (void)(data))
         #define spin_lock_irqsave(l, f) _spin_lock_irqsave((l), &(f))
         #define spin_unlock_irqrestore(l, f) _spin_unlock_irqrestore((l), (f))
         void down_read(struct rw_semaphore *s);
@@ -1444,6 +1449,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/module.h": '#include "mock_rmapi_state.h"\n',
     "linux/mutex.h": '#include "mock_rmapi_state.h"\n',
     "linux/namei.h": '#include "mock_rmapi_state.h"\n',
+    "linux/notifier.h": '#include "mock_rmapi_state.h"\n',
     "linux/pagemap.h": '#include "mock_rmapi_state.h"\n',
     "linux/pci.h": '#include "mock_rmapi_state.h"\n',
     "linux/pid.h": '#include "mock_rmapi_state.h"\n',

@@ -63,12 +63,13 @@ struct work_struct { int w; };
 struct delayed_work { struct work_struct work; };
 struct nv_rs_modeset_dma_buf { void *os_handle; u32 *cpu_va; u64 dma_addr, size; };
 struct nv_rs_kms_dp_sink { u8 state; };
+struct nv_rs_kms_hdmi_sink { u8 probed; };
 struct nv_rs_kms_connector_info { u32 dpy_id; u8 connected; };
 struct nv_rs_kms_memory { u64 size; u8 is_vidmem, no_scanout, block_linear; u32 rm_mem_handle, rm_ctxdma_handle; };
 struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; u32 fb_slot; u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle; void *sysmem_dma_sgt; bool sysmem_rebind; };
 struct nv_rs_kms_head_state { u8 active; u32 dpy_id, flip_seq; int mode; int vblank_irq_slot;
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_audio_active, crc_notifier_ready;
+    bool hw_10bpc, hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_audio_active, crc_notifier_ready;
     bool hw_win_off, hw_win_off_unconfirmed, crc_stop_pending, vblank_irq_armed, lut_pending, ilut_custom, olut_custom, csc_custom;
     u8 lut_slot, lut_used, lut_next; u32 hw_sor; u32 hw_dpy_id, hw_audio_cleanup_mask, crc_notifier_ctxdma; u64 hw_cursor_handle_id;
     struct nv_rs_modeset_dma_buf crc_notifier_buf; };
@@ -77,7 +78,8 @@ struct nv_rs_kms_device { struct list_head link; u32 refcount, gpu_id, h_client,
     struct { u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class, sf_user_class, max_heads;
              u8 display_present; } caps;
     void *disp_bar0, *disp_fe; bool has_physical_connectors, connector_probe_ok; u32 dp_dpy_mask, dp_sink_gen[32];
-    struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_dp_sink dp_sink[32]; struct nv_rs_kms_hdmi_sink hdmi_sink[32];
+    u32 edp_dpy_mask, hdmi_dpy_mask, hdmi_pending_disable_mask, dp_link_down_mask, dsc_teardown_sleep_mask;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_disconnected_mask, dsc_teardown_gen; struct nv_rs_modeset_dma_buf core_pb, notify_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS]; bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 boot_display_mask, ca_boot_dpy, ca_boot_head, ca_boot_sor; int hotplug_irq_slot;
@@ -104,7 +106,7 @@ static void writel(u32 v, void *p) { (void)v; (void)p; }
 #define kms_virtual_set_period(hs) ((void)(hs))
 #define nvdisp_pb_wait_idle(c, p) ((void)(p), (c) != NULL)
 static u32 hotplugs;
-static void kms_hotplug_irq_trampoline(unsigned long d, u32 m) { (void)d; hotplugs |= m; }
+static void kms_hotplug_irq_trampoline(unsigned long d, u32 m, u32 gone) { (void)d; assert(!gone); hotplugs |= m; }
 static void kms_vblank_irq_trampoline(unsigned long d, u32 h) { (void)d; (void)h; }
 
 /* what happened, in order */
@@ -362,7 +364,10 @@ int main(void) {
     /* what was known of the outputs before the sleep */
     dev.connector_probe_ok = true;
     dev.dp_dpy_mask = dev.dsc_disconnected_mask = dev.dsc_teardown_sink_mask = dev.dsc_teardown_fec_mask = 0x100;
-    dev.dp_sink[8].state = 1;
+    dev.dp_sink[8].state = dev.dp_sink[9].state = dev.dp_sink[10].state = 1;
+    dev.dp_link_down_mask = 0x400; /* DPMS put this monitor to sleep: it may not answer the probe */
+    dev.hdmi_sink[11].probed = 1; dev.hdmi_dpy_mask = dev.hdmi_pending_disable_mask = 0x800; dev.edp_dpy_mask = 0x100;
+    dev.heads[1].hw_10bpc = true;
     u32 gen = dev.dp_sink_gen[8] = 7;
     u32 dsc_gen = dev.dsc_teardown_gen;
 
@@ -374,6 +379,9 @@ int main(void) {
     sleep_cycle();
     assert(!strcmp(trace, "ScccccpR") && roots == 1 && dev.dp_sink_gen[8] != gen);
     assert(dev.dsc_teardown_gen != dsc_gen);
+    assert(!dev.dp_sink[9].state && dev.dp_sink[10].state == 1 && dev.dp_link_down_mask == 0x400);
+    assert(!dev.hdmi_sink[11].probed && !dev.hdmi_dpy_mask && !dev.hdmi_pending_disable_mask && !dev.edp_dpy_mask);
+    assert(!dev.heads[1].hw_10bpc);
     assert(lit && dev.heads[0].hw_active && binds == 12 && irqs == 3 && !dev.session_down && !dev.dp_manual_enabled);
     assert(dma_live == 6 && live_channels == 5 && !errors && hotplug_events == 2);
     assert(fe_stops == 1 && luts == (int)NVDISP_LUT_SLOTS && dev.color_ready);
