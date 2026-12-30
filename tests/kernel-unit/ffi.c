@@ -1985,8 +1985,6 @@ void fixture_bar1_read_fails(int rc)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_wc_unmap, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_wc_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar2_map, void *, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar2_unmap, void *)
 // GSP registers of the 615 status queue fixture (`fixture_gsp_regs(true)`): written values read back, unwritten
 // ones read as zero. Off, no register is read and the 580 GSP queue fixture only rings the command doorbell.
 #define NV_RS_TEST_GSP_REGS 256u
@@ -2201,6 +2199,12 @@ int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u6
 /* The BAR2 mapping: 'm' with the offset it starts at, 'u' when it goes. */
 int nv_rs_pci_bar2_wc_map(void *pci, u64 start, u64 bytes) { (void)pci; log_access('m', start, (u32)bytes); return 0; }
 void nv_rs_pci_bar2_wc_unmap(void *pci) { (void)pci; log_access('u', 0, 0); }
+/* The uncached BAR2 mapping the probe reads through: a read or write without it fails as on the adapter (-ENXIO). */
+static u32 bar2_mapped;
+int nv_rs_pci_bar2_map(void *pci, u64 bytes) { (void)pci; (void)bytes; bar2_mapped = 1; return 0; }
+void nv_rs_pci_bar2_unmap(void *pci) { (void)pci; bar2_mapped = 0; }
+int nv_rs_pci_bar2_read32(void *pci, u64 offset, u32 *value) { (void)pci; (void)offset; if (!bar2_mapped) return -6; *value = 0; return 0; }
+int nv_rs_pci_bar2_write32(void *pci, u64 offset, u32 value) { (void)pci; (void)offset; (void)value; return bar2_mapped ? 0 : -6; }
 void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
 static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
 struct nv_rs_pci;

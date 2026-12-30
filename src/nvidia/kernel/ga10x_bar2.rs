@@ -20,8 +20,8 @@ const ENOMEM: i32 = -12;
 
 unsafe extern "C" {
     fn nv_rs_gsp_bar2_window_param() -> u32;
-    fn nv_rs_pci_bar2_wc_map(pci: *mut c_void, start: u64, bytes: u64) -> i32;
-    fn nv_rs_pci_bar2_wc_unmap(pci: *mut c_void);
+    fn nv_rs_pci_bar2_map(pci: *mut c_void, bytes: u64) -> i32;
+    fn nv_rs_pci_bar2_unmap(pci: *mut c_void);
 }
 
 struct Bar2<'a>(&'a mut Ga10xGpu);
@@ -46,18 +46,18 @@ impl gsp_bar2::Io for Bar2<'_> {
             |reg, value| mem.regs.wr(reg, value),
         )
     }
-    fn map_bar2(&mut self, window: u64) -> Result<(), i32> {
-        // the accessors' offsets are relative to the pool's floor, as `Ga10xMem::map_pt_bar2` passes them
-        let start = window - self.0.mem.int_floor;
+    fn map_bar2(&mut self, _window: u64) -> Result<(), i32> {
+        // The probe reads through `bar2_io`, which reaches BAR2 offset 0 through the adapter's uncached BAR2 mapping.
+        // The write-combined window for page tables is a separate mapping (`Ga10xMem::map_pt_bar2`).
         // SAFETY: `pci` is the GPU's live adapter handle; the C side checks the range against the BAR.
-        match unsafe { nv_rs_pci_bar2_wc_map(self.0.pci, start, gsp_bar2::WINDOW_BYTES) } {
+        match unsafe { nv_rs_pci_bar2_map(self.0.pci, gsp_bar2::WINDOW_BYTES) } {
             0 => Ok(()),
             e => Err(e),
         }
     }
     fn unmap_bar2(&mut self) {
         // SAFETY: `pci` is the GPU's live adapter handle; the mapping is the one `map_bar2` made.
-        unsafe { nv_rs_pci_bar2_wc_unmap(self.0.pci) }
+        unsafe { nv_rs_pci_bar2_unmap(self.0.pci) }
     }
     fn read_bar2(&mut self, offset: u32) -> Result<u32, i32> {
         bar2_io::read32(self.0.pci, offset).map_err(|_| EIO)
@@ -540,6 +540,24 @@ mod tests {
                 assert_eq!(kinds, "mu", "no access to a GPU that is gone");
                 // SAFETY: as above.
                 unsafe { fixture_gsp_regs(false) };
+            });
+        });
+    }
+
+    /// The probe reads through the BAR2 mapping `map_bar2` makes, and a read after `unmap_bar2` fails.
+    #[test]
+    fn the_probe_reads_only_through_its_own_mapping() {
+        use nv_rs_core::mmu::gsp_bar2::Io as _;
+        with_test_running_no_send_transport(|gsp| {
+            with_test_control_gpu(0x7777_0048, gsp, || {
+                let g = get(0x7777_0048).expect("test gpu");
+                let mut io = Bar2(g);
+                assert_eq!(io.read_bar2(0x10), Err(EIO), "no mapping yet");
+                io.map_bar2(0x600_0000).unwrap();
+                assert_eq!(io.read_bar2(0x10), Ok(0));
+                assert_eq!(io.write_bar2(0x10, 1), Ok(()));
+                io.unmap_bar2();
+                assert_eq!(io.read_bar2(0x10), Err(EIO), "unmapped");
             });
         });
     }
