@@ -275,10 +275,11 @@ class RingCursor:
         self.tail_lost = end == put
         spans, hi = [], end
         while end > stop:
-            lo = _poison_floor(q, end, stop)
+            lo, known = _poison_floor(q, end, stop)
             if lo is None:
                 break
             more, end, packed_below = walk(q, lo, floor, stop, start, recs[0][0] if recs else None)
+            more = _mark_fragments(more, lo, known, packed_below)
             packed = packed or packed_below
             spans.append((lo, hi))
             recs = more + recs
@@ -294,8 +295,16 @@ class RingCursor:
         return recs, skipped, spans[::-1]
 
 
+def _packed_len(meta):
+    """Record length in qwords if `meta` is packed metadata, else 0. Call sites are below 4 GiB, which sets metadata
+    apart from a timestamp (nanoseconds of wall-clock time) whose bits 48 to 55 happen to be a valid length."""
+    n, site = (meta >> 48) & 0xFF, meta & 0xFFFF_FFFF_FFFF
+    return n if 2 <= n <= RECORD_MAX_QWORDS and 0 < site < 1 << 32 else 0
+
+
 def _poison_floor(q, end, stop):
-    """Absolute index of the oldest qword in the nearest poison run below `end` (not below `stop`), or None.
+    """(Absolute index of the oldest qword in the nearest poison run below `end` (not below `stop`) or None, whether
+    a record is known to end there.)
     The walk resumes with `put` at that index, so records below the gap are still decoded. A packed record that ends
     at `end` says where it starts: the walk never resumes among its arguments. A packed record whose metadata survives
     just below a poisoned timestamp is skipped as a whole, so the walk resumes at its start; a record that starts below
@@ -306,15 +315,26 @@ def _poison_floor(q, end, stop):
         if q(i) == LOG_LOST_POISON:
             while i > stop and q(i - 1) == LOG_LOST_POISON:
                 i -= 1
-            if 2 <= n <= RECORD_MAX_QWORDS and end - n <= i:
+            known = 2 <= n <= RECORD_MAX_QWORDS and end - n <= i
+            if known:
                 i = end - n
-            else:
-                m = (q(i - 1) >> 48) & 0xFF if i - 1 >= stop else 0
-                if 2 <= m <= RECORD_MAX_QWORDS:
-                    i = i + 1 - m
-            return i if i >= stop else None
+            elif i - 1 >= stop and (m := _packed_len(q(i - 1))):
+                i = i + 1 - m
+            return (i if i >= stop else None), known
         i -= 1
-    return None
+    return None, False
+
+
+def _mark_fragments(recs, lo, known, packed):
+    """Packed records read below a loss gap at `lo`. Unless a record is known to end there, the newest ones may be the
+    arguments of a record that lost its metadata: those that end fewer than MAX_ARGS qwords below `lo` are uncertain."""
+    if known or not packed:
+        return recs
+    out, end = [], lo
+    for ts, task, site, args in reversed(recs):
+        out.append((ts, 0xFF if end > lo - MAX_ARGS else task, site, args))
+        end -= len(args) + 2
+    return out[::-1]
 
 
 def _whole_packed_records(q, q_again, end, floor, bad):
@@ -331,7 +351,7 @@ def _whole_packed_records(q, q_again, end, floor, bad):
                 out.update(record)
             end -= n
         else:
-            end = _poison_floor(q, end, floor)
+            end, _ = _poison_floor(q, end, floor)
     return out
 
 
