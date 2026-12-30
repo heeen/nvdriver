@@ -728,6 +728,22 @@ fn fwsec_rejects_short_imem_before_writing_code() {
     assert_eq!(io.regs[0x104 / 4], 0);
 }
 
+/// `s_imemCopyTo_TU102` and `s_dmemCopyTo_TU102` return `NV_OK` for `sizeBytes == 0` before any check or register write,
+/// also for an unaligned destination; a copy with data refuses that destination before the first write.
+#[test]
+fn empty_falcon_copy_writes_nothing() {
+    let mut writes = std::vec::Vec::new();
+    let mut wr = |o, v| writes.push((o, v));
+    for dst in [0x100, 0x101] {
+        assert_eq!(imem_copy_tu102(&mut wr, dst, &[], false, 0), Ok(()));
+        assert_eq!(dmem_copy_tu102(&mut wr, dst, &[]), Ok(()));
+    }
+    let refused = Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT.0);
+    assert_eq!(imem_copy_tu102(&mut wr, 0x101, &[0; 4], false, 0), refused);
+    assert_eq!(dmem_copy_tu102(&mut wr, 0x101, &[0; 4]), refused);
+    assert!(writes.is_empty());
+}
+
 #[test]
 fn bundled_generic_bl_fits_its_code_size() {
     let bl = GenericBl::TU102;
