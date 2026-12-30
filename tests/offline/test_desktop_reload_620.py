@@ -279,8 +279,9 @@ class Reload620Tests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 # the running stack is the saved set, its core included, and the next boot loads the same one
                 insmods = [Path(op.split()[1]).name for op in ops if op.startswith("insmod ")]
-                self.assertEqual(insmods[-3:], ["installed-nvidia_rs.ko", "installed-nvidia_rs_modeset.ko",
-                                                "installed-nvidia_rs_drm.ko"])
+                tried = [f"{ko}.ko" for ko in ("nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm")]
+                self.assertEqual(insmods, tried[:tried.index(f"{reject}.ko") + 1]
+                                 + [f"installed-{ko}" for ko in tried])
                 # udev has set up the restored devices before the desktop starts
                 start = next(i for i, op in enumerate(ops) if op.startswith("systemctl start "))
                 self.assertIn("udevadm control --start-exec-queue", ops[:start])
