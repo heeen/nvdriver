@@ -263,8 +263,8 @@ pub fn chip_db(
 /// records dispatch policy, not a physical qualification certificate. New
 /// entries require review of class/report semantics and normal validation.
 pub const LOCAL_CLASS_CHIPS: &[u32] = &[
-    // AD102, AD103, AD104, AD106, AD107
-    0x192, 0x193, 0x194, 0x196, 0x197,
+    // AD102, AD103, AD104, AD106, AD107; GB202, GB203, GB205, GB206, GB207
+    0x192, 0x193, 0x194, 0x196, 0x197, 0x1b2, 0x1b3, 0x1b5, 0x1b6, 0x1b7,
     // TU102, TU104, TU106, TU117, TU116: same removal rules (`gpuCheckEngineWithOrderList_KERNEL` and
     // `kfifoCheckEngine` bind the same implementations on TU10x/TU11x as on AD10x in 615.71.09)
     0x162, 0x164, 0x166, 0x167, 0x168,
