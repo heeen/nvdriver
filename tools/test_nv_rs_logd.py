@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsp_log_decode as g  # noqa: E402
 import nv_rs_logd as d  # noqa: E402
 import nv_rs_timeline as tl  # noqa: E402
+import shlex
 
 
 class Ring:
@@ -80,7 +81,7 @@ class Drain(unittest.TestCase):
         self.tmp.cleanup()
 
     def gpu(self, rotate=1 << 30, on_rotate=lambda: None):
-        out = os.path.join(self.dir, "out")
+        out = os.path.join(self.dir, "log dir")
         return d.Gpu("0000:01:00.0", self.path, out, d.Segments(out, "gsp", rotate, on_rotate),
                      self.show, self.guess)
 
@@ -446,6 +447,7 @@ class Drain(unittest.TestCase):
             return write(fd, data[:1])
         with unittest.mock.patch.object(d.os, "write", disk_full), \
                 unittest.mock.patch.object(d.os, "ftruncate", side_effect=OSError(errno.EIO, "failed")), \
+                unittest.mock.patch.object(d, "__file__", "/a b/nv_rs_logd.py"), \
                 unittest.mock.patch.object(d, "log") as log:
             self.assertFalse(gpu.append(["line"]))
         self.assertTrue(gpu.append(["retry"]))
@@ -454,9 +456,14 @@ class Drain(unittest.TestCase):
         (kept,) = glob.glob(os.path.join(gpu.segs.dir, "partial-*.kept"))
         with open(kept, "rb") as f:
             self.assertEqual(f.read()[:len(b"committed\n")], b"committed\n")
-        (told,) = [c[0][0] for c in log.call_args_list if f"head -c 10 {os.path.abspath(kept)} >" in c[0][0]]
-        # the commands work from any directory
-        self.assertTrue(os.path.isabs(told.split("python3 ")[1]) and os.path.exists(told.split("python3 ")[1].split()[0]))
+        # the commands work from any directory, also with spaces in the paths
+        (told,) = [c[0][0] for c in log.call_args_list if "to recover them: " in c[0][0]]
+        head, timeline = told.split("to recover them: ")[1].split(", then ")
+        with tempfile.TemporaryDirectory() as cwd:
+            subprocess.run(head, shell=True, check=True, cwd=cwd)
+            with open(os.path.join(cwd, "recovered.log")) as f:
+                self.assertEqual(f.read(), "committed\n")
+        self.assertEqual(shlex.split(timeline), ["python3", "/a b/nv_rs_timeline.py", "--gsp", "recovered.log"])
         with open(gpu.segs.path) as f:
             self.assertEqual(f.read(), "retry\n")
 
@@ -673,7 +680,7 @@ class Drain(unittest.TestCase):
         gpu.close()
 
     def test_stream_through_rotation_and_budget(self):
-        root = os.path.join(self.dir, "out")
+        root = os.path.join(self.dir, "log dir")
         budget = 12_000
         rotations = []
         gpu = self.gpu(2000, lambda: (rotations.append(1), d.enforce_budget(root, budget)))

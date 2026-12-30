@@ -59,6 +59,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gsp_log_decode as g  # noqa: E402
+import shlex
 
 # --root becomes the working directory, so what a relative PATH entry finds has to be named from the start directory.
 # Not abspath(), which drops `x/..` without looking whether x is a symlink.
@@ -394,8 +395,8 @@ class Segments:
                 os.rename(self.path, kept)
                 timeline = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nv_rs_timeline.py")
                 log(f"{self.path}: a failed append could not be cut back to its {size} valid bytes, which are in {kept}; "
-                    f"to recover them: head -c {size} {kept} > recovered.log, then "
-                    f"python3 {timeline} --gsp recovered.log")
+                    f"to recover them: head -c {size} {shlex.quote(kept)} > recovered.log, then "
+                    f"python3 {shlex.quote(timeline)} --gsp recovered.log")
             raise
         if size + len(data) < self.rotate_at:
             return
