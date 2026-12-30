@@ -5,6 +5,7 @@ field (WPRMETA sysmemAddrOfRadix3Elf, GSPARGS sharedMemPhysAddr, LIBOSARGS pa): 
 must mark the address fields as `addr` without counting them, and report the size field
 as DIFF.
 """
+import re
 import subprocess
 import sys
 import tempfile
@@ -74,9 +75,9 @@ def capture(prefix, radix3_addr, radix3_size, shared_pa, libos_pa):
     lines = ["[    0.000001] unrelated kernel line"]
     lines += blob_lines(prefix, "WPRMETA", wprmeta(radix3_addr, radix3_size), 10.0)
     lines += blob_lines(prefix, "GSPARGS", gspargs(shared_pa), 10.1)
-    lines += blob_lines(prefix, "LIBOSARGS", libosargs(libos_pa), 10.2)
-    lines += ["[   10.300000] %s LIBOSARGS.count = 0x2" % prefix,
-              "[   10.300001] %s LIBOSLOG idx=0 id8=0x0 size=0x10 pa=0x0" % prefix]
+    lines += ["[   10.200000] %s LIBOSARGS.count = 0x2" % prefix]
+    lines += blob_lines(prefix, "LIBOSARGS", libosargs(libos_pa), 10.21)
+    lines += ["[   10.300001] %s LIBOSLOG idx=0 id8=0x0 size=0x10 pa=0x0" % prefix]
     return "\n".join(lines) + "\n"
 
 
@@ -310,6 +311,48 @@ class BootdumpDiffTest(unittest.TestCase):
         self.assertEqual(dump.blobs, {"WPRMETA": {0: 1}, "GSPARGS": {0: 2}})
         self.assertEqual(bootdump_diff.parse_dump(start + failed + rest, "P").attempts, 1)
 
+    def test_either_read_error_record_alone_marks_the_failed_read(self):
+        for error in ("read_error_offset = 0x0", "read_error = 0x5"):
+            for retry in ("P LIBOSARGS 0 02", "P LIBOSARGS.count = 1"):
+                dump = bootdump_diff.parse_dump(["P WPRMETA 0 01", "P LIBOSARGS." + error, retry], "P")
+                self.assertEqual((dump.attempts, dump.blob("WPRMETA")), (2, None), (error, retry))
+
+    def test_a_queue_record_before_the_booter_counts_in_the_print_order(self):
+        """Only the first attempt's WPRMETA and MSGQ.cmd and the retry's arguments survived."""
+        dump = bootdump_diff.parse_dump(["P BOOT.start_ns = 1", "P WPRMETA 0 01", "P MSGQ.cmd 0 02",
+                                         "P GSPARGS 0 03", "P LIBOSARGS 0 04"], "P")
+        self.assertEqual((dump.attempts, dump.inferred), (2, True))
+        self.assertEqual(dump.blobs, {"GSPARGS": {0: 3}, "LIBOSARGS": {0: 4}})
+
+    def test_any_record_that_goes_back_starts_a_retry(self):
+        """Every ordered pair of records: forwards is one attempt, backwards or twice is two."""
+        order = bootdump_diff.RECORD_ORDER
+        blobs = ("WPRMETA", "GSPARGS", "LIBOSARGS", "MSGQ.cmd", "MSGQ.stat", "SYSINFO", "REGISTRY")
+        booter = order.index(bootdump_diff.BOOTER_START)
+
+        def line(tag):
+            tag = "INITDONE.wait_s" if tag == bootdump_diff.REPEATED_TAGS else tag
+            return "P %s 0 01" % tag if tag in blobs else "P %s = 1" % tag
+        for i, first in enumerate(order):
+            for j, second in enumerate(order):
+                want = 1 if i < j else 2
+                if i == j and first == bootdump_diff.REPEATED_TAGS:
+                    want = 1
+                if i >= booter and second.startswith("MSGQ."):
+                    want = 1  # a stock patch may print the queues after the Booter
+                region = second.removesuffix(".count")
+                if first in (region + ".read_error_offset", region + ".read_error") and ".read_error" not in second:
+                    want = 2  # a region is read or failed
+                self.assertEqual(bootdump_diff.parse_dump([line(first), line(second)], "P").attempts, want,
+                                 (first, second))
+
+    def test_the_record_order_is_the_drivers(self):
+        source = (TOOL.parents[1] / "src/nvidia/kernel/gsp_boot_dump.rs").read_text()
+        body = source.split("fn boot_dump_pre_booter(", 1)[1].split("\n    }\n", 1)[0]
+        printed = [tag for tag in re.findall(r'(?:dump_region|dump_bytes|boot_dump_scalar)\([^;]*?c"([^"]+)"', body)]
+        self.assertEqual(len(printed), body.count('c"') - 1)  # LIBOSARGS is named twice, read and printed
+        self.assertEqual(printed, [tag for tag in bootdump_diff.RECORD_ORDER if tag in printed])
+
     def test_the_report_says_when_a_single_attempt_was_inferred(self):
         def notes(*lines):
             dump = bootdump_diff.parse_dump(lines, "P")
@@ -327,18 +370,18 @@ class BootdumpDiffTest(unittest.TestCase):
         """A capture that lost the last 16-byte line of its second LibOS entry has one complete entry, like a
         capture of one entry, but the cut entry and the declared count are reported and counted as missing."""
         whole = libosargs(0xbb000)
-        cut = bootdump_diff.parse_dump(blob_lines("P", "LIBOSARGS", whole[:48], 1.0)
-                                       + ["P LIBOSARGS.count = 0x2"], "P")
-        one = bootdump_diff.parse_dump(blob_lines("P", "LIBOSARGS", whole[:32], 1.0)
-                                       + ["P LIBOSARGS.count = 0x1"], "P")
+        cut = bootdump_diff.parse_dump(["P LIBOSARGS.count = 0x2"]
+                                       + blob_lines("P", "LIBOSARGS", whole[:48], 1.0), "P")
+        one = bootdump_diff.parse_dump(["P LIBOSARGS.count = 0x1"]
+                                       + blob_lines("P", "LIBOSARGS", whole[:32], 1.0), "P")
         self.assertEqual(bootdump_diff.libos_entries(cut.blob("LIBOSARGS")), ([list(whole[:32])], 16))
         out = []
         tally = bootdump_diff.section_libos(out, one, cut)
         self.assertIn("  ours: last entry incomplete (16 of 32 bytes) MISSING", out)
         self.assertIn("  ours: LIBOSARGS.count = 2 but 1 entries reassembled MISSING", out)
         self.assertEqual(tally.missing, 2)
-        full = bootdump_diff.parse_dump(blob_lines("P", "LIBOSARGS", whole, 1.0)
-                                        + ["P LIBOSARGS.count = 0x2"], "P")
+        full = bootdump_diff.parse_dump(["P LIBOSARGS.count = 0x2"]
+                                        + blob_lines("P", "LIBOSARGS", whole, 1.0), "P")
         out = []
         tally = bootdump_diff.section_libos(out, full, cut)
         self.assertIn("  entry count: stock=2 ours=1 MISSING", out)

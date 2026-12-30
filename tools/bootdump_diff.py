@@ -25,12 +25,11 @@ there is marked `DIFF` and counted in the summary.
 
 A capture may hold several boot attempts (a log across reloads). nvidia_rs starts each with a
 BOOT.start_ns record, Booter and FMC boots alike. Where such a record is missing (stock, older
-captures, a lost line) the start of an attempt is inferred: each printer emits an attempt's
-pre-Booter records up to BOOTERLOAD.t0_ns, then only BOOTERLOAD_RESULT.*, MSGQ.* and INITDONE.*,
-so any other record after BOOTERLOAD.t0_ns starts a new attempt, and so does a record the attempt
-already has, as bytes or as a read error (an interrupted boot followed by another, or a second FMC
-boot that prints INITDONE.* alone), except the once-a-second INITDONE.wait_* ones, and one that goes
-back in the printers' order (WPRMETA, GSPARGS, LIBOSARGS, BOOTERLOAD.*). A retry whose lost first
+captures, a lost line) the start of an attempt is inferred: both printers emit the records of an
+attempt in one order (RECORD_ORDER), each record once, so a record that goes back in that order or
+comes again starts a new attempt, and so does the content of a region whose read had failed. Only
+the INITDONE.wait_* records repeat, once a second, and a stock patch may print MSGQ.* from the
+status queue wait loop, after the Booter. A retry whose lost first
 records are just those the attempt before it had cannot be told from that attempt. The report says
 when the start of the compared attempt was inferred. Only the last attempt of each capture is
 compared, and the report says how many there were. The records carry no device: capture one GPU (an
@@ -188,16 +187,33 @@ class Dump:
 
 # the record nvidia_rs starts each boot attempt with
 ATTEMPT_START = "BOOT.start_ns"
-# Where it is missing: the last pre-Booter record of an attempt, the tags that may follow it in the same attempt (a
-# stock patch that prints the queue headers from the GspStatusQueueInit wait loop prints MSGQ.* after the Booter), and
-# the ones printed repeatedly within one attempt.
-ATTEMPT_PRE_BOOTER_END = "BOOTERLOAD.t0_ns"
-ATTEMPT_TAIL_TAGS = ("BOOTERLOAD_RESULT.", "MSGQ.", "INITDONE.")
-ATTEMPT_REPEATED_TAGS = ("INITDONE.wait_",)
-# Both printers emit these once per attempt, in this order.
-ATTEMPT_ORDER = ("WPRMETA", "GSPARGS", "LIBOSARGS", "BOOTERLOAD.")
-# nvidia_rs prints a region it could not read as <tag>.read_error_offset and <tag>.read_error.
-READ_ERROR = ".read_error"
+# nvidia_rs prints a region it could not read as these two scalars, in place of its count and bytes.
+READ_ERRORS = (".read_error_offset", ".read_error")
+
+
+def _region(tag):
+    return tuple(tag + suffix for suffix in READ_ERRORS) + (tag,)
+
+
+# What ends the pre-Booter records of an attempt.
+BOOTER_START = "BOOTERLOAD.t0_ns"
+# Every record of one attempt in the order both printers emit them (`boot_dump_pre_booter` in
+# kernel/gsp_boot_dump.rs; SYSINFO, REGISTRY and bootType are stock's alone).
+RECORD_ORDER = (
+    *_region("WPRMETA"), *_region("GSPARGS"),
+    "LIBOSARGS.read_error_offset", "LIBOSARGS.read_error", "LIBOSARGS.count", "LIBOSARGS",
+    *_region("MSGQ.cmd"), *_region("MSGQ.stat"),
+    "SYSINFO.count", "SYSINFO", "REGISTRY.size", "REGISTRY",
+    "BOOTERLOAD.sysmemAddrOfData", "BOOTERLOAD.mailbox0", "BOOTERLOAD.mailbox1", "BOOTERLOAD.frtsOffset",
+    "BOOTERLOAD.frtsSize", "BOOTERLOAD.bootType",
+    "WPR2.ADDR_LO", "WPR2.ADDR_HI", "WPR2.lo_val", "WPR2.hi_val", "WPR2.frtsOffset", "WPR2.frtsSize",
+    "WPR2.gspFwWprStart", "WPR2.gspFwWprEnd", BOOTER_START,
+    "BOOTERLOAD_RESULT.mailbox0", "BOOTERLOAD_RESULT.mailbox1", "BOOTERLOAD_RESULT.status",
+    "INITDONE.wait_", "INITDONE.dt_ns", "INITDONE.mailbox0", "INITDONE.DEBUGINFO",
+)
+RANK = {tag: rank for rank, tag in enumerate(RECORD_ORDER)}
+# printed once a second while an attempt waits, so they share one rank and may repeat
+REPEATED_TAGS = "INITDONE.wait_"
 # No structure compared here is that large: a higher offset is a garbled line, and its bytes count as missing.
 MAX_BLOB_OFFSET = 1 << 20
 
@@ -207,14 +223,26 @@ def _number(text):
     return int(text, 16 if text[:2].lower() == "0x" else 10)
 
 
+def _rank(tag, last):
+    """The place of `tag` in RECORD_ORDER, after a record of place `last`; -1 for one that cannot follow it."""
+    booted = last >= RANK[BOOTER_START]
+    if tag.startswith(REPEATED_TAGS):
+        return RANK[REPEATED_TAGS]
+    # older nvidia_rs captures have INITDONE.t0_ns last, newer ones before the wait
+    if tag == "INITDONE.t0_ns":
+        return max(last, RANK[BOOTER_START])
+    if booted and tag.startswith("MSGQ."):
+        return last
+    # a record this tool does not know may stand anywhere before the Booter
+    return RANK.get(tag, -1 if booted else last)
+
+
 def parse_dump(lines, prefix):
     """Reassemble the blobs and scalars printed with `prefix` in `lines`, of the last boot attempt."""
     pattern = re.compile(re.escape(prefix) + r"\s+(\S+)(.*)$")
     records = [(m.group(1), m.group(2).strip()) for m in map(pattern.search, lines) if m]
     dump = Dump(attempts=0)
-    pre_booter_done = False
-    last_blob = None
-    last_rank = -1
+    last_tag, last_at, last_rank = None, -1, -1
     for tag, tail in records:
         s = _SCALAR_TAIL.match(tail)
         b = None if s else _BLOB_TAIL.match(tail)
@@ -224,35 +252,29 @@ def parse_dump(lines, prefix):
         if tag.startswith("RESUME_BOOTERLOAD_RESULT."):
             continue
         started = tag == ATTEMPT_START
-        rank = -1 if started else next((i for i, first in enumerate(ATTEMPT_ORDER) if tag.startswith(first)), last_rank)
         at = _number(b.group(1)) if b else 0
-        # the lines of a blob come together, so a blob that goes on after another record belongs to a retry
-        goes_on = b and tag != last_blob and not tag.startswith(ATTEMPT_TAIL_TAGS)
-        repeated = (dump.has(tag) and (at == 0 or goes_on or at in dump.blobs.get(tag, ()))
-                    and not tag.startswith(ATTEMPT_REPEATED_TAGS))
-        # an attempt prints a region's bytes or its read error, never both
-        both = dump.has(tag + READ_ERROR) if b else tag.removesuffix("_offset").removesuffix(READ_ERROR) in dump.blobs
-        new = (started or repeated or both or rank < last_rank
-               or (pre_booter_done and not tag.startswith(ATTEMPT_TAIL_TAGS)))
-        if new or dump.attempts == 0:
+        garbled = at > MAX_BLOB_OFFSET
+        # the lines of a blob come together, in ascending order
+        goes_on = b and tag == last_tag and at > last_at
+        again = dump.has(tag) and not goes_on and not tag.startswith(REPEATED_TAGS)
+        failed = (not tag.endswith(READ_ERRORS)
+                  and any(dump.has(tag.removesuffix(".count") + suffix) for suffix in READ_ERRORS))
+        if started or again or failed or _rank(tag, last_rank) < last_rank or dump.attempts == 0:
             dump = Dump(attempts=dump.attempts + 1, inferred=not started)
-            pre_booter_done = False
-        last_blob = tag if b else None
-        last_rank = rank
+            last_rank = -1
+        last_rank = _rank(tag, last_rank)
+        last_at = at if not garbled else last_at if tag == last_tag else -1
+        last_tag = tag
         if s:
             dump.scalars[tag] = _number(s.group(1))
-            pre_booter_done = pre_booter_done or tag == ATTEMPT_PRE_BOOTER_END
         if not b:
             continue
-        offset = _number(b.group(1))
-        if offset > MAX_BLOB_OFFSET:
+        if garbled:
             continue
         values = [int(tok, 16) for tok in b.group(2).split()]
-        if offset == 0:
-            dump.blobs[tag] = {}
         buf = dump.blobs.setdefault(tag, {})
         for i, v in enumerate(values):
-            buf[offset + i] = v
+            buf[at + i] = v
     return dump
 
 
