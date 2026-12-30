@@ -477,6 +477,34 @@ class Drain(unittest.TestCase):
             self.assertEqual([(ts, s, a) for _, ts, s, a in parsed(f)[0]], packed.written)
         gpu.close()
 
+    def test_records_read_again_vote_once(self):
+        site, other = 0x600_0000, 0x601_0000
+        for held in (False, True):
+            with self.subTest(held=held):
+                ring = Ring(f"LOGRM{held:d}", 67, False)
+                gpu = self.gpu()
+                ring.record(site, [])
+                ring.record(other, [])  # two short records in a row: one could be the other's arguments
+                if held:  # the newest record is lost: the poll is not logged and reads the same qwords again
+                    lo = ring.put
+                    ring.record(other, [1])
+                    ring.poison(lo, ring.put)
+                write_stream(self.path, [ring])
+                if held:
+                    self.assertEqual(parsed(gpu.poll())[0], [])
+                else:
+                    with unittest.mock.patch.object(gpu.segs, "write", side_effect=OSError(errno.ENOSPC, "full")), \
+                            unittest.mock.patch.object(d, "log"):
+                        for _ in range(3):
+                            gpu.collect()
+                lines = [line for line in gpu.poll() if " site " in line]
+                self.assertEqual([" ? " in f"{line} " for line in lines], [True, True], lines)
+                ring.record(site, [])  # new evidence settles it
+                write_stream(self.path, [ring])
+                line, = [line for line in gpu.poll() if " site " in line]
+                self.assertNotIn("?", line)
+                gpu.close()
+
     def test_a_ring_that_lost_everything_is_reported(self):
         packed, _ = self.rings()
         packed.put = packed.lost = 61

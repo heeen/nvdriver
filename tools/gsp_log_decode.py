@@ -224,12 +224,14 @@ def walk(q, put, floor, stop=None, start=None, newest=None):
 
 class RingCursor:
     """Incremental decode of one ring whose `put` only grows: each `advance` returns the records written
-    since the previous one. LibOS2 argument-count votes accumulate across calls."""
+    since the previous one. LibOS2 argument-count votes accumulate across calls, but a batch that the caller reads
+    again (it set `seen` back) votes only once."""
 
     def __init__(self, seen=0):
         self.seen = seen
         self.tail_lost = False  # the last `advance` could not decode the newest record
         self.by_site = collections.defaultdict(collections.Counter)
+        self.batch = (0, {})  # where the last batch ended, and its votes, not in `by_site` yet
 
     def advance(self, q, put, floor, lost=None):
         """(records, skipped qwords, undecoded spans). `skipped` counts qwords overwritten before this cursor saw
@@ -238,6 +240,11 @@ class RingCursor:
         before it copied them, resumes below the poison (their lower edge was an earlier `put`, so a record
         boundary) and below a packed record that lost arguments; the (lo, hi) qword spans it could not decode are
         returned, except an unmarked rest at the ring's oldest edge when no record is known to begin there."""
+        end, votes = self.batch
+        if self.seen >= end:  # else the last batch is read again
+            for site, counts in votes.items():
+                self.by_site[site] += counts
+        self.batch = (0, {})
         if put < self.seen:  # the ring started over (GSP-RM booted again)
             self.seen = 0
         stop = max(self.seen, floor)
@@ -263,9 +270,9 @@ class RingCursor:
         if spans and spans[-1][0] == stop and start is None and LOG_LOST_POISON not in map(q, range(*spans[-1])):
             spans.pop()
         if not packed:
-            for _, _, site, args in recs:
-                self.by_site[site][len(args)] += 1
-            recs = _vote(recs, self.by_site)
+            votes = _counts(recs)
+            self.batch = (put, votes)
+            recs = _vote(recs, {site: self.by_site[site] + counts for site, counts in votes.items()})
         return recs, skipped, spans[::-1]
 
 
