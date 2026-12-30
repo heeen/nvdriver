@@ -34,6 +34,7 @@ use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
 
 unsafe extern "C" {
     fn nv_rs_gsp_strict_enabled() -> bool;
+    fn nv_rs_gsp_bar2_window_param() -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_write32_irq_after(
@@ -2964,7 +2965,7 @@ impl Ga10xGsp {
         for s in self.stale.iter_mut() {
             if s.0 == function && s.0 != 0 && s.1 == seq {
                 *s = (0, 0);
-                self.rpc_timed_out = false; // late, but GSP-RM answers
+                self.note_rpc_outcome(None); // late, but GSP-RM answers
                 return true;
             }
         }
@@ -3653,8 +3654,8 @@ impl Ga10xGsp {
     }
 
     /// [`Self::flush_async`]; with `no_wait` each send takes only the command-queue room there is now, and only a
-    /// `counted` one that fails uses up a try. An ack never takes the last free page: if GSP-RM has stopped reading, the
-    /// unload request needs it.
+    /// `counted` one that fails uses up a try. With `gsp_bar2_window`, an ack never takes the last free page: if GSP-RM
+    /// has stopped reading, the unload request needs it.
     fn flush_async_with(&mut self, no_wait: bool, counted: bool) {
         if !self.ecc_ack_owed() {
             return;
@@ -3664,7 +3665,11 @@ impl Ga10xGsp {
             return;
         };
         while self.ecc_ack_owed() {
-            let sent = if self.cmdq_has_spare(no_wait) { self.send_async(f, &[]) } else { Err((ETIMEDOUT, false)) };
+            let sent = if Self::bar2_guard() && !self.cmdq_has_spare(no_wait) {
+                Err((ETIMEDOUT, false))
+            } else {
+                self.send_async(f, &[], no_wait)
+            };
             let Err((e, published)) = sent else {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
@@ -3757,7 +3762,7 @@ impl Ga10xGsp {
     /// did not reach the queue. On the 580 framing that is every failure: [`Self::push`] publishes the element with the
     /// command queue's write pointer, its last step that can fail.
     #[inline(never)]
-    fn send_async(&mut self, function: u32, tx: &[u8]) -> Result<(), (i32, bool)> {
+    fn send_async(&mut self, function: u32, tx: &[u8], no_wait: bool) -> Result<(), (i32, bool)> {
         if self.rpc_refused() {
             return Err((ENODEV, false));
         }
@@ -3765,9 +3770,9 @@ impl Ga10xGsp {
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         if self.gmc {
             let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
-            self.push_gmc_record(function, tx, seq, max, None, true)?;
+            self.push_gmc_record(function, tx, seq, max, None, no_wait)?;
         } else {
-            self.push_with(function, tx, seq, true).map_err(|e| (e, false))?;
+            self.push_with(function, tx, seq, no_wait).map_err(|e| (e, false))?;
         }
         self.mark_stale(function, seq);
         Ok(())
@@ -4232,8 +4237,19 @@ impl Ga10xGsp {
             && self.cmdq_free() >= 2
     }
 
-    /// Keeps [`Self::rpc_timed_out`]: a timeout sets it, a reply clears it, another error leaves it.
+    /// Whether the BAR2 window's teardown guards are on (`gsp_bar2_window`): the ack reserve and [`Self::rpc_timed_out`].
+    /// Off, the RPC paths run as before.
+    fn bar2_guard() -> bool {
+        // SAFETY: reads a module parameter.
+        unsafe { nv_rs_gsp_bar2_window_param() != 0 }
+    }
+
+    /// Keeps [`Self::rpc_timed_out`] while [`Self::bar2_guard`] is on: a timeout sets it, a reply clears it, another
+    /// error leaves it.
     fn note_rpc_outcome(&mut self, error: Option<i32>) {
+        if !Self::bar2_guard() {
+            return;
+        }
         match error {
             None => self.rpc_timed_out = false,
             Some(ETIMEDOUT) => self.rpc_timed_out = true,
@@ -4814,7 +4830,7 @@ impl Ga10xGsp {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         fw::copy(&mut kept.get()[..len], &elem[fw::RPC_HEADER_BYTES..][..len]);
         self.parked = fw::Parked::Answered { ticket, result: m.result, len };
-        self.rpc_timed_out = false; // here and not at the collection: another RPC may time out in between
+        self.note_rpc_outcome(None); // here and not at the collection: another RPC may time out in between
         true
     }
 
@@ -5046,7 +5062,7 @@ impl Ga10xGsp {
             }
         };
         self.note_rpc_outcome(r.as_ref().err().map(|e| e.0));
-        if matches!(r, Err((_, false))) {
+        if Self::bar2_guard() && matches!(r, Err((_, false))) {
             return r; // not published: the flush would wait for room once more
         }
         // an `ECC_NOTIFIER_WRITE_ACK` a record read during the wait raised (`_issueRpcAsync` from the handler)
@@ -8651,6 +8667,16 @@ pub(crate) fn with_test_running_no_send_transport<T>(run: impl FnOnce(&mut Ga10x
     with_test_transport_inner(true, 0, 0, true, run)
 }
 
+/// Sets `gsp_bar2_window` of the test adapter: not 0, the BAR2 window's teardown guards run (`Ga10xGsp::bar2_guard`).
+#[cfg(test)]
+pub(crate) fn set_test_bar2_param(mode: u32) {
+    unsafe extern "C" {
+        fn fixture_gsp_bar2_window(mode: u32);
+    }
+    // SAFETY: sets a flag of the single-threaded test adapter.
+    unsafe { fixture_gsp_bar2_window(mode) };
+}
+
 #[cfg(test)]
 impl Ga10xGsp {
     pub(crate) fn set_test_boot42(&mut self, boot42: u32) {
@@ -9011,6 +9037,7 @@ fn third_unanswered_request_stops_all_further_rpcs() {
 #[cfg(test)]
 #[test]
 fn a_late_reply_shows_that_gsp_rm_answers() {
+    set_test_bar2_param(1);
     with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[])], |gsp| {
         gsp.rpc_timed_out = true;
         gsp.mark_stale(function::GSP_RM_CONTROL, 0);
@@ -9048,11 +9075,13 @@ fn a_late_reply_shows_that_gsp_rm_answers() {
         assert!(!gsp.may_send_optional_rpc());
         assert_eq!((gsp.ecc_acks_owed, gsp.cmdq_free()), (0, 1));
     });
+    set_test_bar2_param(0);
 }
 
 #[cfg(test)]
 #[test]
 fn an_ack_that_waited_for_room_in_vain_counts_as_a_timeout() {
+    set_test_bar2_param(1);
     with_test_running_no_send_transport(|gsp| {
         gsp.set_test_cmdq_full(true);
         gsp.ecc_acks_owed = 1;
@@ -9065,11 +9094,13 @@ fn an_ack_that_waited_for_room_in_vain_counts_as_a_timeout() {
         assert_eq!(gsp.rpc_inplace(function::GSP_RM_CONTROL, &mut [0u8; 8], 8), Err(ETIMEDOUT));
         assert_eq!((gsp.ecc_ack_tries, gsp.ecc_acks_owed), (tries, 1));
     });
+    set_test_bar2_param(0);
 }
 
 #[cfg(test)]
 #[test]
 fn an_owed_ack_leaves_the_last_free_page_to_the_unload_request() {
+    set_test_bar2_param(1);
     // two free pages: an RPC that GSP-RM never reads takes one, the unload request the other
     with_test_transport_inner(true, 0, 2, true, |gsp| {
         let unanswered = gsp.push(function::GSP_RM_CONTROL, &[0; 8], 0);
@@ -9089,6 +9120,7 @@ fn an_owed_ack_leaves_the_last_free_page_to_the_unload_request() {
         gsp.flush_async_with(true, true);
         assert_eq!((gsp.cmdq_free(), gsp.ecc_acks_owed), (1, 1));
     });
+    set_test_bar2_param(0);
 }
 
 #[cfg(test)]
@@ -9572,6 +9604,7 @@ fn a_parked_request_ends_as_the_synchronous_wait_or_by_its_late_look() {
     let control = function::GSP_RM_CONTROL;
     // a look ends at an incomplete head, which comes whole before the collection: read there, and no reply yet
     let two_page_payload = [1u8; GSP_PAGE as usize];
+    set_test_bar2_param(1);
     with_test_rm_replies(&[(control, &two_page_payload)], |gsp| {
         gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 1).unwrap();
         gsp.rpc_seq = 1;
@@ -9589,6 +9622,7 @@ fn a_parked_request_ends_as_the_synchronous_wait_or_by_its_late_look() {
         assert!(gsp.rpc_timed_out); // as after a synchronous RPC: teardown risks no optional one
         gsp.rpc_timeouts = 0;
     });
+    set_test_bar2_param(0);
     // reads that consume the request's remaining time do not carry the collection past the deadline to a later reply
     let replies = [(control, &[1u8; 8][..]); RPC_TIMEOUT_MS as usize / 1000 + 3];
     with_test_rm_replies(&replies, |gsp| {
@@ -9649,6 +9683,7 @@ fn a_kept_reply_does_not_clear_a_later_timeout() {
     // SAFETY: a switch of the single-threaded test adapter
     unsafe { fixture_gsp_regs(true) };
     let control = function::GSP_RM_CONTROL;
+    set_test_bar2_param(1);
     with_test_rm_replies(&[(control, &[2; 8])], |gsp| {
         let ticket = gsp.park_send(control, &[0; 8]).unwrap();
         gsp.rpc_timed_out = true;
@@ -9658,6 +9693,7 @@ fn a_kept_reply_does_not_clear_a_later_timeout() {
         assert!(gsp.rpc_timed_out);
         gsp.rpc_timeouts = 0;
     });
+    set_test_bar2_param(0);
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
 }
@@ -9968,7 +10004,7 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
             assert_eq!(gsp.rpc_timeouts, 0);
             assert_eq!(gsp.rpc(function::FREE, &[0; 16], &mut []), Err(ENODEV));
             assert_eq!(gsp.rpc_inplace_staged(function::FREE, &mut [0; 16], 16), Err((ENODEV, false)));
-            assert_eq!(gsp.send_async(function::FREE, &[0; 16]), Err((ENODEV, false)));
+            assert_eq!(gsp.send_async(function::FREE, &[0; 16], false), Err((ENODEV, false)));
             gsp.ecc_acks_owed = 1;
             assert!(!gsp.ecc_ack_owed());
             // what the boot queues before GSP-RM runs, and the next record of a large request

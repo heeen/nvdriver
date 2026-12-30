@@ -344,13 +344,13 @@ mod tests {
     use super::*;
     use crate::ga10x::{get, with_test_control_gpu};
     use crate::ga10x_gsp::{
-        with_test_gmc_pci, with_test_malformed_reply_transport, with_test_rm_replies, with_test_running_no_send_transport,
+        set_test_bar2_param, with_test_gmc_pci, with_test_malformed_reply_transport, with_test_rm_replies,
+        with_test_running_no_send_transport,
     };
     use nv_rs_core::gpu::ga10x_gsp::{StaticInfo, SysmembarFlush};
     use nv_rs_core::gpu::gsp_rpc::func::UPDATE_BAR_PDE;
 
     unsafe extern "C" {
-        fn fixture_gsp_bar2_window(mode: u32);
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_gsp_regs(on: bool);
@@ -380,10 +380,9 @@ mod tests {
                     g.mem
                         .init_zero_fb(pci, info, false, false, &mut g.sys)
                         .unwrap();
-                    // SAFETY: sets a flag of the single-threaded test adapter.
-                    unsafe { fixture_gsp_bar2_window(mode) };
+                    set_test_bar2_param(mode);
                     open(g);
-                    unsafe { fixture_gsp_bar2_window(0) };
+                    set_test_bar2_param(0);
                     assert_eq!((g.bar2_tables, g.mem.int_used), (0, 0));
                     close(g);
                     g.mem.fini();
@@ -427,16 +426,19 @@ mod tests {
 
     #[test]
     fn a_full_queue_counts_as_a_timeout_for_rpc_too() {
+        set_test_bar2_param(1);
         with_test_running_no_send_transport(|gsp| {
             gsp.set_test_cmdq_full(true);
             assert_eq!(gsp.rpc(UPDATE_BAR_PDE, &[0; 24], &mut [0; 24]), Err(crate::ga10x_gsp::ETIMEDOUT));
             assert!(gsp.rpc_timed_out);
         });
+        set_test_bar2_param(0);
     }
 
     /// Suspend and unload must not wait for a stuck GSP-RM once more than the RPCs before did.
     #[test]
     fn close_sends_nothing_after_an_rpc_that_timed_out() {
+        set_test_bar2_param(1);
         // asserts that no RPC was sent
         with_test_running_no_send_transport(|gsp| {
             assert!(gsp.may_send_optional_rpc());
@@ -471,6 +473,7 @@ mod tests {
                 assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
             });
         });
+        set_test_bar2_param(0);
     }
 
     /// A status record that is never published whole stops the transport already when `close` asks whether it answers.
