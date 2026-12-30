@@ -3144,6 +3144,12 @@ TEST_HARNESS_C = textwrap.dedent(
         zap_mem_bar1_revokers(fb_mem);
         assert(M.active_iomaps == 0);
         assert(fb_obj->funcs->vmap(fb_obj, &map) == -ENODEV);
+
+        /* C97E: a dynamic BAR1 window makes fbdev_ttm retry in system memory, which fails without a PCI device */
+        M.alloc_bar1_cookie = 0x1234ULL;
+        assert(drv->dumb_create(&fb_fp, dev, &dumb) == -ENOMEM);
+        assert((M.last_alloc_flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) != 0);
+        M.alloc_bar1_cookie = 0;
         dev->fb_helper = NULL;
 
         /* 2. Sysmem NVKMS GEM: vmap caches kmap_addr, pin & get_sg_table succeed, GPU removal disowns it */
@@ -3353,7 +3359,7 @@ TEST_HARNESS_C = textwrap.dedent(
         fp.filp = &f1;
         assert(drv->open(dev, &fp) == 0);
 
-        /* 1. Dumb create: invalid dims rejected; dynamic BAR1 fbdev_ttm retries to forced sysmem */
+        /* 1. Dumb create: invalid dims rejected; before C97E fbdev_ttm keeps video memory behind a dynamic BAR1 window */
         struct drm_mode_create_dumb bad_dumb = { .width = 0, .height = 64, .bpp = 32 };
         assert(drv->dumb_create(&fp, dev, &bad_dumb) == -EINVAL);
 
@@ -3362,11 +3368,11 @@ TEST_HARNESS_C = textwrap.dedent(
         struct drm_fb_helper fbh = { .client = { .file = &fb_fp } };
         dev->fb_helper = &fbh;
         M.alloc_vidmem = true;
-        M.alloc_bar1_cookie = 0x1234ULL; /* dynamic BAR1 -> fbdev_mem_needs_sysmem returns true */
+        M.alloc_bar1_cookie = 0x1234ULL;
         struct drm_mode_create_dumb fb_dumb = { .width = 100, .height = 64, .bpp = 32 };
         assert(drv->dumb_create(&fb_fp, dev, &fb_dumb) == 0);
         assert(fb_dumb.pitch == 512); /* ALIGN(100*4, 256) */
-        assert((M.last_alloc_flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) != 0);
+        assert((M.last_alloc_flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) == 0);
         close_handle(&fb_fp, fb_dumb.handle);
         M.alloc_bar1_cookie = 0;
         dev->fb_helper = NULL;
