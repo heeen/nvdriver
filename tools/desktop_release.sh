@@ -526,7 +526,7 @@ nv_rs_gb20x_fw_names() { # nv_rs_gb20x_fw_names KO RELEASE
 # NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next. NV_RS_PCI_SYSFS overrides the PCI device directory
 # (the offline tests).
 nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT KO
-    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex family chip kind what missing="" fw names="" hint
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex family chip kind what missing="" fw names="" hint suffix=580
     local gmcapi=0
     [ -r "${dev_file}" ] || return 0
     dev_hex="$(cat "${dev_file}" 2>/dev/null || echo 0)"
@@ -555,18 +555,22 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
         done
     fi
     [ -n "${missing}" ] || return 0
+    if [ -n "${names}" ]; then
+        # no driver package installs the pair: it is embedded in the open kernel module of the release in its name
+        suffix="${fw##*/}"
+        suffix="${suffix#*-}"
+        suffix="${suffix%.bin}"
+    fi
     hint="/usr/src/nvidia-$3/nvidia/nv-kernel.o_binary"
-    if [ "${3#580}" = "$3" ] || [ ! -r "${hint}" ]; then
+    if [ "${suffix}" != 580 ]; then
+        hint="/usr/src/nvidia-${suffix}/nvidia/nv-kernel.o_binary"
+    elif [ "${3#580}" = "$3" ] || [ ! -r "${hint}" ]; then
         hint="$(find /usr/src -maxdepth 3 -path '/usr/src/nvidia-580*/nvidia/nv-kernel.o_binary' 2>/dev/null | head -n 1 || true)"
         [ -n "${hint}" ] || hint="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
     fi
     echo "error: ${kind} GPU ($2, dev=${dev_hex}) cannot use its cold-boot ucode in /lib/firmware/nvidia/${chip}/:${missing}" >&2
-    if [ -n "${names}" ]; then
-        echo "       The $3 driver package installs them; install its firmware before $5." >&2
-    else
-        echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
-        echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --out-dir /lib/firmware/nvidia" >&2
-    fi
+    echo "       Extract the ${suffix} ${kind} ${what} ucode from that release's open kernel module before $5:" >&2
+    echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --suffix ${suffix} --out-dir /lib/firmware/nvidia" >&2
     if [ "${NV_RS_ALLOW_MISSING_FW:-0}" = 1 ]; then
         echo "       NV_RS_ALLOW_MISSING_FW=1: going on without it" >&2
         return 0

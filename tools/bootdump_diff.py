@@ -330,14 +330,24 @@ def without_line_padding(blob, size):
     return blob
 
 
+def absent(dump, tag):
+    """Why `dump` has no bytes of `tag`: nvidia_rs prints <tag>.read_error (an errno) and <tag>.read_error_offset when
+    it could not read the region; otherwise the lines are not in the capture."""
+    err, off = dump.scalars.get(tag + ".read_error"), dump.scalars.get(tag + ".read_error_offset")
+    if err is None and off is None:
+        return "tag %s not found" % tag
+    return "%s could not be read (errno %s at offset %s)" % (
+        tag, "unknown" if err is None else err, "unknown" if off is None else "0x%x" % off)
+
+
 def section_fixed(out, title, tag, fields, size, stock, ours):
     """Diff a fixed-size structure; returns its Tally."""
     tally = Tally()
     a, b = without_line_padding(stock.blob(tag), size), ours.blob(tag)
     out.append("== %s (%s, %d bytes) ==" % (title, tag, size))
-    for who, blob in (("stock", a), ("ours", b)):
+    for who, blob, d in (("stock", a, stock), ("ours", b, ours)):
         if blob is None:
-            out.append("  %s: tag %s not found" % (who, tag))
+            out.append("  %s: %s" % (who, absent(d, tag)))
         elif len(blob) != size or None in blob:
             out.append("  %s: %d bytes reassembled%s (expected %d)"
                        % (who, len(blob), ", with gaps" if None in blob else "", size))
@@ -369,9 +379,9 @@ def section_libos(out, stock, ours):
     tally = Tally()
     out.append("== LibosMemoryRegionInitArgument[] (LIBOSARGS, %d bytes each) ==" % LIBOS_ENTRY_SIZE)
     a, b = stock.blob("LIBOSARGS"), ours.blob("LIBOSARGS")
-    for who, blob in (("stock", a), ("ours", b)):
+    for who, blob, d in (("stock", a, stock), ("ours", b, ours)):
         if blob is None:
-            out.append("  %s: tag LIBOSARGS not found" % who)
+            out.append("  %s: %s" % (who, absent(d, "LIBOSARGS")))
     if a is None or b is None:
         tally.missing += 1
     if a is None and b is None:

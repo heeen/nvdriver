@@ -175,12 +175,18 @@ class FirmwareDiagnosticsTests(unittest.TestCase):
         refused = run(ucode_620, "615.71.09")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("fmc-580.bin (missing)", refused.stderr)
-        self.assertIn("extract_gsp_boot_ucode", refused.stderr)
+        self.assertIn("--chip gb202 --suffix 580 ", refused.stderr)
         missing = run(ucode_580, "620.73.04")
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("bootloader-620.73.04.bin (missing)", missing.stderr)
         self.assertIn("fmc-620.73.04.bin (missing)", missing.stderr)
-        self.assertNotIn("extract_gsp_boot_ucode", missing.stderr)
+        # no driver package installs a release's own pair: it is extracted from that release's object, not 580's
+        for release in ("620.73.04", "620.85.02"):
+            pair = "nvidia/gb202/gsp/bootloader-{0}.bin,nvidia/gb202/gsp/fmc-{0}.bin".format(release)
+            missing = run(ucode_580, release, gb20x_fw="%s:%s" % (release, pair))
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('--rm-object "/usr/src/nvidia-%s/nvidia/nv-kernel.o_binary" --chip gb202 --suffix %s '
+                          % (release, release), missing.stderr)
         self.assertEqual(run(ucode_620, "620.73.04").returncode, 0)
         # the module decides, not the checkout: one that requests 580's pair under 620 does not need 620's
         self.assertEqual(run(ucode_580, "620.73.04", gb20x_fw="620.73.04:").returncode, 0)
