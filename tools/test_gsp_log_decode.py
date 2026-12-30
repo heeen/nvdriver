@@ -344,6 +344,14 @@ class LibOS3Poison(unittest.TestCase):
         recs = g.records(ring(16, [0, 0, meta, 30]))
         self.assertEqual([(r[0], r[3]) for r in recs], [(30, [0, 0])])
 
+    def test_older_gap_does_not_unmark_packed_fragments(self):
+        # the walk crosses an older gap and probes [7, 8] last, which would read as LibOS2; the fragments at
+        # 10 and 20 are the arguments of a record that lost its metadata, so they stay uncertain
+        meta, poison = self.packed(2), g.LOG_LOST_POISON
+        qwords = [7, 8, poison, poison, meta, 10, meta, 20, poison, poison, meta, 40]
+        recs = g.records(ring(32, qwords), lost=4)
+        self.assertEqual([(r[0], r[1]) for r in recs], [(10, 0xFF), (20, 0xFF), (40, 3)])
+
 
 if __name__ == "__main__":
     unittest.main()

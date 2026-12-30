@@ -168,7 +168,7 @@ def records(ring, lost=0):
     out = []
     cur = put
     ambiguous_from = put
-    done, lo, known = [], put, True
+    done, packed_of, lo, known = [], [], put, True
     while True:
         # Format comes from the intact metadata at `cur`, including after a poisoned tail.
         if cur >= floor + 2:
@@ -199,14 +199,24 @@ def records(ring, lost=0):
                 break
             out.append((ts, task, site, args))
             cur = base
-        done += _mark_fragments(out[::-1], lo, known, packed)[::-1]
+        seg = _mark_fragments(out[::-1], lo, known, packed)[::-1]
+        done += seg
+        packed_of += [packed] * len(seg)
         out = []
         lo, known = _poison_floor(q, cur, floor)
         if lo is None:
             break
         cur = lo
     done.reverse()
-    return done if packed else _vote(done)
+    packed_of.reverse()
+    return _vote_libos2(done, packed_of)
+
+
+def _vote_libos2(recs, packed_of):
+    """Votes over the LibOS2 records only: a packed record keeps the task it was decoded with, whichever format
+    the last segment probed had."""
+    voted = iter(_vote([r for r, p in zip(recs, packed_of) if not p]))
+    return [r if p else next(voted) for r, p in zip(recs, packed_of)]
 
 
 def _packed_len(meta):

@@ -336,6 +336,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     if (!worker_gv100)
         hwmon_error = nv_rs_hwmon_register(pdev);
+    if (hwmon_error == 0)
+        nv_rs_rmapi_hwmon_registered(nv_rs_pdev_gpu_id(pdev));
     if (hwmon_error < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     nv_rs_gsp_log_register(pdev, nv_rs_pdev_gpu_id(pdev));
