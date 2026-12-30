@@ -286,6 +286,21 @@ class BootdumpDiffTest(unittest.TestCase):
             self.assertEqual(bootdump_diff.section_libos(out, stock, ours).missing, 1)
             self.assertIn("  entry count: stock=0 ours=0 MISSING", out)
 
+    def test_a_failed_read_is_not_reported_as_missing_lines(self):
+        failed = []
+        for tag in ("WPRMETA", "LIBOSARGS"):
+            failed += ["P %s.read_error_offset = 0x40" % tag, "P %s.read_error = 22" % tag]
+        ours = bootdump_diff.parse_dump(failed, "P")
+        report, total = bootdump_diff.build_report(bootdump_diff.parse_dump([], "P"), ours)
+        for tag in ("WPRMETA", "LIBOSARGS"):
+            self.assertIn("  ours: %s could not be read (errno 22 at offset 0x40)" % tag, report)
+            self.assertIn("  stock: tag %s not found" % tag, report)
+        self.assertIn("  ours: tag GSPARGS not found", report)
+        self.assertEqual(total.missing, 3)
+        half = bootdump_diff.parse_dump(failed[:1], "P")
+        self.assertEqual(bootdump_diff.absent(half, "WPRMETA"),
+                         "WPRMETA could not be read (errno unknown at offset 0x40)")
+
     def test_driver_dump_sites(self):
         kernel = TOOL.parents[1] / "src/nvidia/kernel"
         driver = (kernel / "ga10x_gsp.rs").read_text()
