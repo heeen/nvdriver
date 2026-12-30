@@ -3617,7 +3617,9 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 	if (ret)
 		goto out_exit;
 
-	/* The placement flags are nvdriver's own; stock ignores unknown bits. */
+	/* The placement flags are nvdriver's own; stock ignores unknown bits. Userspace
+	 * cannot ask for FORCE_SYSMEM or STATIC_BAR1 here any more: this ioctl used to
+	 * pass them through, so a caller that set them gets the default placement. */
 	nv_gem = nv_rs_gem_create_nvkms(nv_dev, aligned_size,
 					p->block_linear, p->compressible,
 					p->flags & ~(NV_RS_KMS_ALLOC_FORCE_SYSMEM |
