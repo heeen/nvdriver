@@ -1018,7 +1018,7 @@ static void test_firmware_installed(void)
 
     mock_vfs[1].mode = S_IFREG | 0444;
     mock_checked_path_count = 0;
-    assert(nv_rs_firmware_installed((const u8 *)"nvidia/gsp.bin"));
+    assert(nv_rs_firmware_installed((const u8 *)"nvidia/gsp.bin") == 1);
     assert(mock_checked_path_count == 2);
     assert(strcmp(mock_last_checked_paths[0], "/sys/module/firmware_class/parameters/path") == 0);
     assert(strcmp(mock_last_checked_paths[1], "/custom/fw/nvidia/gsp.bin") == 0);
@@ -1033,13 +1033,13 @@ static void test_firmware_installed(void)
     mock_vfs[0] = (struct mock_vfs_entry){
         "/lib/firmware/6.8.0-test/nvidia/gsp.bin.zst", S_IFREG | 0444, 0, NULL, true
     };
-    assert(nv_rs_firmware_installed((const u8 *)"nvidia/gsp.bin"));
+    assert(nv_rs_firmware_installed((const u8 *)"nvidia/gsp.bin") == 1);
 #endif
 
-    /* OOM on kmalloc fails cleanly with 0 leaks. */
+    /* OOM on kmalloc is an error, not an absent file, and leaks nothing. */
     mock_kmalloc_seq = 0;
     mock_kmalloc_fail_at = 2;
-    assert(!nv_rs_firmware_installed((const u8 *)"nvidia/gsp.bin"));
+    assert(nv_rs_firmware_installed((const u8 *)"nvidia/gsp.bin") == -ENOMEM);
     assert(mock_live_allocs == 0 && mock_open_files == 0 && mock_path_refs == 0);
     mock_kmalloc_fail_at = -1;
 }
