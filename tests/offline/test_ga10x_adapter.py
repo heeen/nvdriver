@@ -525,7 +525,7 @@ extern bool nv_rs_uvm_kchan_lock(u32 port);
 extern void nv_rs_uvm_kchan_unlock(u32 port);
 extern bool nv_rs_ga10x_gsp_enabled(void);
 extern const char *nv_rs_ga10x_gsp_rm(void);
-extern bool nv_rs_firmware_installed(const u8 *name);
+extern int nv_rs_firmware_installed(const u8 *name);
 extern bool nv_rs_ga10x_events_enabled(void);
 extern bool nv_rs_ga10x_route_trace(void);
 extern void nv_rs_ga10x_note(struct nv_rs_pci *pci, const char *what, u64 a, u64 b, u64 c, u64 d);

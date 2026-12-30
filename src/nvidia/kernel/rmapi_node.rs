@@ -243,7 +243,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_unlock();
     #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-    fn nv_rs_firmware_installed(name: *const u8) -> bool;
+    fn nv_rs_firmware_installed(name: *const u8) -> i32;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn fixture_pci_create() -> *mut core::ffi::c_void;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -1158,6 +1158,9 @@ static LIVE_POWER_CAP_NS: [core::sync::atomic::AtomicU64; 32] =
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_HBM_CELSIUS: [core::sync::atomic::AtomicU32; 32] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 32];
+#[cfg(not(nv_rs_edu_guest))]
+static LIVE_GV100_HOTSPOT: [core::sync::atomic::AtomicU64; 32] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 32];
 /// Cumulative board energy in mJ integrated from the runtime worker's power readings since the
 /// worker started (`stock divergence SD-3278`), by the slot of `LIVE_CLOCK_STATE_GPU_IDS`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1558,11 +1561,37 @@ pub(crate) fn set_live_hbm_celsius(gpu_id: u32, celsius: Option<u8>) {
     });
 }
 
+/// Publish provider 6 with its deadline and signed SFXP24.8 sample in one atomic word.
+/// The TSENSE range fits in the low 24 bits. A zero word means no sample.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn set_live_gv100_hotspot(
+    gpu_id: u32,
+    acquired_ns: u64,
+    temp: Option<nv_rs_core::gpu::thermal_power::NvTemp>,
+) {
+    let word = temp.map_or(0, |temp| {
+        let deadline_ms = acquired_ns / 1_000_000 + 2_000;
+        (deadline_ms << 24) | u64::from(temp.0 as u32 & 0x00ff_ffff)
+    });
+    publish_live_state(gpu_id, |index| {
+        LIVE_GV100_HOTSPOT[index].store(word, core::sync::atomic::Ordering::Release)
+    });
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn live_gv100_hotspot(gpu_id: u32) -> Option<nv_rs_core::gpu::thermal_power::NvTemp> {
+    let index = nv_rs_core::gpu::telemetry_validity::find_gpu_slot(&LIVE_CLOCK_STATE_GPU_IDS, gpu_id)?;
+    let word = LIVE_GV100_HOTSPOT[index].load(core::sync::atomic::Ordering::Acquire);
+    let now_ms = crate::clock::LinuxClock.monotonic_ns() / 1_000_000;
+    (now_ms < word >> 24).then(|| nv_rs_core::gpu::thermal_power::NvTemp((word as i32) << 8 >> 8))
+}
+
 /// Nothing refreshes the state of this GPU any more: its runtime ended or did not start.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn end_live_state(gpu_id: u32) {
     set_live_clock_state(gpu_id, false, 0);
     set_live_hbm_celsius(gpu_id, None);
+    set_live_gv100_hotspot(gpu_id, 0, None);
 }
 
 /// Frees the slot of a removed GPU for another one, its values first. The caller holds the node
@@ -1577,6 +1606,7 @@ fn release_live_state(gpu_id: u32) {
         LIVE_CLOCK_STATE_VALUES[index].store(0, Ordering::Release);
         LIVE_POWER_CAP_NS[index].store(0, Ordering::Release);
         LIVE_HBM_CELSIUS[index].store(0, Ordering::Release);
+        LIVE_GV100_HOTSPOT[index].store(0, Ordering::Release);
         LIVE_ENERGY_MJ[index].store(0, Ordering::Release);
         LIVE_CLOCK_STATE_GPU_IDS[index].clear();
     }
@@ -1768,6 +1798,31 @@ fn no_request_sees_an_old_memory_temperature() {
     end_live_state(a);
     assert_eq!(seen(), [None, Some(0)]);
     end_live_state(b);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn gv100_hotspot_cache_is_dated_and_retired_per_gpu() {
+    use nv_rs_core::gpu::thermal_power::NvTemp;
+    let _pool = lock_test_engine_pool();
+    let (a, b) = (0x6d00, 0x6e00);
+    // SAFETY: the test exclusively owns these slots and the fixture clock.
+    unsafe { fixture_clock_stop_host_time(true) };
+    let now = crate::clock::LinuxClock.monotonic_ns();
+    set_live_gv100_hotspot(a, now, Some(NvTemp(-65_536)));
+    set_live_gv100_hotspot(b, now, Some(NvTemp(0)));
+    assert_eq!(live_gv100_hotspot(a), Some(NvTemp(-65_536)));
+    assert_eq!(live_gv100_hotspot(b), Some(NvTemp(0)));
+    end_live_state(a);
+    assert_eq!(live_gv100_hotspot(a), None);
+    assert_eq!(live_gv100_hotspot(b), Some(NvTemp(0)));
+    // SAFETY: the fixture clock is held by the same serial test.
+    unsafe { fixture_clock_advance(2_000_000_000) };
+    assert_eq!(live_gv100_hotspot(b), None);
+    nv_rs_rmapi_gpu_release_power_slot(a);
+    nv_rs_rmapi_gpu_release_power_slot(b);
+    // SAFETY: restore the fixture clock before releasing the test lock.
+    unsafe { fixture_clock_stop_host_time(false) };
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -7748,7 +7803,7 @@ pub(crate) unsafe fn activate_runtime(
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     bar2_plan: &nv_rs_core::mmu::bar2_setup::Plan,
-) -> Result<(), i32> {
+) -> Result<Option<nv_rs_core::rmapi::nvml_ctrl::Gv100HwmonLimits>, i32> {
     // SAFETY: Caller holds the RM API lock, which keeps the node and PCI registration live.
     // The guard serializes node and engine access and is dropped before BAR1 publication.
     unsafe {
@@ -7835,7 +7890,7 @@ unsafe fn finish_runtime_activation(
     clamped_vram: u64,
     pma_window: (u64, u64),
     nvlink_ready: bool,
-) -> Result<(), i32> {
+) -> Result<Option<nv_rs_core::rmapi::nvml_ctrl::Gv100HwmonLimits>, i32> {
     // SAFETY: The RM API lock keeps node_ptr and pci live. The node guard serializes access to
     // the node, engines, CE state and InfoROM scratch until they are no longer borrowed.
     unsafe {
@@ -7882,6 +7937,7 @@ unsafe fn finish_runtime_activation(
         let mut thermal_policy = None;
         let mut fan_tests = None;
         let mut is_gv100 = false;
+        let mut hwmon_thermal_limits = None;
         let mut vbios_power_limits: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> = None;
         let mut gv100_reg: Option<([u8; 16], u32)> = None;
         let function = gp100_inforom_pci_function(node, gpu_id);
@@ -7926,6 +7982,12 @@ unsafe fn finish_runtime_activation(
             vbios_power_limits = power_limits;
             f.thermal_event_regs =
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
+            // Use the decode from this activation. RM may retain an older table for its callers.
+            hwmon_thermal_limits = f
+                .thermal_event_regs
+                .as_ref()
+                .zip(thermal_policy.as_ref())
+                .and_then(|(regs, policy)| regs.gv100_hwmon_limits(policy.as_ref()));
             refresh_live_pcie_link_caps(f, pci);
             refresh_flash_inforom(f, gpu_id, function, try_rd);
             inforom::activate_tesla_clocks(f, gpu_id, function, try_rd);
@@ -7992,8 +8054,8 @@ unsafe fn finish_runtime_activation(
             publish_vbios_fan_tests_storage(node_ptr, gpu_id, fan_tests.as_ref());
         }
         flush_gpu_cache(node_ptr, gpu_id);
+        Ok(hwmon_thermal_limits)
     }
-    Ok(())
 }
 
 /// Flushes cached RM responses after publication. Caller holds the RM API lock and passes the live node.
@@ -19753,6 +19815,16 @@ unsafe fn execute(
             }
         }
         if escape == nv_rs_core::rmapi::escape::RM_CONTROL && control_node && top.len() == 0x20 {
+            #[cfg(not(nv_rs_edu_guest))]
+            if nv_rs_core::le::idx::u32(top, 8) == nv_rs_core::rmapi::gpu::CMD_THERMAL_CHANNEL_GET_STATUS
+                && let Some(object) = (*node).classes.find(
+                    nv_rs_core::le::idx::u32(top, 0), nv_rs_core::le::idx::u32(top, 4),
+                )
+                && let Some(facts) = (*node).gpus.facts_mut(object.gpu_id)
+                && facts.is_gv100()
+            {
+                facts.gv100_hotspot = live_gv100_hotspot(object.gpu_id);
+            }
             let call = Call {
                 caller,
                 escape,
@@ -20953,20 +21025,17 @@ fn auto_default_version_for_abi(abi: nv_rs_core::gpu::gsp_rpc::GspAbiVersion) ->
             // Probe both the stock `nvidia/` and private `nvdriver/` firmware namespaces
             // (matching `nv_rs_request_gsp_firmware` in `firmware_store.h`).
             // SAFETY: Each argument is a static NUL-terminated C string literal.
-            let has_178 = unsafe {
-                nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_ga10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_ga10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_tu10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_tu10x.bin\0".as_ptr())
-            };
+            // A probe that fails counts as not installed here: the 580.178.04 default is then the one kept.
+            let found = |name: &[u8]| firmware_probe(name) == FirmwareProbe::Installed;
+            let has_178 = found(b"nvidia/580.178.04/gsp_ga10x.bin\0")
+                || found(b"nvdriver/580.178.04/gsp_ga10x.bin\0")
+                || found(b"nvidia/580.178.04/gsp_tu10x.bin\0")
+                || found(b"nvdriver/580.178.04/gsp_tu10x.bin\0");
             if !has_178 {
-                // SAFETY: Each argument is a static NUL-terminated C string literal.
-                let has_196 = unsafe {
-                    nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_ga10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_ga10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_tu10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_tu10x.bin\0".as_ptr())
-                };
+                let has_196 = found(b"nvidia/580.196.07/gsp_ga10x.bin\0")
+                    || found(b"nvdriver/580.196.07/gsp_ga10x.bin\0")
+                    || found(b"nvidia/580.196.07/gsp_tu10x.bin\0")
+                    || found(b"nvdriver/580.196.07/gsp_tu10x.bin\0");
                 if has_196 {
                     return b"580.196.07";
                 }
@@ -21143,7 +21212,7 @@ static TEST_FIRMWARE_PROBES: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(all(not(nv_rs_edu_guest), test))]
-unsafe fn nv_rs_firmware_installed(name: *const u8) -> bool {
+unsafe fn nv_rs_firmware_installed(name: *const u8) -> i32 {
     assert!(
         !TEST_VERSION_LOCK_HELD.with(|held| held.get()),
         "nv_rs_firmware_installed must not run while nv_rs_version_lock_mtx is held"
@@ -21152,11 +21221,64 @@ unsafe fn nv_rs_firmware_installed(name: *const u8) -> bool {
     if TEST_FW_196_ONLY.load(core::sync::atomic::Ordering::Acquire) && !name.is_null() {
         // SAFETY: Test callers always pass a valid NUL-terminated static C string literal.
         let path = unsafe { core::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
-        return path
-            .windows(b"580.196.07".len())
-            .any(|w| nv_rs_core::le::idx::eq(w, b"580.196.07"));
+        return i32::from(
+            path.windows(b"580.196.07".len())
+                .any(|w| nv_rs_core::le::idx::eq(w, b"580.196.07")),
+        );
     }
-    false
+    0
+}
+
+/// What a firmware probe found: the file is there, it is not, or the probe itself failed (the kernel could not
+/// allocate its lookup buffers, so nothing is known about the file).
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirmwareProbe {
+    Installed,
+    Absent,
+    Error,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl FirmwareProbe {
+    /// Both files are installed. An error in either is an error, which a plain `&&` of two bools could not tell
+    /// from an absent file.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Error, _) | (_, Self::Error) => Self::Error,
+            (Self::Installed, Self::Installed) => Self::Installed,
+            _ => Self::Absent,
+        }
+    }
+}
+
+/// Probes the NUL-terminated firmware path `name` (`nv_rs_firmware_installed`): an empty name is absent.
+#[cfg(not(nv_rs_edu_guest))]
+fn firmware_probe(name: &[u8]) -> FirmwareProbe {
+    if name.is_empty() {
+        return FirmwareProbe::Absent;
+    }
+    // SAFETY: `name` is a NUL-terminated firmware path of a profile or a static C string literal, borrowed for the call.
+    match unsafe { nv_rs_firmware_installed(name.as_ptr()) } {
+        1 => FirmwareProbe::Installed,
+        0 => FirmwareProbe::Absent,
+        _ => FirmwareProbe::Error,
+    }
+}
+
+#[cfg(all(not(nv_rs_edu_guest), test))]
+mod firmware_probe_tests {
+    use super::FirmwareProbe::{Absent, Error, Installed};
+
+    #[test]
+    fn a_failed_probe_is_not_taken_for_an_absent_file() {
+        assert_eq!(Installed.and(Installed), Installed);
+        assert_eq!(Installed.and(Absent), Absent);
+        assert_eq!(Absent.and(Installed), Absent);
+        assert_eq!(Installed.and(Error), Error);
+        assert_eq!(Error.and(Absent), Error);
+        assert_eq!(Absent.and(Error), Error);
+    }
 }
 
 /// `nv_rs_profile_select` result bits for a selected profile (the `NV_RS_PROFILE_*` of `kernel-open/nvidia/rmapi_node.c`).
@@ -21169,6 +21291,8 @@ const PROFILE_GB20X_NAMED: i32 = 4;
 const PROFILE_GB20X: i32 = 8;
 /// The profile's TU10x container pair (`gsp_tu10x.bin`, `ucodes_tu10x.bin`) is installed.
 const PROFILE_TU10X: i32 = 16;
+/// A firmware file of the profile could not be checked (`FirmwareProbe::Error`): its bits above are not known absent.
+const PROFILE_PROBE_FAILED: i32 = 32;
 
 /// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
 /// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GA10x pair is
@@ -21177,8 +21301,9 @@ const PROFILE_TU10X: i32 = 16;
 /// `version` and its open report items to `open_items`. With a profile it returns `PROFILE_SELECTED` and the
 /// `PROFILE_*` bits of the firmware that is installed (an explicitly requested profile is selected even without any:
 /// the firmware is loaded at the first open, so the operator may still install it; the caller warns about what is
-/// missing). Otherwise 0 for the 580 path, -1 for a release no profile covers, -2 for `auto` without an installed
-/// GA10x pair (both keep the 580 path). Called once during module init, before
+/// missing; a file whose probe failed sets `PROFILE_PROBE_FAILED`). Otherwise 0 for the 580 path, -1 for a release no
+/// profile covers, -2 for `auto` without an installed GA10x pair, -3 for `auto` stopped by a probe that failed (each
+/// keeps the 580 path). Called once during module init, before
 /// `nv_rs_rmapi_set_driver_version` (whose `auto` default follows the interface) and before the device nodes are
 /// registered.
 ///
@@ -21201,30 +21326,54 @@ pub unsafe extern "C" fn nv_rs_profile_select(
     } else {
         unsafe { core::slice::from_raw_parts(value, len) }
     };
-    // an empty name (no such file in the release) is not installed
-    let installed = |name: &[u8]| !name.is_empty() && unsafe { nv_rs_firmware_installed(name.as_ptr()) };
+    // an empty name (no such file in the release) is absent
+    let installed = |name: &[u8]| firmware_probe(name);
     // a whole firmware set the boot loads (GSP-RM image and the boot ucodes): a partial install would commit the
     // release's userspace interface and then fail at the first open
-    let pair = |set: &profile::FirmwareSet| installed(set.gsp) && installed(set.ucodes);
+    let pair = |set: &profile::FirmwareSet| installed(set.gsp).and(installed(set.ucodes));
     // GB20x also needs the FMC and bootloader; they are reported, not required
     let readiness = |i: usize| {
         let fw = &PROFILES[i].firmware;
         let named = !fw.gsp_fmc_gb20x.is_empty() && !fw.gsp_bootloader_gb20x.is_empty();
-        let gb20x = installed(fw.gsp_fmc_gb20x) && installed(fw.gsp_bootloader_gb20x);
+        let ga10x = pair(&fw.ga10x);
+        let tu10x = pair(&fw.tu10x);
+        let gb20x = installed(fw.gsp_fmc_gb20x).and(installed(fw.gsp_bootloader_gb20x));
+        let failed = [ga10x, tu10x, gb20x].contains(&FirmwareProbe::Error);
         PROFILE_SELECTED
-            | if pair(&fw.ga10x) { PROFILE_GA10X } else { 0 }
-            | if pair(&fw.tu10x) { PROFILE_TU10X } else { 0 }
+            | if ga10x == FirmwareProbe::Installed { PROFILE_GA10X } else { 0 }
+            | if tu10x == FirmwareProbe::Installed { PROFILE_TU10X } else { 0 }
             | if named { PROFILE_GB20X_NAMED } else { 0 }
-            | if gb20x { PROFILE_GB20X } else { 0 }
+            | if gb20x == FirmwareProbe::Installed { PROFILE_GB20X } else { 0 }
+            | if failed { PROFILE_PROBE_FAILED } else { 0 }
     };
     let (index, result) = match profile::request(value) {
         Request::R580 => (None, 0),
         Request::Unknown => (None, -1),
         Request::Profile(i) => (Some(i), readiness(i)),
-        Request::Auto => match profile::newest_first().find(|&i| pair(&PROFILES[i].firmware.ga10x)) {
-            Some(i) => (Some(i), readiness(i)),
-            None => (None, -2),
-        },
+        Request::Auto => {
+            // Fail closed: a GA10x pair that cannot be checked is not known absent, so no older release is chosen
+            // in its place (-3); only a pair known absent moves on to the next release.
+            let mut chosen = None;
+            let mut failed = false;
+            for i in profile::newest_first() {
+                match pair(&PROFILES[i].firmware.ga10x) {
+                    FirmwareProbe::Installed => {
+                        chosen = Some(i);
+                        break;
+                    }
+                    FirmwareProbe::Absent => {}
+                    FirmwareProbe::Error => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            match (chosen, failed) {
+                (Some(i), _) => (Some(i), readiness(i)),
+                (None, true) => (None, -3),
+                (None, false) => (None, -2),
+            }
+        }
     };
     profile::select(index);
     if let Some(i) = index {
