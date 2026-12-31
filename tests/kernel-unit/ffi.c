@@ -2282,9 +2282,11 @@ int nv_rs_pci_bar1_wc_write_vram_ptes(void *pci, u64 rel_off, u64 phys_start, u6
 /* The BAR2 mapping: 'm' with the offset it starts at, 'u' when it goes. */
 int nv_rs_pci_bar2_wc_map(void *pci, u64 start, u64 bytes) { (void)pci; log_access('m', start, (u32)bytes); return 0; }
 void nv_rs_pci_bar2_wc_unmap(void *pci) { (void)pci; log_access('u', 0, 0); }
-/* The uncached BAR2 mapping the probe reads through. Its reads and writes (nv_rs_pci_bar2_read32/write32) are the Rust mock's in rmapi_engine.rs. */
-int nv_rs_pci_bar2_map(void *pci, u64 bytes) { (void)pci; (void)bytes; return 0; }
-void nv_rs_pci_bar2_unmap(void *pci) { (void)pci; }
+/* The uncached BAR2 mapping the probe reads through. Its reads and writes (nv_rs_pci_bar2_read32/write32) are the Rust mock's in rmapi_engine.rs, which asks for the mapping. */
+static void *bar2_mapped;
+int nv_rs_pci_bar2_map(void *pci, u64 bytes) { (void)bytes; bar2_mapped = pci; return 0; }
+void nv_rs_pci_bar2_unmap(void *pci) { if (bar2_mapped == pci) bar2_mapped = NULL; }
+bool fixture_pci_bar2_mapped(void *pci) { return pci && bar2_mapped == pci; }
 void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
 static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
 struct nv_rs_pci;
