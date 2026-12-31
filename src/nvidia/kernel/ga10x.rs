@@ -8183,7 +8183,8 @@ pub(crate) fn gsp_enabled() -> bool {
 pub extern "C" fn nv_rs_sample_channels() -> bool {
     let mut any = false;
     each_active(|g| {
-        any |= crate::ga10x_objects::sample_channels(g, g.pci_suspended());
+        let asleep = g.pci_suspended();
+        any |= crate::ga10x_objects::sample_channels(g, asleep);
     });
     any
 }
