@@ -2022,12 +2022,12 @@ Existing entries keep their original numbers.
   No request above 8 GiB moves mapped memory, no mapped object above 8 GiB moves, and one request moves at most
   64 objects. Only what the free memory lacks moves, also when others take what became free meanwhile, nothing more once
   others have made room, and nothing when
-  all that can move is not enough. The copy goes in
-  parts of 32 MiB. Between two parts other programs make their driver calls, while those of the process that owns the
-  memory wait for the end, as its channels do: 0.45 s for a block of 4.35 GiB, and as long for its
-  return in a build with #4304. Without it the lookup of the DMA addresses adds 0.18 s, under the locks. The move is given
-  up, and the memory stays where it was, when the memory gets another user or a mapping meanwhile, also one that goes
-  again, when a control starts a channel of its space, when another process makes a driver call for its client, when the memory or its mappings are no longer the same at the
+  all that can move is not enough. The copy goes in parts of 32 MiB. Between two parts other programs make their
+  driver calls, while those of the process that owns the memory wait for the end, as its channels do: 0.45 s for a
+  block of 4.35 GiB, and as long for its return. The move is given up, and the memory stays where it was, when the
+  memory gets another user or a mapping meanwhile, also one that goes again, when a control starts a channel of its
+  space, when another process makes a driver call for its client, when the memory or its mappings are no longer the
+  same at the
   end, or when the UVM lock stays busy for more than 2 s then. The old system pages are freed after the return. New
   ones take another 0.8 s, got and mapped for the GPU before the copy while others can make driver calls; what moves is chosen again after that. If that has another size, or the GPU was removed and probed
   again meanwhile, the pages are freed and got again, once. Memory in several pieces moves too, one copy for each. If it
@@ -2099,7 +2099,7 @@ Existing entries keep their original numbers.
   came back, and it started beside an idle one with 5 GiB, of which 6 blocks of 512 MiB left. Same answers, 75 tokens
   per second; 2.7 from system memory. While an NVMe drive read into a block through a dma-buf (2026-12-27), a program
   without GPU work and so idle, 4 other blocks moved and that one stayed; after the export had ended it moved too.
-  The copy in parts (2026-12-31, 620.73.04 firmware, build with #1818 and #4304): while the block of 4.35 GiB of
+  The copy in parts (2026-12-31, 620.73.04 firmware, build with #1818): while the block of 4.35 GiB of
   llama.cpp moved, the longest wait of another program for the driver was 23 ms on the way out and 13 ms on the way
   back, after 0.35 s before. A part held the lock for 2.6 ms, once for 36 ms at the begin of a return; the page table
   entries of 512 MiB of graphics memory for 21 ms. The owner got work or was killed in the middle of moves in both

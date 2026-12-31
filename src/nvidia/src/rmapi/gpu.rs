@@ -10628,6 +10628,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }) {
             return None;
         }
+        // One slot is for the move that is running, if there is one: `abandon_move` needs it.
+        if !self
+            .pending_evictions
+            .reserve_extra(1 + usize::from(self.is_moving()))
+        {
+            return None;
+        }
         let slot = self.pending_evictions.alloc_slot()?;
         let dma = memory::System::migration_dma::<A>(os, source.gpu, pages, source.size).ok()?;
         self.migrate(os, engine, slot, source, target, dma.as_slice())
@@ -10763,8 +10770,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             done: 0,
             disturbed: core::sync::atomic::AtomicBool::new(false),
         });
-        // Room for the note of `start_space`.
+        // Room for the notes of `start_space` and `abandon_move`.
         if self.stopped_spaces.alloc_slot().is_some()
+            && self.pending_evictions.reserve_extra(1)
             && self.set_space_running(engine, source.gpu, space, false)
         {
             return Ok(source);
@@ -10914,7 +10922,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 self.start_space(engine, source.gpu, space);
             }
             self.memory.touch_object(source.client, source.handle);
-            // Without room for the note they stay for good.
+            // `begin` has made the room.
             if let Some(slot) = self.pending_evictions.alloc_slot() {
                 self.pending_evictions[slot] = Some((source, target));
             }

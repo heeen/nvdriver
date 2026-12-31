@@ -21838,16 +21838,20 @@ unsafe fn give_way() {
 #[inline(never)]
 unsafe fn copy_in_parts(gpu: u32, pins: &MappedPins) -> Option<u64> {
     /// A managed mmap can hold the UVM lock for seconds.
-    const COMMIT_TRIES: u32 = 4000;
+    const COMMIT_WAIT_NS: u64 = 2_000_000_000;
     // SAFETY: the node's lock is held here and after each `give_way`, and no reference into the node lives across one.
     unsafe {
         let mut bytes = None;
         while let Some(last) = copy_part(gpu) {
             if last {
-                for _ in 0..COMMIT_TRIES {
+                let deadline = crate::ga10x_gsp::now_ns().saturating_add(COMMIT_WAIT_NS);
+                loop {
                     let ended = with_uvm_lock(|| Some(crate::uvm_node::commit_move(gpu, pins)));
                     if let Some(moved) = ended {
                         bytes = moved;
+                        break;
+                    }
+                    if crate::ga10x_gsp::now_ns() >= deadline {
                         break;
                     }
                     give_way();
@@ -22051,7 +22055,7 @@ use nv_rs_core::rmapi::memory::Stay;
 
 /// The largest request that memory moves for, and the largest object that moves for it. The program that owns it stands
 /// still for the copy, and the requester waits. Measured on an RTX 2080 over PCIe 3.0 x16 with a block of 4.35 GiB:
-/// 0.45 s, after 0.8 s to get the system pages, and as long on its way back in a build with #4304.
+/// 0.45 s, after 0.8 s to get the system pages, and as long on its way back.
 /// shortcut: so nothing larger moves; raise it when a program needs that and can wait.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const MAPPED_MOVE_MAX: u64 = 8 << 30;

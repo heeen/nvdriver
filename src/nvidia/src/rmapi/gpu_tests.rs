@@ -28230,7 +28230,8 @@ mod pr10_tests {
         let space = |_: &memory::Object, _: &[u32]| Ok(SPACE);
         let begun = classes.begin_move(&mut os, &mut eng, gpu, &mut pins, &space);
         assert_eq!(begun, Ok(Some(source)));
-        classes.abandon_move(None);
+        // Also without memory for the note.
+        crate::rmapi::slab::without_growth(|| classes.abandon_move(None));
         assert_eq!((classes.is_moving(), os.freed_pages.len()), (false, 0));
         assert_eq!(eng.space_runs, [(SPACE, false, 0)], "no channel to start");
         classes.release_stopped_evictions(&mut os, &mut eng, gpu);
