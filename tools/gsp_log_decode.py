@@ -288,6 +288,11 @@ class RingCursor:
             spans.append((stop, hi))
         if spans and spans[-1][0] == stop and start is None and LOG_LOST_POISON not in map(q, range(*spans[-1])):
             spans.pop()
+        # A live ring read while GSP-RM booted again has poisoned slots with `lost` 0: a LibOS2 record at qword 0 may then
+        # be what is left of a record's arguments.
+        if start == end == 0 and recs and not packed and any(q(i) == LOG_LOST_POISON for i in range(put)):
+            ts, _, site, args = recs[0]
+            recs[0] = ts, 0xFF, site, args
         if not packed:
             votes = _counts(recs)
             self.batch = (put, votes)

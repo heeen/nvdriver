@@ -48,6 +48,12 @@ class LibOS2Split(unittest.TestCase):
         recs = g.records(ring(32, [q for ts in range(100, 600, 100) for q in (SITE, ts)] + [SITE + 8, 600]))
         self.assertEqual([task for _, task, _, _ in recs], [0] * 5 + [0xFF])
 
+    def test_poison_makes_the_first_record_uncertain_when_nothing_is_counted_lost(self):
+        # a live ring cut off by a reboot: `lost` is 0 and [SITE, 5] are the arguments of a poisoned record
+        poison = g.LOG_LOST_POISON
+        self.assertEqual(g.records(ring(16, [SITE, 5, poison, poison, poison, poison])), [(5, 0xFF, SITE, [])])
+        self.assertEqual(g.records(ring(16, [SITE, 5])), [(5, 0, SITE, [])])
+
     def test_lost_qwords_leave_the_start_unknown(self):
         self.assertEqual(g.records(ring(16, [SITE, 1_000]), lost=4), [])
 
@@ -379,6 +385,14 @@ class LibOS3Poison(unittest.TestCase):
         recs = g.records(ring(32, [older, 10] + [poison] * 20 + [rec, 30]), lost=20)
         self.assertEqual([r[0] for r in recs], [10])
         self.assertEqual(recs[0][3], [])
+
+    def test_older_gap_does_not_unmark_packed_fragments(self):
+        # the walk crosses an older gap and probes [7, 8] last, which would read as LibOS2; the fragments at
+        # 10 and 20 are the arguments of a record that lost its metadata, so they stay uncertain
+        meta, poison = self.packed(2), g.LOG_LOST_POISON
+        qwords = [7, 8, poison, poison, meta, 10, meta, 20, poison, poison, meta, 40]
+        recs = g.records(ring(32, qwords), lost=4)
+        self.assertEqual([(r[0], r[1]) for r in recs], [(10, 0xFF), (20, 0xFF), (40, 3)])
 
 
 if __name__ == "__main__":
