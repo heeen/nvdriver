@@ -7870,7 +7870,8 @@ impl Ga10xGsp {
     /// `EXEC_GENERIC_BOOTLOADER` (Turing) run; other kernel-side commands are only logged in this boot-only mode;
     /// refusals are logged as the reference does.
     ///
-    /// A failed or refused falcon command stops the transport ([`Self::failed_falcon_request`]).
+    /// A failed or refused falcon command blocks suspend confirmation, and with `gsp_strict=1` also stops the transport
+    /// ([`Self::failed_falcon_request`]).
     #[inline(never)]
     fn gmc_event_gmc(&mut self, command: u32, size: u32) -> Result<(), i32> {
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
