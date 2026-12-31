@@ -33,6 +33,9 @@ That is the bit the device tables of the P100 and the RTX 2080 name for the IOCT
   and delays, no check of MINION's status): GSP-RM 620.73.04 and 620.85.02 come back. Without the reset 620.73.04 failed
   twice; with a function level reset of the GPU before the load it came back too. 620.85.02 was not tried without it.
 - GSP-RM 580.178.04 comes back without the reset.
+- The unit's own table (from `0xa00000`) names two links, with their DLPL at `0xa10000` and `0xa18000` (type 11), as on
+  GV100. Without a bridge their states read `0xbadf5602` and `0xbadf5601`, so the check for an active link must not take
+  the low byte of an error word.
 
 GSP-RM's two flags also mean that NVIDIA does not use this unit reset on Turing. We found no reason for it. The runs above
 show that it works on a TU104 without a bridge, not more.

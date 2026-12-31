@@ -11,7 +11,8 @@ use crate::gpu::intr_routing::for_each_ptop_chain;
 use crate::gpu::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE;
 use crate::gpu::mc_reset::PMC_ENABLE;
 use crate::gpu::nvlink_gv100::{
-    link_state, GV100_MAX_LINKS, IOCTRL_BASE, LINK_STATE_ACTIVE, MINION_STATUS,
+    dlpl_base, DLPL_LINK_STATE, GV100_MAX_LINKS, IOCTRL_BASE, LINK_STATE_HWCFG, LINK_STATE_INIT,
+    LINK_STATE_SWCFG, MINION_STATUS,
 };
 use crate::gpu::registers::RegisterIo;
 use crate::rmapi::status::INVALID_STATE;
@@ -73,6 +74,16 @@ fn find<R: RegisterIo>(io: &mut R) -> Result<Option<Unit>, NvStatus> {
     Ok(unit)
 }
 
+/// Whether a link in this state is not trained. The other states are ACTIVE, SLEEP, two of recovery and TRAIN
+/// (`NV_NVLDL_TOP_LINK_STATE` of the NVSwitch lr10, `dev_nvldl_ip.h` in the open 620.85.02; Turing's is not published).
+fn is_down(state: u8) -> bool {
+    const FAULT: u8 = 4;
+    matches!(
+        state,
+        LINK_STATE_INIT | LINK_STATE_HWCFG | LINK_STATE_SWCFG | FAULT
+    )
+}
+
 /// Turns the NVLink unit off and on again if MINION runs and no link is up (stock divergence SD-5338). An error means
 /// that nothing was changed.
 pub fn reset_running_minion<R: RegisterIo>(
@@ -93,8 +104,16 @@ pub fn reset_running_minion<R: RegisterIo>(
     if before & 0xff == 0 {
         return Ok(Outcome::NotRunning);
     }
-    if (0..GV100_MAX_LINKS).any(|link| link_state(io, link as u8) == LINK_STATE_ACTIVE) {
-        return Ok(Outcome::LinkActive(unit));
+    for link in 0..GV100_MAX_LINKS as u8 {
+        let state = io.read32(dlpl_base(link) + DLPL_LINK_STATE)?;
+        if state == u32::MAX {
+            return Err(INVALID_STATE);
+        }
+        // A TU104 has the links of the GV100 addresses 0 and 1. Without a bridge their states read 0xbadf5602 and
+        // 0xbadf5601, and those of the links it does not have 0xbadf5040: an error word is no link.
+        if !is_pri_fault_word(state) && !is_down(state as u8) {
+            return Ok(Outcome::LinkActive(unit));
+        }
     }
     io.write32(PMC_ENABLE, enabled & !bit)?;
     // reading back pushes the write out before the delay; whatever it gives, the unit is turned on again
@@ -124,7 +143,6 @@ mod tests {
     extern crate std;
 
     use super::*;
-    use crate::gpu::nvlink_gv100::{dlpl_base, DLPL_LINK_STATE};
     use std::{cell::RefCell, rc::Rc, vec::Vec};
 
     /// The IOCTRL record of a Tesla P100's table after an empty word; the RTX 2080 names the same base and bit.
@@ -146,8 +164,8 @@ mod tests {
         minion: u32,
         /// `NV_PMC_ENABLE` ignores the write that turns the unit on again.
         stuck_off: bool,
-        /// The link whose DLPL state reads ACTIVE; the other links read INIT.
-        active_link: Option<u8>,
+        /// The DLPL states of the links.
+        links: [u32; GV100_MAX_LINKS],
         /// MINION's status after the reset.
         after: u32,
         /// This write (from 0) and the later ones fail.
@@ -172,14 +190,12 @@ mod tests {
                 PMC_ENABLE => self.enabled,
                 MINION_STATUS if self.enabled & BIT == 0 => 0xbadf_1100,
                 MINION_STATUS => self.minion,
-                _ if link_state_offset(offset).is_some() => {
-                    if link_state_offset(offset) == self.active_link {
-                        u32::from(LINK_STATE_ACTIVE)
-                    } else {
-                        0
-                    }
-                }
-                _ => self.table[((offset - NV_PTOP_DEVICE_INFO_BASE) / 4) as usize],
+                _ => match (0..GV100_MAX_LINKS)
+                    .find(|&link| dlpl_base(link as u8) + DLPL_LINK_STATE == offset)
+                {
+                    Some(link) => self.links[link],
+                    None => self.table[((offset - NV_PTOP_DEVICE_INFO_BASE) / 4) as usize],
+                },
             })
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -199,11 +215,6 @@ mod tests {
         }
     }
 
-    /// The link that a DLPL state register belongs to.
-    fn link_state_offset(offset: u32) -> Option<u8> {
-        (0..GV100_MAX_LINKS as u8).find(|&link| dlpl_base(link) + DLPL_LINK_STATE == offset)
-    }
-
     fn card(record: &[u32], enabled: u32, minion: u32) -> Card {
         let mut table = [0; 64];
         table[..record.len()].copy_from_slice(record);
@@ -211,7 +222,15 @@ mod tests {
             table,
             enabled,
             minion,
-            active_link: None,
+            // an RTX 2080 without a bridge
+            links: [
+                0xbadf_5602,
+                0xbadf_5601,
+                0xbadf_5040,
+                0xbadf_5040,
+                0xbadf_5040,
+                0xbadf_5040,
+            ],
             stuck_off: false,
             after: 0,
             failing_write: usize::MAX,
@@ -255,14 +274,31 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_with_an_active_link_is_left_alone() {
+    fn a_unit_with_a_link_that_is_up_is_left_alone() {
+        // active, asleep, in recovery, in training; the last read gives nothing at all
+        for (state, outcome) in [
+            (0x3, Ok(Outcome::LinkActive(UNIT))),
+            (0x5, Ok(Outcome::LinkActive(UNIT))),
+            (0x8, Ok(Outcome::LinkActive(UNIT))),
+            (0xb, Ok(Outcome::LinkActive(UNIT))),
+            (u32::MAX, Err(INVALID_STATE)),
+        ] {
+            let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
+            io.links[1] = state;
+            assert_eq!(reset_running_minion(&mut io, |_| ()), outcome, "{state:#x}");
+            assert!(io.writes.is_empty(), "{state:#x}");
+        }
         let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
-        io.active_link = Some(2);
-        assert_eq!(
-            reset_running_minion(&mut io, |_| ()),
-            Ok(Outcome::LinkActive(UNIT))
-        );
+        io.failing_read = dlpl_base(1) + DLPL_LINK_STATE;
+        assert_eq!(reset_running_minion(&mut io, |_| ()), Err(INVALID_STATE));
         assert!(io.writes.is_empty());
+        // down, in fault, and an error word that ends like ACTIVE
+        for state in [0, 1, 2, 4, 0xbadf_5603] {
+            let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
+            io.links[1] = state;
+            let outcome = reset_running_minion(&mut io, |_| ());
+            assert!(matches!(outcome, Ok(Outcome::Reset { .. })), "{state:#x}");
+        }
     }
 
     #[test]

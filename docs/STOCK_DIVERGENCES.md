@@ -7035,19 +7035,21 @@ Existing entries keep their original numbers.
   (`g_kernel_nvlink_nvoc.c:233-241`). A second flag in GSP-RM allows that reset; it is off for Turing too, without a reason
   that we found.
 - **nvdriver:** on Turing with a GMCAPI release, if MINION runs when GSP-RM is about to start, the unit's bit in
-  `NV_PMC_ENABLE` (from `NV_PTOP_DEVICE_INFO`) is turned off and on again.
+  `NV_PMC_ENABLE` (from `NV_PTOP_DEVICE_INFO`) is turned off and on again. While a link of the unit is up it is left
+  alone, as the reset would drop the link; a sleep then fails, as without the reset.
 - **Why:** a GSP-RM that finds MINION running never fetches its image. After a sleep MINION is stopped, GSP-RM wants to
   load the image, but the files of its boot are freed by then: it fails with status 0x75 and does not come back.
 - **Stock's likely reason:** guess: stock is rarely unloaded, so the first GSP-RM after power-on is the one that sleeps,
   and it has loaded the image itself. A stock reload followed by a sleep should fail the same way; not tried.
 - **Suspect it when:** NVLink between two Turing GPUs drops when nvidia_rs starts on one of them, or the log has
   `NVLink unit did not come back on after its reset` or `NVLink unit is off in NV_PMC_ENABLE`. The other way round, when
-  GSP-RM does not return from a sleep: `NVLink unit not reset` means that the reset did not run, `MINION not
-  confirmed as stopped` that it may have had no effect.
+  GSP-RM does not return from a sleep: `NVLink unit not reset` and `NVLink unit left alone, a link is up` mean that
+  the reset did not run, `MINION not confirmed as stopped` that it may have had no effect.
 - **Code:** `src/nvidia/src/gpu/nvlink_reset.rs` (`reset_running_minion`), `src/nvidia/kernel/ga10x_gsp.rs`
   (`reset_nvlink_unit`, stock divergence SD-5338).
 - **Status:** open. Shown to work on a TU104 without an NVLink bridge. Not tested with a bridge, or
-  with 615.71.09 and 621.73.03, which get the reset too, or with a unit that stays off.
+  with 615.71.09 and 621.73.03, which get the reset too, or with a unit that stays off. That a link that is up is seen
+  is only unit tested: with a bridge its state could read as an error word at that time, which counts as no link.
   Evidence: `reports/gsp-620-nvlink-minion-rea/`.
 
 ## NVDEC, SEC2, and Falcon
