@@ -147,16 +147,21 @@ static struct nv_rs_pci lease;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 typedef enum { PCI_ERS_RESULT_DISCONNECT, PCI_ERS_RESULT_RECOVERED } pci_ers_result_t;
-enum { NV_RS_PM_QUARANTINE_NONE, NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS, NV_RS_PM_QUARANTINE_PERMANENT };
+enum { NV_RS_PM_QUARANTINE_NONE, NV_RS_PM_QUARANTINE_PERMANENT };
 static bool straps_untouched(void) { return !(mmio[0x10100c / 4] & BIT(31)); }
 /* An open or a boot that is still running uses BAR0: the strap restore, which stops decode, must not have started. */
-#define wait_event_timeout(queue, condition, left) (assert(straps_untouched()), booting = false, (condition))
 static bool booting, quarantined;
 static int cleanups;
 static void *pci_get_drvdata(struct pci_dev *p) { return p; }
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *p) { (void)p; return 0x100; }
 static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, int ms) { (void)o; (void)ms; assert(straps_untouched()); return true; }
-static u32 nv_rs_gpu_pm_quarantine_state(u32 id) { (void)id; return booting ? NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS : quarantined ? NV_RS_PM_QUARANTINE_PERMANENT : NV_RS_PM_QUARANTINE_NONE; }
+static u32 nv_rs_aer_quarantine_state(u32 id, struct nv_rs_pci *l, unsigned long deadline)
+{
+    (void)id; (void)l; (void)deadline;
+    assert(!booting || straps_untouched());
+    booting = false; /* the boot ends within the wait */
+    return quarantined ? NV_RS_PM_QUARANTINE_PERMANENT : NV_RS_PM_QUARANTINE_NONE;
+}
 static void nv_rs_gpu_pm_retry_retained_cleanup(u32 id) { (void)id; cleanups++; }
 static void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *o) { return o; }
 static bool nv_rs_gpu_is_diagnostic_only(const void *state) { (void)state; return false; }
@@ -182,6 +187,8 @@ static void nv_rs_pci_close_access(struct nv_rs_pci *l) { (void)l; access_blocke
 static bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *l, bool frozen, unsigned long deadline) { (void)frozen; (void)deadline; return l && access_blocked && access_drains; }
 #define jiffies 0ul
 #define msecs_to_jiffies(ms) (ms)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
+#define time_before(a, b) ((long)((a) - (b)) < 0)
 #define NV_RS_AER_OFFLINE_TIMEOUT_MS 1000
 static pci_ers_result_t nv_rs_aer_disconnect(struct pci_dev *p, struct nv_rs_gpu_owner *o, u32 id) { (void)p; (void)o; (void)id; return PCI_ERS_RESULT_DISCONNECT; }
 static void nv_rs_rmapi_runtime_userd_ready(u32 id, bool resumed) { (void)id; (void)resumed; }
