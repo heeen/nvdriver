@@ -473,6 +473,41 @@ class Drain(unittest.TestCase):
         self.assertEqual([n for n in notes if n.endswith(d.HELD_NOTE)], [])
         gpu.close()
 
+    def test_a_reboot_forgets_the_argument_counts(self):
+        ring = Ring("LOGRM", 67, False)
+        gpu = self.gpu()
+        for _ in range(3):  # a batch counts once the next one follows it
+            for _ in range(4):
+                ring.record(0x600_0000, [1])
+            write_stream(self.path, [ring])
+            gpu.poll()
+        ring.restart()  # a firmware whose record at the same address has two arguments
+        for _ in range(3):
+            ring.record(0x600_0000, [1, 2])
+        write_stream(self.path, [ring])
+        lines = gpu.poll()
+        self.assertEqual([r[3] for r in parsed(lines)[0]], [[1, 2]] * 3)
+        self.assertEqual([line for line in lines if "?" in line], [])
+        gpu.close()
+
+    def test_a_ring_held_in_the_last_boot_is_held_once_in_this_one(self):
+        ring, _ = self.rings()
+        gpu = self.gpu()
+        for boot in range(2):  # each boot's newest record is unreadable at its first poll
+            for _ in range(boot + 1):
+                ring.record(0x1000, [1])
+            lo = ring.put - 3
+            keep = list(ring.slots)
+            ring.poison(lo, ring.put)
+            write_stream(self.path, [ring])
+            self.assertEqual(parsed(gpu.poll())[0], [], boot)
+            if boot == 0:
+                ring.restart()
+        ring.slots = keep
+        write_stream(self.path, [ring])
+        self.assertEqual([r[3] for r in parsed(gpu.poll())[0]], [[1], [1]])
+        gpu.close()
+
     def test_first_held_loss_survives_restart(self):
         ring, _ = self.rings()
         ring.record(0x1000, [])
@@ -1483,12 +1518,20 @@ class Timeline(unittest.TestCase):
                         return call
                     with unittest.mock.patch.object(tl, "_list_gsp_dir", racing(tl._list_gsp_dir)), \
                             unittest.mock.patch.object(tl, "open", racing(open), create=True), \
-                            unittest.mock.patch.object(tl, "open_text", racing(tl.open_text)):
+                            unittest.mock.patch.object(tl, "read_text", racing(tl.read_text)):
                         events, _ = tl.gsp_events_for_members([root])
                     self.assertGreater(calls[0], step)
                     sites = [t.split("site ")[1] for _, t in events]
                     # the third call (second listing) fixes the set of files: a later rotation is not part of it
                     self.assertEqual(sites, ["0x1", "0x2", "0x3"] if step < 3 else ["0x1", "0x2"])
+
+    def test_a_line_still_being_written_is_left_out(self):
+        with tempfile.TemporaryDirectory() as root:
+            cur = os.path.join(root, "current.log")
+            with open(cur, "w") as f:
+                f.write("one\ntwo\nthr")
+            self.assertEqual(list(tl.gsp_texts(root).values()), [["one", "two"]])
+            self.assertEqual(list(tl.gsp_texts(cur).values()), [["one", "two"]])
 
     def test_a_rotation_that_failed_does_not_hide_the_current_log(self):
         with tempfile.TemporaryDirectory() as root:

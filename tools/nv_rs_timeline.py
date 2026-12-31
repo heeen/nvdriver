@@ -72,15 +72,21 @@ def norm_path(path):
     return os.path.join(os.path.realpath(os.path.dirname(path) or "."), os.path.basename(path))
 
 
-def open_text(path):
+def read_text(path):
     if path.endswith(".zst"):
         out = subprocess.run(["zstd", "-dc", norm_path(path)], check=True, capture_output=True).stdout
-        return out.decode(errors="replace").splitlines()
-    if path.endswith(".gz"):
-        with gzip.open(path, "rt", errors="replace") as f:
-            return f.read().splitlines()
-    with open(path, errors="replace") as f:
-        return f.read().splitlines()
+        return out.decode(errors="replace")
+    with (gzip.open(path, "rt", errors="replace") if path.endswith(".gz") else open(path, errors="replace")) as f:
+        return f.read()
+
+
+def open_text(path):
+    return read_text(path).splitlines()
+
+
+def _whole_lines(text):
+    """The lines of a GSP log without an unfinished last one: the daemon may be in the middle of writing it."""
+    return text[:text.rfind("\n") + 1].splitlines()
 
 
 def _logical_gsp_seg(path):
@@ -104,7 +110,7 @@ def _read_gsp_file(path):
     seg = _logical_gsp_seg(path)
     for p in dict.fromkeys((path, seg, *(seg + ext for ext in COMPRESSED))):
         try:
-            return open_text(p)
+            return _whole_lines(read_text(p))
         except (FileNotFoundError, subprocess.CalledProcessError):
             if os.path.exists(p):
                 raise
@@ -131,7 +137,7 @@ def gsp_texts(path):
             if set(_list_gsp_dir(path)) <= set(segs):
                 texts = {seg: _read_gsp_file(seg) for seg in segs}
                 if not (missing and os.path.exists(cur)):
-                    return {**texts, cur: newest.read().splitlines()}
+                    return {**texts, cur: _whole_lines(newest.read())}
     raise SystemExit(f"nv_rs_timeline: {path}: rotated during each of {SNAPSHOT_TRIES} listings")
 
 

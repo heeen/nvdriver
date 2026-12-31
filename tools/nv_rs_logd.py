@@ -484,11 +484,15 @@ class Gpu:
         """The ring's cursor. It goes on from the last `put` read (this run, or saved by an earlier one) only while
         the timestamp before that `put` is unchanged; otherwise GSP-RM booted again since and it starts over. A
         `put` that the ring has lapped since cannot be checked and is kept (the qwords count as skipped)."""
+        saved, held = self.last(name), self.held.get(name)
+        seen = saved[0] if saved and self.same_boot(saved, ring_off, size, put) else 0
+        if (saved and saved[0] and not seen) or (held and not self.same_boot(held, ring_off, size, put)):
+            # verified reboot: neither what was held for the last boot nor its argument counts say anything about this one
+            self.late -= {name}
+            self.held.pop(name, None)
+            self.cursors.pop(name, None)
         cur = self.cursors.setdefault(name, g.RingCursor())
-        saved = self.last(name)
-        cur.seen = saved[0] if saved and self.same_boot(saved, ring_off, size, put) else 0
-        if saved and saved[0] and not cur.seen:
-            self.late -= {name}  # verified reboot: what was held for the last boot is not noted any more
+        cur.seen = seen
         return cur
 
     def last(self, name):
