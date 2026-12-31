@@ -5496,7 +5496,9 @@ static struct nv_rs_gem_object *nv_rs_gem_create_user_dumb(struct nv_rs_drm_devi
 
 		/* the GPU's removal gives kms_mem back */
 		mem = nv_rs_kms_enter(nv_dev, &idx) ? nv_gem->kms_mem : NULL;
-		usable = mem && (!mem->is_vidmem || nv_rs_kms_mem_bar1(nv_dev, mem) == 0);
+		/* system memory reaches a C97E window only through the fbdev_sgt of a forced allocation */
+		usable = mem && (mem->is_vidmem ? nv_rs_kms_mem_bar1(nv_dev, mem) == 0 :
+						  !nv_rs_has_c97e_window(nv_dev));
 		nv_rs_kms_exit(idx);
 		if (usable)
 			return nv_gem;

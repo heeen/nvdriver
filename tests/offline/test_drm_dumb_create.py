@@ -37,7 +37,9 @@ struct nv_rs_gem_object { struct drm_gem_object base; struct nv_rs_kms_memory *k
 static struct nv_rs_kms_memory mem;
 static int live, in_section, maps;
 static u32 last_flags;
-static bool vidmem, static_full, bar1_full, no_memory;
+static bool vidmem, static_full, bar1_full, no_memory, c97e;
+
+static bool nv_rs_has_c97e_window(const struct drm_device *d) { (void)d; return c97e; }
 
 static void *nv_rs_kms_enter(struct drm_device *d, int *idx) { *idx = 0; in_section++; return d->gone ? NULL : d; }
 static void nv_rs_kms_exit(int idx) { (void)idx; in_section--; }
@@ -91,6 +93,11 @@ int main(void)
 	check(true, true, true, true, false, 0, 1, NV_RS_KMS_ALLOC_FORCE_SYSMEM);
 	/* system memory already */
 	check(true, false, true, false, false, 0, 0, 0);
+	/* a C97E window shows system memory only from the forced allocation */
+	c97e = true;
+	check(true, false, true, false, false, 0, 0, NV_RS_KMS_ALLOC_FORCE_SYSMEM);
+	check(true, true, true, false, false, 1, 1, 0);
+	c97e = false;
 	/* the plain allocation fails */
 	check(true, true, true, false, true, 0, 0, NV_RS_KMS_ALLOC_FORCE_SYSMEM);
 	/* an in-kernel client that is not the fbdev one (stock divergence SD-241) */
@@ -110,7 +117,7 @@ class DumbCreateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src, exe = Path(tmp) / "dumb.c", Path(tmp) / "dumb"
             src.write_text(MOCK + body + MAIN)
-            built = subprocess.run([*cc_cmd(), "-Wall", "-Wextra", "-Werror", "-o", exe, src],
+            built = subprocess.run([*cc_cmd(), "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-o", exe, src],
                                    capture_output=True, text=True, timeout=60)
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([exe], capture_output=True, text=True, timeout=20)

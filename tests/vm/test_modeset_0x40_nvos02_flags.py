@@ -285,6 +285,7 @@ static u64 mock_next_token = 0x7000ULL;
 static int live_rm_mem = 0;
 static int live_rm_ctx = 0;
 static int live_bar1_cookies = 0;
+static u64 last_unmapped_cookie = 0;
 static int live_vram_tokens = 0;
 static u32 last_vram_free_gpu = 0U;
 static int bar1_map_calls = 0;
@@ -400,6 +401,7 @@ static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_off, u64 size,
     if (mock_racing_mem) { /* another caller publishes its mapping first */
         mock_racing_mem->bar1_phys = mock_bar1_base;
         mock_racing_mem->bar1_cookie = 0x77ULL;
+        live_bar1_cookies++;
     }
     if (mock_bump_revoke_in_bar1_map && mock_active_dev)
         mock_active_dev->bar1_revoke_epoch++;
@@ -413,6 +415,7 @@ static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) {
     (void)gpu_id;
     if (cookie != 0ULL) {
         live_bar1_cookies--;
+        last_unmapped_cookie = cookie;
         push_ev(EV_BAR1_UNMAP);
     }
 }
@@ -637,11 +640,11 @@ int run_tests(void) {
     mem->vram_offset = 0x10000000ULL;
     container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid = 1;
     mock_racing_mem = mem;
-    if (kms_map_bar1(&dev, mem) != 0 || mem->bar1_cookie != 0x77ULL || live_bar1_cookies != 0) return 62;
+    if (kms_map_bar1(&dev, mem) != 0 || mem->bar1_cookie != 0x77ULL || live_bar1_cookies != 1 ||
+        last_unmapped_cookie != mock_next_cookie - 1) return 62;
     mock_racing_mem = NULL;
-    mem->bar1_cookie = 0;
-    mem->bar1_phys = 0;
     kms_free_memory(&dev, mem);
+    if (live_bar1_cookies != 0 || last_unmapped_cookie != 0x77ULL) return 70;
     if (locks_held != 0) return 63;
 
     /* 6c. While BAR1 is quiesced, or the GPU goes away, no dynamic mapping is published. A static one is, but
