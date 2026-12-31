@@ -103,7 +103,6 @@ class BootdumpDiffTest(unittest.TestCase):
         r = self.run_tool(str(self.stock), str(self.ours))
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
-        print(out)  # shown with `pytest -s`
         addr = self.line(out, "sysmemAddrOfRadix3Elf")
         self.assertIn("addr (differs, expected)", addr)
         self.assertIn("0x0000000000001000", addr)
