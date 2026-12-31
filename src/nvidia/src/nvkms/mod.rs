@@ -2193,22 +2193,7 @@ mod tests {
             .is_ok());
         // Only NvKmsMemoryIsoType 0 (ISO) and 1 (NISO) exist.
         assert_eq!(
-            reg.register_with_backing(
-                1,
-                10,
-                0,
-                true,
-                3,
-                0,
-                256,
-                16384,
-                0,
-                0,
-                1,
-                4,
-                2,
-                0
-            ),
+            reg.register_with_backing(1, 10, 0, true, 3, 0, 256, 16384, 0, 0, 1, 4, 2, 0),
             Err(EINVAL)
         );
     }
