@@ -487,6 +487,8 @@ class Gpu:
         cur = self.cursors.setdefault(name, g.RingCursor())
         saved = self.last(name)
         cur.seen = saved[0] if saved and self.same_boot(saved, ring_off, size, put) else 0
+        if saved and saved[0] and not cur.seen:
+            self.late -= {name}  # verified reboot: what was held for the last boot is not noted any more
         return cur
 
     def last(self, name):
@@ -666,8 +668,13 @@ class TraceRecorder:
         self.out = segment_name(self.dir, "trace", ".dat")
         # -i: start even while nvidia_rs (not loaded yet) has no events; -C mono: tools/nv_rs_timeline.py maps
         # it to wall time through the GSP log's monotonic column.
-        self.proc = subprocess.Popen([self.exe, "record", "-q", "-i", "-C", "mono", *self.EVENTS, "-o", self.out],
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True, pass_fds=self.keep_fds)
+        try:
+            self.proc = subprocess.Popen([self.exe, "record", "-q", "-i", "-C", "mono", *self.EVENTS, "-o", self.out],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True, pass_fds=self.keep_fds)
+        except OSError as e:  # the GPUs' logs go on without it
+            log(f"trace-cmd not started ({e}); trying again in 60 s")
+            self.retry_at = time.monotonic() + 60
+            return
         log(f"trace-cmd recording to {self.out} (pid {self.proc.pid})")
 
     def size(self):

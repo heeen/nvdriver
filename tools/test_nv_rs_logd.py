@@ -228,9 +228,10 @@ class Drain(unittest.TestCase):
         gpu.pread = pread
         self.assertEqual(gpu.poll(), [])
         gpu.save_state()
-        self.assertFalse(os.path.exists(gpu.state_path))
+        self.assertEqual(d.load_state(gpu.state_path), {d.LATE: ["LOGINIT"]})  # held, and no position
         recs, notes = parsed(gpu.poll())
-        self.assertEqual(([(ts, s, a) for _, ts, s, a in recs], notes), (packed.written[before:], []))
+        self.assertEqual([(ts, s, a) for _, ts, s, a in recs], packed.written[before:])
+        self.assertEqual([n.endswith(d.HELD_NOTE) for n in notes], [True], notes)
         self.assertEqual(gpu.poll(), [])
         gpu.close()
 
@@ -449,6 +450,28 @@ class Drain(unittest.TestCase):
                 gpu.save_state()
                 self.assertNotIn(d.LATE, d.load_state(gpu.state_path))
                 gpu.close()
+
+    def test_a_reboot_clears_the_note_of_the_old_boot(self):
+        ring, _ = self.rings()
+        ring.record(0x1000, [])
+        write_stream(self.path, [ring])
+        gpu = self.gpu()
+        self.assertEqual(len(parsed(gpu.poll())[0]), 1)  # a position in the old boot
+        lo = ring.put
+        ring.record(0x1000, [])
+        ring.poison(lo, ring.put)
+        write_stream(self.path, [ring])
+        gpu.poll()
+        self.assertEqual(gpu.late, {"LOGINIT"})
+        before = len(ring.written)
+        ring.restart()
+        for _ in range(lo):  # past the old position
+            ring.record(0x2000, [])
+        write_stream(self.path, [ring])
+        recs, notes = parsed(gpu.poll())
+        self.assertEqual([ts for _, ts, _, _ in recs], [ts for ts, _, _ in ring.written[before:]])
+        self.assertEqual([n for n in notes if n.endswith(d.HELD_NOTE)], [])
+        gpu.close()
 
     def test_first_held_loss_survives_restart(self):
         ring, _ = self.rings()
@@ -1250,6 +1273,19 @@ class RotationBudget(unittest.TestCase):
                                        capture_output=True, text=True, check=True, timeout=30).stdout.strip()
                 self.assertTrue(os.path.isabs(out), out)
                 self.assertEqual(os.path.realpath(out), os.path.realpath(os.path.join(tmp, found, "zstd")))
+
+    def test_a_recorder_that_cannot_start_is_tried_again_later(self):
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(d.shutil, "which", lambda name: "/bin/true"):
+            rec = d.TraceRecorder(os.path.join(root, "trace"), 1 << 20, lambda: None)
+            with unittest.mock.patch.object(d.subprocess, "Popen", side_effect=BlockingIOError(11, "no more processes")) as popen:
+                rec.tick()
+                rec.tick()
+                self.assertEqual(popen.call_count, 1)
+                rec.retry_at = 0.0
+                rec.tick()
+                self.assertEqual(popen.call_count, 2)
+            self.assertIsNone(rec.proc)
+            rec.stop()
 
     def test_dead_recorder_leaves_no_per_cpu_files(self):
         with tempfile.TemporaryDirectory() as root:
