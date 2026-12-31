@@ -307,9 +307,12 @@ def finished_segment(f, files):
     return match[2]
 
 
+budget_told = {}  # root: the problems of the last check, which are not logged again while they last
+
+
 def enforce_budget(root, budget):
     """Delete finished segments under `root`, oldest first, until all files there fit in `budget` bytes."""
-    total, segs = 0, []
+    total, segs, problems = 0, [], {}
     for d, _, files in os.walk(root):
         for f in files:
             p = os.path.join(d, f)
@@ -318,7 +321,7 @@ def enforce_budget(root, budget):
             except FileNotFoundError:
                 continue
             except OSError as e:  # the collection goes on without counting it
-                log(f"budget: {e}")
+                problems[str(e)] = f"budget: {e}"
                 continue
             if not stat.S_ISREG(st.st_mode) or f.endswith(KEPT):
                 continue  # a symlink's target is not in the archive, and neither is what privatize_tree set aside
@@ -335,12 +338,15 @@ def enforce_budget(root, budget):
         try:
             os.unlink(p)
         except OSError as e:  # the collection goes on; tried again at the next check
-            log(f"budget: {e}")
+            problems[str(e)] = f"budget: {e}"
             continue
         total -= size
         log(f"budget: deleted {p} ({size} bytes)")
     if total > budget:
-        log(f"budget: {root} holds {total} bytes > {budget} with no finished segment left to delete")
+        problems["full"] = f"budget: {root} holds {total} bytes > {budget} with no finished segment left to delete"
+    for key in problems.keys() - budget_told.get(root, set()):
+        log(problems[key])
+    budget_told[root] = set(problems)
 
 
 def finish_leftovers(root):
@@ -666,7 +672,7 @@ class TraceRecorder:
             raise SystemExit("nv_rs_logd: --trace needs trace-cmd, which is not in PATH (apt install trace-cmd)")
         make_private_dir(directory)
         self.dir, self.split, self.on_split, self.keep_fds = directory, split, on_split, keep_fds
-        self.proc, self.out, self.retry_at = None, None, 0.0
+        self.proc, self.out, self.retry_at, self.want_restart = None, None, 0.0, False
 
     def start(self):
         self.out = segment_name(self.dir, "trace", ".dat")
@@ -733,8 +739,20 @@ class TraceRecorder:
             log(f"trace-cmd exited by itself (status {self.proc.returncode}); restarting in 60 s")
             self.stop()
             self.retry_at = time.monotonic() + 60
-        elif self.size() >= self.split:
+        elif self.want_restart or self.size() >= self.split:
             self.restart()
+        self.want_restart = False
+
+    def maintain(self, restart):
+        """tick(), or a restart if one is asked for. A failure is logged and tried again: the GPUs' logs go on."""
+        self.want_restart |= restart
+        if time.monotonic() < self.retry_at:
+            return
+        try:
+            self.tick()
+        except OSError as e:
+            log(f"trace: {e}; trying again in 60 s")
+            self.retry_at = time.monotonic() + 60
 
 
 def main():
@@ -821,14 +839,14 @@ def main():
                     gpus.pop(bdf).close()
             budget()
             if trace:
-                if appeared and trace.proc:
-                    trace.restart()
-                else:
-                    trace.tick()
+                trace.maintain(appeared)
             time.sleep(max(0.0, a.interval - (time.monotonic() - t0)))
     finally:
         if trace:
-            trace.stop()
+            try:
+                trace.stop()
+            except OSError as e:
+                log(f"trace: {e}")
         for gpu in gpus.values():
             gpu.close()
     log(f"stopped by signal {stop[0]}" if stop else "stopped")

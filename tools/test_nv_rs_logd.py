@@ -384,7 +384,7 @@ class Drain(unittest.TestCase):
                 unittest.mock.patch.object(d.time, "sleep", side_effect=[None, KeyboardInterrupt]):
             with self.assertRaises(KeyboardInterrupt):
                 d.main()
-            trace.return_value.restart.assert_called_once()
+            self.assertEqual([c.args for c in trace.return_value.maintain.call_args_list], [(True,), (False,)])
 
     def test_a_replaced_root_gets_no_log(self):
         self.addCleanup(os.chdir, os.getcwd())
@@ -1182,6 +1182,15 @@ class RotationBudget(unittest.TestCase):
                 d.enforce_budget(root, 100)
             self.assertEqual(os.listdir(root), ["gsp-bad.log.zst"])
 
+    def test_a_lasting_budget_problem_is_logged_once(self):
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(d, "log") as log:
+            cur = os.path.join(root, "current.log")
+            for size, budget, logged in ((400, 100, 1), (500, 100, 1), (500, 1000, 1), (500, 100, 2)):
+                with open(cur, "wb") as f:
+                    f.write(b"z" * size)
+                d.enforce_budget(root, budget)
+                self.assertEqual(log.call_count, logged, (size, budget))
+
     def test_a_segment_that_cannot_be_deleted_is_no_failed_write(self):
         with tempfile.TemporaryDirectory() as root:
             old = os.path.join(root, "gsp-20200101T000000.000000000Z.log.zst")
@@ -1321,6 +1330,21 @@ class RotationBudget(unittest.TestCase):
                 self.assertEqual(popen.call_count, 2)
             self.assertIsNone(rec.proc)
             rec.stop()
+
+    def test_a_failed_trace_check_is_tried_again_later(self):
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(d.shutil, "which", lambda name: "/bin/true"):
+            rec = d.TraceRecorder(os.path.join(root, "trace"), 1 << 20, lambda: None)
+        rec.proc = unittest.mock.Mock(**{"poll.return_value": None})
+        with unittest.mock.patch.object(rec, "size", side_effect=OSError(errno.EIO, "stat")) as size:
+            rec.maintain(False)
+            rec.maintain(False)
+            self.assertEqual(size.call_count, 1)
+        with unittest.mock.patch.object(rec, "restart", side_effect=[OSError(errno.EIO, "chmod"), None]) as restart, \
+                unittest.mock.patch.object(rec, "size", return_value=0):
+            for call, asked in ((0, True), (1, False), (2, False), (2, False)):  # the first one still waits
+                rec.maintain(asked)
+                self.assertEqual(restart.call_count, call)
+                rec.retry_at = 0.0
 
     def test_dead_recorder_leaves_no_per_cpu_files(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1532,6 +1556,10 @@ class Timeline(unittest.TestCase):
                 f.write("one\ntwo\nthr")
             self.assertEqual(list(tl.gsp_texts(root).values()), [["one", "two"]])
             self.assertEqual(list(tl.gsp_texts(cur).values()), [["one", "two"]])
+            seg = os.path.join(root, "gsp-20200101T000001.000000000Z.log")
+            os.rename(cur, seg)  # nothing more is written to a finished one
+            for path in (root, seg):
+                self.assertEqual(tl.gsp_texts(path)[seg], ["one", "two", "thr"])
 
     def test_a_rotation_that_failed_does_not_hide_the_current_log(self):
         with tempfile.TemporaryDirectory() as root:

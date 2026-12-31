@@ -110,7 +110,9 @@ def _read_gsp_file(path):
     seg = _logical_gsp_seg(path)
     for p in dict.fromkeys((path, seg, *(seg + ext for ext in COMPRESSED))):
         try:
-            return _whole_lines(read_text(p))
+            text = read_text(p)
+            # the daemon writes only to current.log; a finished segment keeps an unterminated last line
+            return _whole_lines(text) if os.path.basename(p) == "current.log" else text.splitlines()
         except (FileNotFoundError, subprocess.CalledProcessError):
             if os.path.exists(p):
                 raise
