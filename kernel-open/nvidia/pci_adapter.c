@@ -1967,7 +1967,9 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable,
 {
     int error = 0;
 
-    if (enable ? nv_rs_pci_mmio_unavailable(p) : nv_rs_pci_is_removed(p)) {
+    if (enable && !nv_rs_pci_is_removed(p) && nv_rs_pci_recovery_error(p)) {
+        error = -EIO;
+    } else if (enable ? nv_rs_pci_mmio_unavailable(p) : nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
     } else if (enable &&
                ((p->suspend_dma_revoked && mode != NV_RS_BUS_MASTER_AER_FLUSH) ||

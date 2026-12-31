@@ -336,7 +336,7 @@ int main(void)
     CHECK(nv_rs_pci_aer_restore_bus_master(lease) == -EIO && !p.master);
     CHECK(p.enables == 1 && nv_rs_pci_set_enabled(lease, true, false) == -EIO);
     CHECK(nv_rs_pci_recovery_error(lease) == -EIO);
-    CHECK(nv_rs_pci_write32(lease, 0, 1) == -EIO);
+    CHECK(nv_rs_pci_write32(lease, 0, 1) == -ENODEV);
     nv_rs_pci_put(lease);
     CHECK(p.enables == 1 && p.references == 1);
     pci_disable_device(&p);
