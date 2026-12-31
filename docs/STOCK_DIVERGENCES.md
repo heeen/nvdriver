@@ -608,6 +608,25 @@ Existing entries keep their original numbers.
 
 ---
 
+### SD-5344: `end_programs` ends the GPU work of every program on request
+
+- **Stock:** sends `NV0080_CTRL_CMD_INTERNAL_FIFO_RC_AND_PERMANENTLY_DISABLE_CHANNELS` (`0x00802008`) only for clients
+  that imported memory over IMEX (620.85.02 `imex_session_api.c`). It also bars such a client from new allocations (`bActive`), and does not check
+  whether the channels stopped.
+- **nvdriver:** root can write 1 to `/sys/kernel/debug/nvidia_rs/<bdf>/end_programs`. The same control then goes out for
+  every client with a channel except the display module's. The write returns `ETIMEDOUT` when a channel has not ended
+  1 s after GSP-RM's answer. The status is known on Turing and GA10x only; elsewhere the log counts the channels that
+  were not checked. The RM API node's lock is held throughout, so no channel is made or freed meanwhile.
+  The clients stay active: a program may make new channels afterwards.
+- **Why:** a step between the recovery of one channel and a reset of the whole GPU, for work that hangs while GSP-RM
+  still answers. GSP-RM answers success also when a channel did not stop.
+- **Stock's likely reason:** guess: stock resets the GPU when the recovery of a channel is not enough.
+- **Suspect it when:** all programs, the compositor included, lose their context at once with Xid 45, and the log has
+  `ended the programs' GPU work`. Nothing in the driver does this by itself.
+- **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`end_clients`), `kernel-open/nvidia/gsp_log_adapter.c`.
+- **Evidence:** `reports/gsp-end-programs-rea`.
+- **Status:** open.
+
 ## Clocks and P0 Restore
 
 ### SD-281: the clock-domain info of GV100 and Tesla P4/P40 names no voltage/frequency points

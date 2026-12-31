@@ -3646,7 +3646,8 @@ const END_CLIENTS_US: u64 = 1_000_000;
 
 /// Ends the GPU work of every client that `is_program` names, without a reset of the GPU: GSP-RM runs its error recovery
 /// on each of their channels (`ROBUST_CHANNEL_PREEMPTIVE_REMOVAL`, which the programs find in their error notifiers) and
-/// disables it for good. Objects and memory stay, and a new channel works. Answers how many clients there were.
+/// disables it for good (stock divergence SD-5344). Objects and memory stay, and a new channel works.
+/// Answers how many clients there were.
 ///
 /// GSP-RM answers success also when a channel did not stop, so the channel status decides ([`Status::ended`]):
 /// `ETIMEDOUT` when one has not ended or cannot be read. Where no status is known ([`channel_status`]) that cannot be

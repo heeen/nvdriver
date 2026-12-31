@@ -16,7 +16,7 @@ What `/sys/kernel/debug/nvidia_rs/<bdf>/end_programs` rests on.
   releases were not compared.
 
 Stock sends it from CPU-RM with its internal client and device, for programs that imported memory over IMEX
-(`src/nvidia/src/kernel/gpu/imex_session_api.c`, 620.85.02).
+(`src/nvidia/src/kernel/compute/imex_session_api.c`, 620.85.02).
 
 ## Replacement hardware execution (RTX 2080, 2026-12-31)
 
