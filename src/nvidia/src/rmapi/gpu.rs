@@ -3231,6 +3231,10 @@ pub struct GpuFacts {
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltPolicies>>,
+    /// Decoded VBIOS Voltage Rail Table 1.0 (`BIT 'P'` v2 slot `0x68`) for `0x2080b201`;
+    /// `None` keeps `NOT_SUPPORTED`.
+    pub vbios_volt_rails:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltRails>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3710,6 +3714,7 @@ impl GpuFacts {
             vbios_pwr_topology: None,
             vbios_pwr_policy: None,
             vbios_volt_policies: None,
+            vbios_volt_rails: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -4993,6 +4998,8 @@ pub struct SystemProps {
     pub cpu_info_valid: bool,
     /// Host CPU facts reported by `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
+    /// Enable the GV100-only 0x20801210 compute-mode context-image write.
+    pub v100_cilp: bool,
     /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
     pub rm_instance_id: u64,
 }
@@ -5007,6 +5014,7 @@ impl SystemProps {
             chipset: Chipset::new(),
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
+            v100_cilp: false,
             rm_instance_id: 0,
         }
     }
@@ -17833,6 +17841,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .channels
                         .evict_ctx(&mut *self.engine, client, params)
                 }
+                (Kind::Subdevice, CMD_GR_SET_CTXSW_PREEMPTION_MODE) => classes
+                    .channels
+                    .set_ctxsw_preemption_mode(&mut *self.engine, client, entry.gpu_id, params),
                 _ => status::NOT_SUPPORTED,
             };
         classes
@@ -19815,6 +19826,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::NOT_SUPPORTED;
         };
         let system = self.gpus.props;
+        if entry.kind == Kind::Subdevice
+            && method.id == CMD_GR_SET_CTXSW_PREEMPTION_MODE
+            && system.v100_cilp
+            && self
+                .gpus
+                .facts(entry.gpu_id)
+                .is_some_and(GpuFacts::is_gv100)
+        {
+            return self.channel_control(object, &entry, method.id, params);
+        }
         if method.id == CMD_CC_CAPABILITIES {
             return cc_capabilities(&system, params);
         }
@@ -20546,6 +20567,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            ctrl_ext2::CMD_PERF_A0B1
+                if let Some(clocks) = gpu
+                    .tesla_clocks()
+                    .filter(|c| c.vfe_vars_read && c.vfe_var_info_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_info_tesla(clocks, params)
+            }
             ctrl_ext4::CMD_PERF_A0B3
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
             {
@@ -20642,18 +20670,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_INFO => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
             }
-            // Integrated energy from runtime worker power readings (stock divergence SD-3278).
-            CMD_PMGR_PWR_MONITOR_GET_STATUS
-                if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
-            {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
-                    gpu.live_power_mw,
-                    gpu.live_energy_mj,
-                    params,
-                )
-            }
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_for_gpu(gpu, params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO
             | CMD_PMGR_PWR_POLICY_GET_CONTROL
@@ -22964,6 +22982,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu.vbios_volt3x_built,
                 gpu.volt_legacy_block.as_ref(),
             ),
+            // `_nv058692rm` (`0x2080b201`, 2188 B): VOLT 3.x Voltage Rail Table 1.0 info.
+            ctrl_ext2::CMD_VOLT_B2_B201 => {
+                crate::rmapi::nvml_ctrl::volt_rails_get_info_for_gpu(gpu, params)
+            }
             // `_nv058682rm` (`0x2080b205`, 1800 B): VOLT 3.x Voltage Device Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B205 => match gpu.vbios_volt_devices {
                 Some(h) => {

@@ -3265,7 +3265,7 @@ impl Ga10xGpu {
     /// `GSP_RM_CONTROL` executed directly inside `self.scratch` (zero stack array, zero extra
     /// heap allocation). Calls `fill` with the zeroed `len`-byte parameter window, sends the
     /// RPC, and returns `(rm_status, Some(&[u8]))` when `rm_status == 0` and GSP-RM copied at
-    /// least `len` reply bytes back.
+    /// least `len` reply bytes back. A header-only resized setter reply yields an empty slice.
     #[inline(never)]
     pub fn rm_control_in_scratch(
         &mut self,
@@ -3284,11 +3284,10 @@ impl Ga10xGpu {
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = rm_control_status(res, &b[..n.min(b.len())]).unwrap_or(0x40);
-        if st == 0 && len > 0 && n >= h + len {
-            Ok((0, Some(&b[h..h + len])))
-        } else {
-            Ok((st, None))
-        }
+        let body = nv_rs_core::rmapi::r620_translate::scratch_control_body(
+            cmd, st, len, &b[..n.min(b.len())],
+        );
+        Ok((st, body))
     }
 
     /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
@@ -7882,6 +7881,31 @@ pub(crate) fn hwmon_poll(
     0
 }
 
+/// Copies part of GPU `gpu_id`'s GSP log stream (`Ga10xGsp::log_read_layout`) into `dst[..len]`.
+/// After GSP-RM teardown the live GPU is unpublished; the host mirrors retained from that session are served
+/// until the GPU is removed or a new boot is attempted.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+pub(crate) fn gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize, layout: *mut u32) -> isize {
+    if dst.is_null() || layout.is_null() {
+        return EINVAL as isize;
+    }
+    // SAFETY: `dst` is non-null and the caller (`gsp_log_adapter.c`) allocated `len` writable bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    let mut current = 0;
+    let n = if let Some(g) = get(gpu_id).filter(|g| !g.gsp.is_null()) {
+        // SAFETY: `g.gsp` is this published GPU's live `Ga10xGsp`; the caller holds the RM API node lock.
+        unsafe { (*g.gsp).log_read_layout(off, dst, &mut current) }
+    } else {
+        let Some(n) = ga10x_gsp::retained_log_read(gpu_id, off, dst, &mut current) else {
+            return -19; // -ENODEV
+        };
+        n
+    };
+    // SAFETY: the adapter passes a separate writable per-file layout under its mutex.
+    let layout = unsafe { &mut *layout };
+    ga10x_gsp::check_log_layout(off, layout, current, n)
+}
+
 #[inline(never)]
 fn finish_power_control(
     res: Result<(u32, Option<u32>), i32>,
@@ -8843,6 +8867,11 @@ fn end_with_restore(
             result = Err(EIO);
         }
     }
+    if removing {
+        // No later boot can retain another capture: `nv_rs_remove` refuses new opens and joins the runtime worker
+        // (`nv_rs_gpu_owner_runtime_stop`), so a boot that lost its GPU has retired before this last `end`.
+        ga10x_gsp::drop_retained_logs(gpu_id);
+    }
     result
 }
 
@@ -8980,6 +9009,8 @@ pub(crate) fn end_all() {
             _ => {}
         }
     }
+    // Suspend leaves the GPU unpublished with its capture retained; unload must still free it.
+    ga10x_gsp::drop_all_retained_logs();
 }
 
 pub(crate) fn status_to_errno(st: u32) -> i32 {
