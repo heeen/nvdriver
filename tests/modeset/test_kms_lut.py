@@ -574,6 +574,18 @@ struct drm_crtc_state {
     struct drm_display_mode adjusted_mode;
     void *event;
 };
+struct nv_rs_conn_eld_state { bool valid; };
+struct nv_rs_drm_crtc_state {
+    struct drm_crtc_state base;
+    bool has_route_snapshot;
+    bool promote_pending_route;
+    u32 route_conn_idx;
+    struct nv_rs_kms_connector_info route_info;
+    struct nv_rs_conn_eld_state route_eld;
+};
+static inline struct nv_rs_drm_crtc_state *to_nv_crtc_state(struct drm_crtc_state *state) {
+    return container_of(state, struct nv_rs_drm_crtc_state, base);
+}
 typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
 struct drm_device { spinlock_t event_lock; };
 struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; };
@@ -583,6 +595,12 @@ struct nv_rs_drm_connector {
 };
 struct nv_rs_drm_crtc { struct drm_crtc base; u32 head; struct mutex cursor_lock; u32 hw_cursor_fb_id; bool color_pending; };
 struct nv_rs_drm_device { struct drm_device drm; u32 num_connectors; struct nv_rs_drm_connector connectors[1]; struct pci_dev *pdev; };
+/* The route is not under test here: no connector is bound, so the flush never calls it. */
+static void nv_rs_conn_apply_route_and_fill_commit(struct nv_rs_drm_connector *nv_conn,
+	const struct nv_rs_kms_connector_info *snapshot, const struct nv_rs_conn_eld_state *eld,
+	bool promote, struct nv_rs_kms_head_commit *commit) {
+    (void)nv_conn; (void)snapshot; (void)eld; (void)promote; (void)commit;
+}
 #define to_nv_drm_dev(d) container_of(d, struct nv_rs_drm_device, drm)
 #define to_nv_crtc(c) container_of(c, struct nv_rs_drm_crtc, base)
 #define to_nv_fb(f) container_of(f, struct nv_rs_drm_fb, base)
@@ -614,28 +632,29 @@ int main(void) {
     static struct nv_rs_drm_crtc crtc;
     struct nv_rs_kms_device *kms = (void *)&nv;
     struct drm_property_blob gamma = { &gamma, 256 };
-    struct drm_crtc_state s = { .active = true, .color_mgmt_changed = true, .gamma_lut = &gamma, .event = &s };
+    struct nv_rs_drm_crtc_state st = { .base = { .active = true, .color_mgmt_changed = true, .gamma_lut = &gamma, .event = &st } };
+    struct drm_crtc_state *s = &st.base;
 
     mutex_init(&crtc.cursor_lock);
     crtc.base.dev = &nv.drm;
     /* deferred colour: the flip succeeded (its async event goes out), is not retried here and not warned about */
     commit_rc_next = NV_RS_KMS_COMMIT_COLOR_DEFERRED;
-    s.async_flip = true;
-    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    s->async_flip = true;
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, s, kms);
     assert(sent_color && commits == 1 && sent == 1 && warnings == 0 && crtc.color_pending);
     /* the next plain flip resends the blob of the current state, until one succeeds */
-    s.color_mgmt_changed = false;
-    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    s->color_mgmt_changed = false;
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, s, kms);
     assert(sent_color && sent_gamma == &gamma && sent_len == 256 && crtc.color_pending);
     commit_rc_next = 0;
-    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, s, kms);
     assert(sent_color && !crtc.color_pending);
-    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, s, kms);
     assert(!sent_color);
     /* a commit that failed for another reason keeps the colours it carried */
-    s.color_mgmt_changed = true;
+    s->color_mgmt_changed = true;
     commit_rc_next = -EIO;
-    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, s, kms);
     assert(warnings == 1 && crtc.color_pending);
 
     struct scatterlist sg = { 0 };
@@ -646,10 +665,10 @@ int main(void) {
     struct drm_plane primary = { .state = &ps };
     crtc.base.primary = &primary;
     commit_rc_next = 0;
-    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, s, kms);
     assert(sent_mapped);
     gem.import_sgt = NULL;
-    nv_rs_crtc_atomic_flush_kms(&crtc.base, &s, kms);
+    nv_rs_crtc_atomic_flush_kms(&crtc.base, s, kms);
     assert(!sent_mapped);
     return 0;
 }

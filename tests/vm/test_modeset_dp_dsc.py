@@ -2045,11 +2045,6 @@ static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_s
     (void)s; (void)p;
     return mock_new_ps;
 }
-static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s,
-                                                              struct drm_plane *p) {
-    (void)s; (void)p;
-    return mock_old_ps;
-}
 static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s) {
     return s->needs_modeset;
 }
@@ -2210,7 +2205,8 @@ int main(void) {
         struct drm_plane_state ps = { .fb = &fb.base }, off = { 0 };
 
         mock_validate_rc = 0;
-        mock_new_ps = mock_old_ps = &ps;
+        mock_new_ps = &ps;
+        st.needs_modeset = false; /* left true by the modeset checks above; the async case must not see it */
         for (int async = 0; async < 2; async++) {
             st.async_flip = async;
             mock_nv_dev.caps.window_channel_class = 0xc57eU;
