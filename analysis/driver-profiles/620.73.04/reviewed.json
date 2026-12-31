@@ -137,23 +137,23 @@
  },
  "hardware:chip-id:GB202": {
   "evidence": "1076dfd143eeaab5",
-  "note": "Intentional #995 / Turing-620 scope: class-db now carries chip_ids for every extracted discrete identity (AD/GB/TU) after --class-chip TU1xx re-extract; GB202..GB207 IDs match tools/gmc_class_db.py CHIPS and remain admitted only on the GB20x FMC GMCAPI path."
+  "note": "PMC_BOOT_42 identity 0x1b2 (434) = NV_PMC_BOOT_42_ARCHITECTURE_GB200 with IMPLEMENTATION_2, from ogkm-620.73.04 g_hal_archimpl.h:92 and nv_ref.h; routed via local_class_db."
  },
  "hardware:chip-id:GB203": {
   "evidence": "45098e7686b627a3",
-  "note": "Intentional #995 / Turing-620 scope: class-db now carries chip_ids for every extracted discrete identity (AD/GB/TU) after --class-chip TU1xx re-extract; GB202..GB207 IDs match tools/gmc_class_db.py CHIPS and remain admitted only on the GB20x FMC GMCAPI path."
+  "note": "PMC_BOOT_42 identity 0x1b3 (435) = NV_PMC_BOOT_42_ARCHITECTURE_GB200 with IMPLEMENTATION_3, from ogkm-620.73.04 g_hal_archimpl.h:93 and nv_ref.h; routed via local_class_db."
  },
  "hardware:chip-id:GB205": {
   "evidence": "e738f18bf2b9ebd1",
-  "note": "Intentional #995 / Turing-620 scope: class-db now carries chip_ids for every extracted discrete identity (AD/GB/TU) after --class-chip TU1xx re-extract; GB202..GB207 IDs match tools/gmc_class_db.py CHIPS and remain admitted only on the GB20x FMC GMCAPI path."
+  "note": "PMC_BOOT_42 identity 0x1b5 (437) = NV_PMC_BOOT_42_ARCHITECTURE_GB200 with IMPLEMENTATION_5, from ogkm-620.73.04 g_hal_archimpl.h:94 and nv_ref.h; routed via local_class_db."
  },
  "hardware:chip-id:GB206": {
   "evidence": "1cb3269ed96a0ea0",
-  "note": "Intentional #995 / Turing-620 scope: class-db now carries chip_ids for every extracted discrete identity (AD/GB/TU) after --class-chip TU1xx re-extract; GB202..GB207 IDs match tools/gmc_class_db.py CHIPS and remain admitted only on the GB20x FMC GMCAPI path."
+  "note": "PMC_BOOT_42 identity 0x1b6 (438) = NV_PMC_BOOT_42_ARCHITECTURE_GB200 with IMPLEMENTATION_6, from ogkm-620.73.04 g_hal_archimpl.h:95 and nv_ref.h; routed via local_class_db."
  },
  "hardware:chip-id:GB207": {
   "evidence": "85f3fc69490bed7e",
-  "note": "Intentional #995 / Turing-620 scope: class-db now carries chip_ids for every extracted discrete identity (AD/GB/TU) after --class-chip TU1xx re-extract; GB202..GB207 IDs match tools/gmc_class_db.py CHIPS and remain admitted only on the GB20x FMC GMCAPI path."
+  "note": "PMC_BOOT_42 identity 0x1b7 (439) = NV_PMC_BOOT_42_ARCHITECTURE_GB200 with IMPLEMENTATION_7, from ogkm-620.73.04 g_hal_archimpl.h:96 and nv_ref.h; routed via local_class_db."
  },
  "hardware:class-db:GB202": {
   "evidence": "a101c45aca9707c4",
