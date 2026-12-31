@@ -7003,9 +7003,9 @@ impl Ga10xGsp {
     }
 
     /// Stops a MINION that an earlier GSP-RM left running, so that this GSP-RM loads its image and can start it again
-    /// after a sleep (stock divergence SD-5338). Without the reset only a sleep fails, so the boot goes on. It
-    /// also goes on when the unit is off or did not come back on, because a retry would find the same state. How GSP-RM
-    /// copes with that is untested.
+    /// after a sleep (stock divergence SD-5338). Without the reset only a sleep fails, so the boot goes on. A unit with
+    /// an active link is left alone, since the reset would drop that link. The boot also goes on when the unit is off or
+    /// did not come back on, because a retry would find the same state. How GSP-RM copes with that is untested.
     #[inline(never)]
     fn reset_nvlink_unit(&self) {
         use nv_rs_core::gpu::nvlink_reset::{reset_running_minion, Outcome};
@@ -7016,6 +7016,13 @@ impl Ga10xGsp {
                 u64::from(unit.base),
                 u64::from(unit.reset_bit),
                 u64::from(before),
+                0,
+            ),
+            Ok(Outcome::LinkActive(unit)) => self.error(
+                b"NVLink unit left alone, a link is up, a sleep may fail (base, PMC bit)\0",
+                u64::from(unit.base),
+                u64::from(unit.reset_bit),
+                0,
                 0,
             ),
             Ok(Outcome::Off(unit)) => self.error(

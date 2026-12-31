@@ -10,7 +10,9 @@ use crate::gpu::bar0_poll::{is_pri_fault_word, read32_checked};
 use crate::gpu::intr_routing::for_each_ptop_chain;
 use crate::gpu::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE;
 use crate::gpu::mc_reset::PMC_ENABLE;
-use crate::gpu::nvlink_gv100::{IOCTRL_BASE, MINION_STATUS};
+use crate::gpu::nvlink_gv100::{
+    link_state, GV100_MAX_LINKS, IOCTRL_BASE, LINK_STATE_ACTIVE, MINION_STATUS,
+};
 use crate::gpu::registers::RegisterIo;
 use crate::rmapi::status::INVALID_STATE;
 use nv_rs_abi::NvStatus;
@@ -36,6 +38,8 @@ pub enum Outcome {
     Off(Unit),
     /// MINION is not running, as after power-on; nothing was changed.
     NotRunning,
+    /// A link is up, so the unit is left alone: the reset would drop that link.
+    LinkActive(Unit),
     /// Turned off and on again, and MINION stopped. Holds its status before.
     Reset { unit: Unit, before: u32 },
     /// Turned off and on again, but MINION is not confirmed as stopped. Holds what the status read gave, all ones if the
@@ -69,7 +73,8 @@ fn find<R: RegisterIo>(io: &mut R) -> Result<Option<Unit>, NvStatus> {
     Ok(unit)
 }
 
-/// Turns the NVLink unit off and on again if MINION runs. An error means that nothing was changed.
+/// Turns the NVLink unit off and on again if MINION runs and no link is up (stock divergence SD-5338). An error means
+/// that nothing was changed.
 pub fn reset_running_minion<R: RegisterIo>(
     io: &mut R,
     mut delay_us: impl FnMut(u32),
@@ -87,6 +92,9 @@ pub fn reset_running_minion<R: RegisterIo>(
     // GSP-RM takes 1 for a running MINION; any other state after a start is reset too
     if before & 0xff == 0 {
         return Ok(Outcome::NotRunning);
+    }
+    if (0..GV100_MAX_LINKS).any(|link| link_state(io, link as u8) == LINK_STATE_ACTIVE) {
+        return Ok(Outcome::LinkActive(unit));
     }
     io.write32(PMC_ENABLE, enabled & !bit)?;
     // reading back pushes the write out before the delay; whatever it gives, the unit is turned on again
@@ -116,6 +124,7 @@ mod tests {
     extern crate std;
 
     use super::*;
+    use crate::gpu::nvlink_gv100::{dlpl_base, DLPL_LINK_STATE};
     use std::{cell::RefCell, rc::Rc, vec::Vec};
 
     /// The IOCTRL record of a Tesla P100's table after an empty word; the RTX 2080 names the same base and bit.
@@ -137,6 +146,8 @@ mod tests {
         minion: u32,
         /// `NV_PMC_ENABLE` ignores the write that turns the unit on again.
         stuck_off: bool,
+        /// The link whose DLPL state reads ACTIVE; the other links read INIT.
+        active_link: Option<u8>,
         /// MINION's status after the reset.
         after: u32,
         /// This write (from 0) and the later ones fail.
@@ -161,6 +172,13 @@ mod tests {
                 PMC_ENABLE => self.enabled,
                 MINION_STATUS if self.enabled & BIT == 0 => 0xbadf_1100,
                 MINION_STATUS => self.minion,
+                _ if link_state_offset(offset).is_some() => {
+                    if link_state_offset(offset) == self.active_link {
+                        u32::from(LINK_STATE_ACTIVE)
+                    } else {
+                        0
+                    }
+                }
                 _ => self.table[((offset - NV_PTOP_DEVICE_INFO_BASE) / 4) as usize],
             })
         }
@@ -181,6 +199,11 @@ mod tests {
         }
     }
 
+    /// The link that a DLPL state register belongs to.
+    fn link_state_offset(offset: u32) -> Option<u8> {
+        (0..GV100_MAX_LINKS as u8).find(|&link| dlpl_base(link) + DLPL_LINK_STATE == offset)
+    }
+
     fn card(record: &[u32], enabled: u32, minion: u32) -> Card {
         let mut table = [0; 64];
         table[..record.len()].copy_from_slice(record);
@@ -188,6 +211,7 @@ mod tests {
             table,
             enabled,
             minion,
+            active_link: None,
             stuck_off: false,
             after: 0,
             failing_write: usize::MAX,
@@ -228,6 +252,17 @@ mod tests {
                 ReadStatus,
             ]
         );
+    }
+
+    #[test]
+    fn a_unit_with_an_active_link_is_left_alone() {
+        let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
+        io.active_link = Some(2);
+        assert_eq!(
+            reset_running_minion(&mut io, |_| ()),
+            Ok(Outcome::LinkActive(UNIT))
+        );
+        assert!(io.writes.is_empty());
     }
 
     #[test]
