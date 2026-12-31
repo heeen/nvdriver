@@ -2944,6 +2944,18 @@ Existing entries keep their original numbers.
   `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
 - **Status**: Open.
 
+### SD-5270: the wait for the GPU's own boot comes before everything else
+- **Stock:** waits for the end of the GPU's own boot (`kgspWaitForGfwBootOk_TU102`) in `kgspInitRm_IMPL` only after it has
+  read the VBIOS and prepared the Booters and the GSP-RM image, and before `_kgspBootGspRm` lays out the video memory. At a
+  resume it waits in `gpuPowerManagementResume`, after the sysmem flush buffer is programmed.
+- **nvdriver:** waits at the start of `ga10x_gsp::boot`, before the check for an inherited WPR2 and all of `init`.
+- **Why:** nvdriver reads WPR2 and the memory size before it loads the images. A GPU that comes out of D3cold is still
+  booting then: on a GA103 the size read 0 and the end of WPR2 0xe00, so the start failed.
+- **Stock's likely reason:** guess: the preparation takes time in which the GPU boots on.
+- **Suspect it when:** a GPU that is no longer usable is refused after 2 s ("GFW boot did not complete") instead of at once.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`boot`, comment `stock divergence SD-5270`).
+- **Status:** open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed
