@@ -67,7 +67,8 @@ bool nv_rs_gsp_boot_dump_enabled(void)
 static bool gsp_strict;
 module_param(gsp_strict, bool, 0444);
 MODULE_PARM_DESC(gsp_strict,
-                 "GMCAPI GSP-RM: fail the boot if an OOMRPT region cannot be set up (default: 0)");
+                 "GMCAPI GSP-RM: fail the boot if an OOMRPT region cannot be set up, and stop the transport after a failed "
+                 "falcon request (default: 0)");
 
 bool nv_rs_gsp_strict_enabled(void);
 bool nv_rs_gsp_strict_enabled(void)
