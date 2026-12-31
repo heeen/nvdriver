@@ -251,6 +251,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_lock_park_enabled() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_hold_out(tgid: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_trylock() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_unlock();
@@ -4006,6 +4008,7 @@ pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
             // The client-heap chunks lent to its kernel-side area (#2489). After an unconfirmed stop they stay out of
             // the heap, since GSP-RM may still write a context buffer in them, until the GPU is removed.
             spill_return_all(node, gpu_id);
+            node.classes.end_move_on(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
             // An eviction copy that did not end in time.
             node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
             node.classes.forget_stopped_spaces(gpu_id);
@@ -4924,6 +4927,7 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
                 gpu_id,
                 true,
             );
+            node.classes.end_move_on(&mut KernelOs, &mut nv_rs_core::rmapi::channel::NoEngine, gpu_id);
             // An eviction copy that did not end in time.
             node.classes.release_stopped_evictions(&mut KernelOs, &mut nv_rs_core::rmapi::channel::NoEngine, gpu_id);
         }
@@ -21824,29 +21828,117 @@ unsafe fn with_mapped_eviction(
     }
 }
 
+/// [`evict_mapped`] or [`nv_rs_return_mapped`] is at work, under the node's lock, which it gives to others meanwhile. One at
+/// a time: two would get pages for the same object.
+#[cfg(not(nv_rs_edu_guest))]
+static mut MOVING: bool = false;
+
+/// Lets others have the RM API node's lock for a moment.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` once, no other lock and no reference into the node.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn give_way() {
+    // SAFETY: the lock is held once, as this function's contract says.
+    unsafe {
+        nv_rs_rmapi_node_unlock();
+        crate::ga10x_gsp::sleep_us(500);
+        nv_rs_rmapi_node_lock();
+    }
+}
+
+/// Copies the memory that [`begin_move`] or [`begin_return`] chose, with `pins`, and ends its move. Between two parts others
+/// make their driver calls; those of the process that owns the memory wait for the end. The bytes moved; `None`: it
+/// failed, and the memory is where it was.
+///
+/// # Safety
+/// As for [`give_way`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn copy_in_parts(gpu: u32, pins: &MappedPins) -> Option<u64> {
+    /// A managed mmap can hold the UVM lock for seconds.
+    const COMMIT_WAIT_NS: u64 = 2_000_000_000;
+    // SAFETY: the node's lock is held here and after each `give_way`, and no reference into the node lives across one.
+    unsafe {
+        let mut bytes = None;
+        while let Some(last) = copy_part(gpu) {
+            if last {
+                let deadline = crate::ga10x_gsp::now_ns().saturating_add(COMMIT_WAIT_NS);
+                loop {
+                    let ended = with_uvm_lock(|| Some(crate::uvm_node::commit_move(gpu, pins)));
+                    if let Some(moved) = ended {
+                        bytes = moved;
+                        break;
+                    }
+                    if crate::ga10x_gsp::now_ns() >= deadline {
+                        break;
+                    }
+                    give_way();
+                }
+                cancel_move(gpu);
+                break;
+            }
+            give_way();
+        }
+        nv_rs_rmapi_hold_out(0);
+        bytes
+    }
+}
+
+/// The node, and the engine that copies on `gpu`: none when its session has ended.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`, which guards both, and has no other reference into them.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn node_and_copier<'a>(
+    gpu: u32,
+) -> Option<(&'a mut Node, Option<&'a mut dyn nv_rs_core::rmapi::gpu::EvictionEngine>)> {
+    // SAFETY: as this function's contract says.
+    let (node, engines) = unsafe { (RMAPI_NODE_PTR.as_mut()?, &mut *ptr::addr_of_mut!(LIVE_ENGINES)) };
+    Some((node, nv_rs_core::rmapi::channel::Engine::eviction_engine(engines, gpu)))
+}
+
+/// `GpuClasses::copy_part`. `None`: the move has ended.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn copy_part(gpu: u32) -> Option<bool> {
+    // SAFETY: the caller holds the RM API node's lock and no reference into the node.
+    let (node, engine) = unsafe { node_and_copier(gpu) }?;
+    let Some(engine) = engine else {
+        node.classes.abandon_move(None);
+        return None;
+    };
+    node.classes.copy_part(&mut KernelOs, engine).ok()
+}
+
+/// `GpuClasses::cancel_move`; nothing without a move.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn cancel_move(gpu: u32) {
+    // SAFETY: the caller holds the RM API node's lock and no reference into the node.
+    match unsafe { node_and_copier(gpu) } {
+        Some((node, Some(engine))) => node.classes.cancel_move(&mut KernelOs, engine),
+        Some((node, None)) => node.classes.abandon_move(None),
+        None => {}
+    }
+}
+
 /// Moves mapped memory of other programs to system pages, the oldest first, until `short.bytes` are free, nothing is left
 /// to move, or after `most` objects or bytes, which the last object may exceed. At least one moves: the free memory can
 /// lie in the wrong pieces. The objects and bytes moved (stock divergence SD-243).
 ///
-/// The system pages for each object are got without the locks. What moves is chosen again after that. One call at a time
-/// does this: two would get pages for the same object.
+/// The system pages for each object are got without the locks. What moves is chosen again after that.
 ///
 /// # Safety
 /// The caller holds `nv_rs_rmapi_node_lock` once, no other lock and no reference into the node.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: (u32, u64)) -> (u32, u64) {
-    /// Under the node's lock.
-    static mut MOVING: bool = false;
     let (mut moves, mut freed) = (0, 0u64);
     if short.bytes > MAPPED_MOVE_MAX {
         return (0, 0);
     }
     unsafe {
         while MOVING {
-            nv_rs_rmapi_node_unlock();
-            crate::ga10x_gsp::sleep_us(500);
-            nv_rs_rmapi_node_lock();
+            give_way();
         }
         MOVING = true;
         let generation =
@@ -21873,8 +21965,12 @@ unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall, most: (u32, u64
             };
             let (bytes, left) = if generation() == Some(device) && next(moves).is_some() {
                 swap_move_pages(Some(pages));
-                let bytes = with_uvm_lock(|| crate::uvm_node::evict_mapped_one(short));
-                (bytes, swap_move_pages(None))
+                let mut pins = MappedPins::default();
+                let begun = with_uvm_lock(|| {
+                    crate::uvm_node::with_space_of_pins(short.gpu, |locate| begin_move(short, &mut pins, locate))
+                });
+                let left = swap_move_pages(None);
+                (begun.and_then(|()| copy_in_parts(short.gpu, &pins)), left)
             } else {
                 // The pages have DMA addresses of a device that is gone, or nothing should move any more.
                 (None, Some(pages))
@@ -21918,10 +22014,10 @@ unsafe fn with_uvm_lock<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
 }
 
 /// After [`crate::ga10x::nv_rs_sample_channels`]: starts channels that did not start after a move, and gives programs in
-/// use their moved memory back. The return waits for the next call when the UVM lock is busy.
+/// use their moved memory back. The return waits for the next call when the UVM lock is busy or other memory moves.
 ///
 /// # Safety
-/// The caller holds `nv_rs_rmapi_node_lock` but not `nv_rs_uvm_lock`.
+/// As for [`give_way`].
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_return_mapped() {
@@ -21934,25 +22030,52 @@ pub unsafe extern "C" fn nv_rs_return_mapped() {
                 node.classes.start_stopped_spaces(engine, gpu);
             }
         });
-        let returned = with_uvm_lock(|| {
-            crate::ga10x::for_each_awake(|gpu| crate::uvm_node::return_mapped(gpu));
-            Some(())
-        });
-        if returned.is_some() {
-            if let Some(node) = RMAPI_NODE_PTR.as_mut() {
-                crate::gsp_route::rusd_mem_refresh(node);
-            }
+        if !MOVING {
+            MOVING = true;
+            crate::ga10x::for_each_awake(|gpu| return_mapped(gpu));
+            MOVING = false;
         }
+        if let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            crate::gsp_route::rusd_mem_refresh(node);
+        }
+    }
+}
+
+/// After this many bytes the rest waits for the next second: a program in use stands still while its memory moves. The last
+/// object may exceed it.
+#[cfg(not(nv_rs_edu_guest))]
+const MAPPED_RETURN_MAX: u64 = 256 << 20;
+
+/// Moves mapped memory of programs in use that [`evict_mapped`] took, or `gtt_evict` before it was mapped, back to video
+/// memory where some is free. Nothing else moves for it, and only idle programs lose memory: two programs in use take none
+/// from each other. Stock divergence SD-243.
+///
+/// # Safety
+/// As for [`give_way`].
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn return_mapped(gpu: u32) {
+    let mut returned = 0u64;
+    while returned < MAPPED_RETURN_MAX {
+        let mut pins = MappedPins::default();
+        // SAFETY: only the node's lock is held, as this function's contract says, and the UVM lock inside `with_uvm_lock`.
+        let bytes = unsafe {
+            with_uvm_lock(|| crate::uvm_node::with_space_of_pins(gpu, |locate| begin_return(gpu, &mut pins, locate)))
+                .and_then(|()| copy_in_parts(gpu, &pins))
+        };
+        let Some(bytes) = bytes else {
+            break;
+        };
+        returned = returned.saturating_add(bytes);
     }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::rmapi::memory::Stay;
 
-/// The largest request that memory moves for, and the largest object that moves for it. The copy holds the locks of every
-/// RM and UVM call. Measured on an RTX 2080 over PCIe 3.0 x16 with a block of 4.35 GiB: 0.4 s, after 0.8 s without the
-/// locks to get the system pages; 0.4 s on its way back.
-/// shortcut: so nothing larger moves; copy in parts, with the channels stopped but the locks free, if that is too long.
+/// The largest request that memory moves for, and the largest object that moves for it. The program that owns it stands
+/// still for the copy, and the requester waits. Measured on an RTX 2080 over PCIe 3.0 x16 with a block of 4.35 GiB:
+/// 0.45 s, after 0.8 s to get the system pages, and as long on its way back.
+/// shortcut: so nothing larger moves; raise it when a program needs that and can wait.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const MAPPED_MOVE_MAX: u64 = 8 << 30;
 
@@ -21968,26 +22091,39 @@ pub(crate) type MovePages = nv_rs_core::rmapi::memory::MovePages<kernel_alloc::K
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) type MappedPins = nv_rs_core::rmapi::slab::DynVec<u32, kernel_alloc::KernelAlloc>;
 
-/// `GpuClasses::move_mapped` for a program other than the one of `short`. The caller holds the RM API node's lock.
+/// `GpuClasses::begin_move` for a program other than the one of `short`, whose process is then held out of the driver until
+/// [`copy_in_parts`] has ended the move. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn move_mapped(
+unsafe fn begin_move(
     short: nv_rs_core::rmapi::gpu::Shortfall,
     pins: &mut MappedPins,
     locate: &dyn Fn(&[u32]) -> Option<u64>,
-) -> Option<nv_rs_core::rmapi::gpu::MappedMove> {
-    let node = unsafe { RMAPI_NODE_PTR.as_mut() }?;
-    let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
+) -> Option<()> {
+    // SAFETY: the caller holds the RM API node's lock and no reference into the node.
+    let (node, engine) = unsafe { node_and_copier(short.gpu) }?;
+    let engine = engine?;
     crate::ga10x::nv_rs_sample_channels();
     let server = &node.server;
     // The lock was free since the request failed.
     let requester = short.requester(server)?;
     let locate = movable_for(server, short.gpu, requester, locate);
-    node.classes.move_mapped(&mut KernelOs, engine, short.gpu, pins, &locate).ok()?
+    let source = node.classes.begin_move(&mut KernelOs, engine, short.gpu, pins, &locate).ok()??;
+    hold_out_owner(server, source.client);
+    Some(())
+}
+
+/// The process of `client` waits at the RM API node's lock, which the caller holds, until `nv_rs_rmapi_hold_out(0)`.
+#[cfg(not(nv_rs_edu_guest))]
+fn hold_out_owner<const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    server: &nv_rs_core::rmapi::server::Server<C, R, A>,
+    client: u32,
+) {
+    // SAFETY: stores the number and wakes waiters; the caller holds the lock that guards it.
+    unsafe { nv_rs_rmapi_hold_out(server.client_pid(client).unwrap_or(0)) };
 }
 
 /// [`Shortfall::bytes_to_move`](nv_rs_core::rmapi::gpu::Shortfall::bytes_to_move) with the GPU's memory as it is now, and
-/// the size of the memory that [`move_mapped`] would move first. `None`: nothing should move, also after
+/// the size of the memory that [`begin_move`] would move first. `None`: nothing should move, also after
 /// [`Shortfall::move_next`](nv_rs_core::rmapi::gpu::Shortfall::move_next) with `moves` and `at_first`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -22004,7 +22140,7 @@ pub(crate) unsafe fn next_to_move(
     let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, short.gpu)?;
     let locate = movable_for(&node.server, short.gpu, requester, locate);
     let mut stay = [0; Stay::COUNT + 1];
-    // Not known while an earlier copy ends: `move_mapped` fails until then.
+    // Not known while an earlier copy ends: `begin_move` fails until then.
     let known = node.classes.video_by_stay(engine, short.gpu, &locate, &mut stay).is_ok();
     let missing = short.bytes_to_move(heap.free, known.then_some(stay[0]))?;
     // Asked again each time: others may have taken what became free while the lock was, or have freed more.
@@ -22014,7 +22150,7 @@ pub(crate) unsafe fn next_to_move(
     node.classes.next_to_move(engine, short.gpu, &locate).ok()?
 }
 
-/// Leaves `pages` for the next [`move_mapped`], or takes back what it left. The caller holds the RM API node's lock.
+/// Leaves `pages` for the next [`begin_move`], or takes back what it left. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn swap_move_pages(pages: Option<MovePages>) -> Option<MovePages> {
     match unsafe { RMAPI_NODE_PTR.as_mut() } {
@@ -22023,16 +22159,16 @@ pub(crate) unsafe fn swap_move_pages(pages: Option<MovePages>) -> Option<MovePag
     }
 }
 
-/// `GpuClasses::return_mapped` for programs in use. The caller holds the RM API node's lock.
+/// `GpuClasses::begin_return` for programs in use, otherwise as [`begin_move`].
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn return_mapped(
+unsafe fn begin_return(
     gpu: u32,
     pins: &mut MappedPins,
     locate: &dyn Fn(&[u32]) -> Option<u64>,
-) -> Option<nv_rs_core::rmapi::gpu::MappedMove> {
-    let node = unsafe { RMAPI_NODE_PTR.as_mut() }?;
-    let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engine, gpu)?;
+) -> Option<()> {
+    // SAFETY: the caller holds the RM API node's lock and no reference into the node.
+    let (node, engine) = unsafe { node_and_copier(gpu) }?;
+    let engine = engine?;
     let heap = node.gpus.facts(gpu)?.video?;
     let locate = |source: &nv_rs_core::rmapi::memory::Object, pins: &[u32]| {
         let owner = node.server.client_pid(source.client).ok_or(Stay::InUse)?;
@@ -22042,10 +22178,29 @@ pub(crate) unsafe fn return_mapped(
         }
         space_or_rm_mapped(locate, pins)
     };
-    node.classes.return_mapped(&mut KernelOs, engine, gpu, heap, pins, &locate).ok()?
+    let source = node.classes.begin_return(&mut KernelOs, engine, gpu, heap, pins, &locate).ok()??;
+    hold_out_owner(&node.server, source.client);
+    Some(())
+}
+
+/// `GpuClasses::commit_move`. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn commit_move(
+    gpu: u32,
+    pins: &MappedPins,
+    locate: &dyn Fn(&[u32]) -> Option<u64>,
+) -> Option<nv_rs_core::rmapi::gpu::MappedMove> {
+    // SAFETY: the caller holds the RM API node's lock and no reference into the node.
+    let (node, engine) = unsafe { node_and_copier(gpu) }?;
+    let engine = engine?;
+    // Whether the program is idle was asked when the move began. Its process could not make a driver call since, and a
+    // call by another one for its client has ended the move (`note_call`).
+    let locate = |_: &nv_rs_core::rmapi::memory::Object, pins: &[u32]| space_or_rm_mapped(locate, pins);
+    node.classes.commit_move(&mut KernelOs, engine, pins.as_slice(), &locate).ok()
 }
 
 /// `locate` for memory on `gpu` that may move for the process `requester`: that of other programs, while they are idle.
+/// Not that of the calling process either, which can use a client that `requester` opened: it would hold itself out.
 #[cfg(not(nv_rs_edu_guest))]
 fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     server: &'a nv_rs_core::rmapi::server::Server<C, R, A>,
@@ -22053,6 +22208,8 @@ fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::R
     requester: u32,
     locate: &'a dyn Fn(&[u32]) -> Option<u64>,
 ) -> impl Fn(&nv_rs_core::rmapi::memory::Object, &[u32]) -> Result<u64, Stay> + 'a {
+    // SAFETY: reads the number of the calling process.
+    let caller = unsafe { crate::ga10x_objects::nv_rs_os_tgid() };
     move |source, pins| {
         let (Some(owner), Some(g)) = (server.client_pid(source.client), crate::ga10x::get(gpu)) else {
             return Err(Stay::InUse);
@@ -22067,7 +22224,9 @@ fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::R
             Err(Stay::Library)
         } else if source.size > MAPPED_MOVE_MAX {
             Err(Stay::TooLarge)
-        } else if owner == requester || !crate::ga10x_objects::program_idle(g, source.client, owner) {
+        } else if owner == requester
+            || owner == caller
+            || !crate::ga10x_objects::program_idle(g, source.client, owner) {
             Err(Stay::InUse)
         } else {
             space_or_rm_mapped(locate, pins)
@@ -22095,7 +22254,7 @@ pub struct MemoryReport {
     largest_free: u64,
     /// The largest request that memory moves for.
     move_max: u64,
-    /// First the memory of idle processes other than the reader's that [`move_mapped`] could move, over any number of
+    /// First the memory of idle processes other than the reader's that [`begin_move`] could move, over any number of
     /// requests, then the rest of the programs' video memory by the reason why it stays.
     stay: nv_rs_core::rmapi::memory::StayBytes,
     /// False: a lock was busy or the tables could not be read; `stay` says nothing.
@@ -22321,6 +22480,9 @@ unsafe fn execute(
         #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);
+            if let Some(client) = nv_rs_core::le::get::u32(top, 0) {
+                (*node).classes.note_call(client);
+            }
             if crate::gsp_route::refuse_uncertain_start(&*node, owner, escape, top, params_slice) {
                 return 0;
             }
@@ -26004,6 +26166,22 @@ pub(crate) mod version_lock_tests {
             assert_eq!((result, runs.get()), (i32::from(expected), expected));
             assert_eq!((top[40], params[64]), (expected, expected));
             assert!(unsafe { !(*node).classes.hold_spill && (*node).classes.shortfall.is_none() });
+        }
+    }
+
+    /// The process that owns the memory gets in again also when the GPU's session has ended between two parts.
+    #[test]
+    fn a_move_without_a_gpu_ends_and_holds_nobody_out() {
+        unsafe extern "C" {
+            fn fixture_held_out() -> u32;
+        }
+        let _rm = test_rmapi_node();
+        // SAFETY: the test runs alone and has no reference into the node.
+        unsafe {
+            nv_rs_rmapi_hold_out(7);
+            assert_eq!(fixture_held_out(), 7);
+            assert_eq!(copy_in_parts(1, &MappedPins::default()), None);
+            assert_eq!(fixture_held_out(), 0);
         }
     }
 

@@ -303,25 +303,60 @@ static DEFINE_MUTEX(nv_rs_rmapi_lock);
  * mutex_trylock() with zero extra atomic traffic on nv_rs_rmapi_lock_waiters. */
 static atomic_t nv_rs_rmapi_lock_waiters = ATOMIC_INIT(0);
 
+/* gtt_evict_mapped (stock divergence SD-243): while memory of this process moves, nv_rs_rmapi_lock is free between two
+ * parts of the copy for everybody but this process, whose calls could change what is already copied. 0: none. Written
+ * with the lock held. */
+static u32 nv_rs_rmapi_held_out;
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_held_out_wq);
+
+static inline bool nv_rs_rmapi_is_held_out(void)
+{
+    u32 tgid = READ_ONCE(nv_rs_rmapi_held_out);
+
+    return unlikely(tgid) && tgid == (u32)task_tgid_nr(current);
+}
+
+void nv_rs_rmapi_hold_out(u32 tgid);
+void nv_rs_rmapi_hold_out(u32 tgid)
+{
+    WRITE_ONCE(nv_rs_rmapi_held_out, tgid);
+    if (!tgid)
+        wake_up_all(&nv_rs_rmapi_held_out_wq);
+}
+
 static inline void nv_rs_rmapi_lock_acquire(void)
 {
-    if (likely(mutex_trylock(&nv_rs_rmapi_lock)))
-        return;
-    atomic_inc(&nv_rs_rmapi_lock_waiters);
-    mutex_lock(&nv_rs_rmapi_lock);
-    atomic_dec(&nv_rs_rmapi_lock_waiters);
+    for (;;) {
+        if (unlikely(!mutex_trylock(&nv_rs_rmapi_lock))) {
+            atomic_inc(&nv_rs_rmapi_lock_waiters);
+            mutex_lock(&nv_rs_rmapi_lock);
+            atomic_dec(&nv_rs_rmapi_lock_waiters);
+        }
+        if (!nv_rs_rmapi_is_held_out())
+            return;
+        mutex_unlock(&nv_rs_rmapi_lock);
+        wait_event(nv_rs_rmapi_held_out_wq, !nv_rs_rmapi_is_held_out());
+    }
 }
 
 static inline int nv_rs_rmapi_lock_acquire_interruptible(void)
 {
     int rc;
 
-    if (likely(mutex_trylock(&nv_rs_rmapi_lock)))
-        return 0;
-    atomic_inc(&nv_rs_rmapi_lock_waiters);
-    rc = mutex_lock_interruptible(&nv_rs_rmapi_lock);
-    atomic_dec(&nv_rs_rmapi_lock_waiters);
-    return rc;
+    for (;;) {
+        if (unlikely(!mutex_trylock(&nv_rs_rmapi_lock))) {
+            atomic_inc(&nv_rs_rmapi_lock_waiters);
+            rc = mutex_lock_interruptible(&nv_rs_rmapi_lock);
+            atomic_dec(&nv_rs_rmapi_lock_waiters);
+            if (rc)
+                return rc;
+        }
+        if (!nv_rs_rmapi_is_held_out())
+            return 0;
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (wait_event_interruptible(nv_rs_rmapi_held_out_wq, !nv_rs_rmapi_is_held_out()))
+            return -EINTR;
+    }
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
