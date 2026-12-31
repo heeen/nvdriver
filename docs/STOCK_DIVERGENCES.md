@@ -7001,3 +7001,26 @@ Existing entries keep their original numbers.
 - **Suspect it when:** registering a channel with UVM fails with `NV_ERR_NOT_SUPPORTED` on a GPU newer than Blackwell.
 - **Code:** `src/nvidia/src/uvm/channel.rs` (`get_channel_resource_ptes`, stock divergence SD-1818b).
 - **Status:** open.
+
+### SD-5338: the NVLink unit is reset before GSP-RM starts on Turing when its controller still runs
+
+- **Stock:** the CPU side leaves NVLink alone at a boot. At unload, GSP-RM 620.73.04 and 620.85.02 only mask the
+  interrupts of the NVLink controller MINION on Turing (620.73.04 `gsp_tu10x.bin` `0x497f2bc`) and leave it running. From
+  GA100 on GSP-RM resets the unit (`0x4980d08`), where `PDB_PROP_KNVLINK_LANE_SHUTDOWN_ON_UNLOAD` is set
+  (`g_kernel_nvlink_nvoc.c:233-241`). A second flag in GSP-RM allows that reset; it is off for Turing too, without a reason
+  that we found.
+- **nvdriver:** on Turing with a GMCAPI release, if MINION runs when GSP-RM is about to start, the unit's bit in
+  `NV_PMC_ENABLE` (from `NV_PTOP_DEVICE_INFO`) is turned off and on again.
+- **Why:** a GSP-RM that finds MINION running never fetches its image. After a sleep MINION is stopped, GSP-RM wants to
+  load the image, but the files of its boot are freed by then: it fails with status 0x75 and does not come back.
+- **Stock's likely reason:** guess: stock is rarely unloaded, so the first GSP-RM after power-on is the one that sleeps,
+  and it has loaded the image itself. A stock reload followed by a sleep should fail the same way; not tried.
+- **Suspect it when:** NVLink between two Turing GPUs drops when nvidia_rs starts on one of them, or the log has
+  `NVLink unit did not come back on after its reset` or `NVLink unit is off in NV_PMC_ENABLE`. The other way round, when
+  GSP-RM does not return from a sleep: `NVLink unit not reset` means that the reset did not run, `MINION not
+  confirmed as stopped` that it may have had no effect.
+- **Code:** `src/nvidia/src/gpu/nvlink_reset.rs` (`reset_running_minion`), `src/nvidia/kernel/ga10x_gsp.rs`
+  (`reset_nvlink_unit`, stock divergence SD-5338).
+- **Status:** open. Shown to work on a TU104 without an NVLink bridge. Not tested with a bridge, or
+  with 615.71.09 and 621.73.03, which get the reset too, or with a unit that stays off.
+  Evidence: `reports/gsp-620-nvlink-minion-rea/`.
