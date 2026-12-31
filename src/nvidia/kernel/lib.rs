@@ -547,6 +547,21 @@ pub extern "C" fn nv_rs_ga10x_gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, 
     }
 }
 
+/// Ends the GPU work of every program on `gpu_id` without a reset (`ga10x_objects::end_clients`): 0, or an errno when some
+/// may go on. Caller must be inside the entry gate and hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_end_programs(gpu_id: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        gsp_route::end_programs(gpu_id).map_or_else(|e| e, |_| 0)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        -19
+    }
+}
+
 /// Applies AC/battery power-source state (`0x2080_205b`) on an active GA10x+ GPU.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
