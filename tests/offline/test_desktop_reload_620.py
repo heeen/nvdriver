@@ -90,7 +90,7 @@ OLD = {ko: f"old {ko}" for ko in STAGE2}
 class Reload620Tests(unittest.TestCase):
     def reload(self, loaded, rmmod_hang="", pair_refused="", installed=OLD, running=OLD,
                insmod_reject="", install_fail="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0",
-               running_release=RELEASE, task="", rmmod_timeout="1", helper=False):
+               running_release=RELEASE, task="", rmmod_timeout="1", helper=False, bound=True):
         """Reload with the build's modules, each holding its own name, over the files INSTALLED (name: content), while
         the loaded modules are the builds RUNNING. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -113,8 +113,8 @@ class Reload620Tests(unittest.TestCase):
                 "\tlinux\t/vmlinuz root=UUID=r ro quiet nv_rs_desktop=stage2\n}\n")
             (work / "lockdown").write_text("[none] integrity confidentiality\n")
             (work / "hooks.sh").write_text(HOOKS)
-            # the GPU is bound to nvidia_rs, so the reload unbinds it and binds it again
-            (work / "sys/bus/pci/drivers/nvidia_rs" / BDF).mkdir(parents=True)
+            # BOUND: the GPU is bound to nvidia_rs, so the reload unbinds it and binds it again
+            (work / "sys/bus/pci/drivers/nvidia_rs" / (BDF if bound else "")).mkdir(parents=True)
             if BRIDGE in loaded:
                 for ko in ("kernel-open/modeset_bridge/nvidia_rs_modeset_bridge", "stock/nvidia-modeset",
                            "stock/nvidia-drm"):
@@ -213,6 +213,14 @@ class Reload620Tests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.released, "")
         self.assertNotIn("rmmod nvidia_rs", ops)
+
+    def test_a_core_found_pinned_without_its_gpu_is_released_only_when_asked(self):
+        # nothing binds the GPU in the sandbox, so the reload itself fails afterwards
+        for release, released in (("1", BDF + "\n"), ("0", "")):
+            with self.subTest(release=release):
+                _, ops = self.reload(STAGE2[::-1], pinned=True, release=release, bound=False)
+                self.assertEqual(self.released, released)
+                self.assertIn("rmmod nvidia_rs", ops)
 
     def test_a_loaded_stock_driver_is_refused_before_anything_changes(self):
         for stock in ("nvidia", "nvidia_modeset"):

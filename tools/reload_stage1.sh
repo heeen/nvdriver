@@ -927,6 +927,10 @@ unload_core() {
         UNBOUND_NVIDIA_RS=1
         UNLOAD_ERROR="nvidia_rs still pinned after 60 seconds"
         wait_nvidia_rs_unloadable || release_retained || return 1
+    elif [ "${NV_RS_RELEASE_RETAINED:-0}" = 1 ] && [ -e /sys/module/nvidia_rs ]; then
+        # found unbound: an earlier teardown may have left the pin. Without the opt-in rmmod reports it at once.
+        UNLOAD_ERROR="nvidia_rs still pinned after 60 seconds"
+        wait_nvidia_rs_unloadable || release_retained || return 1
     fi
     if [ -e /sys/module/nvidia_rs ]; then
         UNLOAD_ERROR="rmmod nvidia_rs"
@@ -1058,7 +1062,12 @@ replace_helper() { # after the old core is gone: unloads a loaded helper, and lo
             "stopped: reboot" >&2
         finish_recovery 1
     fi
-    [ -z "${HELPER_KO}" ] || insmod "${HELPER_KO}"
+    [ -z "${HELPER_KO}" ] && return 0
+    insmod "${HELPER_KO}" && return 0
+    # The next boot must not load the refused helper: what was found installed goes back with the other modules, or no
+    # helper if there was none. With an empty INSTALLED the new set stays (above), and its core needs this helper.
+    [ "${#INSTALLED[@]}" -eq 0 ] || INSTALLED+=(nvidia_rs_dma_retention.ko)
+    return 1
 }
 
 load_stage1() { # load_stage1 MODULE: loads one Stage 1 module and its device node, or recovers

@@ -182,7 +182,8 @@ class ReloadHelperTests(unittest.TestCase):
                 self.assertEqual((result.returncode, modules),
                                  (1, [*self.GONE, f"insmod {HELPER}", *helper_back, "insmod installed-nvidia_rs"]), result.stderr)
                 self.assertTrue([op for op in ops if op.startswith("systemctl start")])
-                self.assertEqual(self.installed, {**self.OLD, f"{HELPER}.ko": b"new helper"})
+                # the refused helper is not left for the next boot
+                self.assertEqual(self.installed, installed)
 
     def test_failed_publication_leaves_a_core_beside_a_helper_it_goes_with(self):
         result, _, modules = self.reload(no_rename=f"{self.MOD_DIR}/{BRIDGE_NAME}.ko")
