@@ -3016,9 +3016,10 @@ Existing entries keep their original numbers.
   next initialization (`RmRequestDNotifierState`, 580.178.04 `osapi.c`), and on a notebook also at each resume from
   standby or hibernation (`dynamic-power.c`). Its comment says that the call may fail if the firmware does not implement
   it.
-- **nvdriver:** asks too, but first applies the last level it was told, also one that arrived while the GPU was off. An
-  answer of the firmware replaces it. As for every level applied, the firmware then gets the POSTPOWERSTATE callback if
-  it wants one, so it can see one at a start without having sent a notification.
+- **nvdriver:** asks too, but first queues the last level it was told, also one that arrived while the GPU was off. It
+  does not wait until that level is applied: an answer of the firmware replaces it, in the queue already when it comes
+  before the worker runs. As for every level applied, the firmware then gets the POSTPOWERSTATE callback if it wants one,
+  so it can see one at a start without having sent a notification.
 - **Why:** firmware that does not answer would leave a GPU that wakes from runtime D3 or a system sleep without the limit
   that was set meanwhile. An MSI notebook (MS-16V5) was seen not to answer.
 - **Stock's likely reason:** guess: it rarely misses one. While RM is initialized it takes a power reference for the event
