@@ -3724,7 +3724,8 @@ TEST_HARNESS_C = textwrap.dedent(
 
         /* Hotplug passive DP++ adapter on TMDS sibling 0x200:
          * - get_modes() sees 0x200
-         * - format-only flip (allow_modeset=false) validates AND commits programmed route 0x100
+         * - format-only flip (allow_modeset=false) commits programmed route 0x100; it validates no mode, because
+         *   the link depth stays (stock divergence SD-1964c)
          * - legacy SETPLANE and cursor updates (allow_modeset=true, no connector in state)
          *   keep programmed route 0x100
          * - identical-mode modeset (allow_modeset=true, connector in state) marks mode_changed,
@@ -3794,7 +3795,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_validate_dpy_id = 0u;
         assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
-        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        assert(M.validate_mode_calls == 0);
         M.commit_head_calls = 0;
         M.last_commit_dpy_id = 0u;
         crtc->helper_private->atomic_flush(crtc, &st);
@@ -3811,7 +3812,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_validate_dpy_id = 0u;
         assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
-        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        assert(M.validate_mode_calls == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 2 && M.last_commit_dpy_id == 0x100u);
         assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
@@ -3827,7 +3828,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_validate_dpy_id = 0u;
         assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs->mode_changed);
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
-        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
+        assert(M.validate_mode_calls == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 3 && M.last_commit_dpy_id == 0x100u);
         assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
