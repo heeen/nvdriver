@@ -513,6 +513,7 @@ struct Ga10xGsp {
     fwsec_sb: Hs,
     frts: Hs,
     vbios: *mut u8,
+    vbios_len: usize,
     gmc: bool,
 }
 
@@ -522,7 +523,7 @@ impl Ga10xGsp {
             pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(), gmc: false,
+            vbios: ptr::null_mut(), vbios_len: 0, gmc: false,
         }
     }
 
@@ -570,7 +571,7 @@ impl Ga10xGsp {
     @LOAD_METHOD@
 }
 
-fn rom_slice(_: *mut u8) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
+fn rom_slice(_: *mut u8, _: usize) -> &'static [u8] { panic!("VBIOS signature is not a booter") }
 
 fn reset(auto: bool, replies: Vec<Reply>) {
     STATE.with(|cell| {
@@ -608,6 +609,7 @@ mod attach {
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
     const ENOMEM: i32 = -12;
+    const ETIMEDOUT: i32 = -110;
 
     thread_local! { static GMC: Cell<bool> = const { Cell::new(false) }; }
     fn gmc_active() -> bool { GMC.with(Cell::get) }
@@ -616,6 +618,9 @@ mod attach {
     struct Device {
         boot: BootId,
         wpr2_hi: u32,
+        /// The GPU's own boot is not over, and WPR2 does not read as 0 yet.
+        booting: bool,
+        gfw_error: i32,
         dma_widens: u32,
         dma_opens: u32,
         bus_master: Vec<bool>,
@@ -685,8 +690,9 @@ mod attach {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, suspend_gen: u64,
-        parked: fw::Parked, park_buf: Option<Box<[u8]>>,
+        parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
     }
+    @OWED_REPLY@
     fn alloc_zeroed(bytes: usize) -> *mut u8 {
         assert_eq!(bytes, core::mem::size_of::<Ga10xGsp>());
         Heap::<Ga10xGsp>::allocate().cast()
@@ -704,6 +710,15 @@ mod attach {
         fn turing(&self) -> bool { fw::is_turing(self.fw_family) }
         fn note(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
         fn error(&self, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
+        fn wait_gfw_boot(&self) -> Result<Option<[u64; 3]>, i32> {
+            let family = GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(self.rd(0), self.rd(0xa00)));
+            assert_eq!(self.fw_family, family, "the wait goes by the family");
+            // SAFETY: attach passes the live fixture Device as its PCI handle.
+            let dev = unsafe { &mut *self.pci.cast::<Device>() };
+            if dev.gfw_error != 0 { return Err(dev.gfw_error); }
+            if core::mem::take(&mut dev.booting) { dev.wpr2_hi = 0; }
+            Ok(None)
+        }
         fn init(&mut self) -> Result<(), i32> {
             self.fw_family = GspFirmwareChipFamily::from_boot_id(&BootId::from_pmc_boot(self.rd(0), self.rd(0xa00)));
             Ok(())
@@ -730,6 +745,7 @@ mod attach {
         let mut allocation = alloc_state().unwrap();
         assert_eq!(allocation.get().parked, fw::Parked::Free);
         assert!(allocation.get().park_buf.is_none());
+        assert!(matches!(allocation.get().owed_ctrl, OwedReply::None));
         drop(allocation);
         super::STATE.with(|cell| assert_eq!(cell.borrow().live_heaps, 0));
     }
@@ -786,6 +802,25 @@ mod attach {
     #[test]
     fn ad102_inherited_wpr2_refuses_attach_before_shared_dma() {
         check_inherited_wpr2(BootId::AD102, 0x1234_5678_9000, &[(0x10_0c40, 0x12), (0x10_0c10, 0x3456_7890)]);
+    }
+
+    /// Out of D3cold WPR2 reads 0xe00 until the GPU's own boot is over: that is no inherited WPR2.
+    #[test]
+    fn attach_waits_for_the_gpu_boot_before_it_judges_wpr2() {
+        for boot_id in [BootId::TU102, BootId::GA100, BootId::AD102] {
+            let waking = || Device {
+                boot: boot_id, wpr2_hi: 0xe00, booting: true, flush_addr: 0x34_5678_9000, ..Device::default()
+            };
+            let mut dev = waking();
+            assert!(boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).is_ok());
+            assert_eq!(dev.dma_opens, 1);
+
+            let mut dev = Device { gfw_error: ETIMEDOUT, ..waking() };
+            let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+            assert_eq!(failure.error, ETIMEDOUT);
+            assert_eq!((dev.dma_widens, dev.dma_opens), (0, 0));
+            assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+        }
     }
 
     #[test]
@@ -1120,6 +1155,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
                 if re.search(rf"fn {name}\(", source)]
     replacements = {
         "@PARKED@": extract_item(core, r"^pub enum Parked\b"),
+        "@OWED_REPLY@": extract_item(source, r"^enum OwedReply\b"),
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),

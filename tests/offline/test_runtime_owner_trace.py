@@ -46,6 +46,7 @@ def section(source: str, start: str, end: str = "\n}\n") -> str:
 def _extract_worker() -> str:
     owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
     waits = [section(owner, f"#define NV_RS_RUNTIME_{name}_MS", "\n") for name in ("TICK", "FAST_TICK")]
+    waits.append(section(owner, "#define NV_RS_RUNTIME_IDLE_POLL_NS", "\n"))
     return "\n".join(waits + [
         section(owner, signature)
         for signature in (
@@ -74,6 +75,7 @@ def _extract_worker() -> str:
             ),
             "static bool nv_rs_gpu_owner_runtime_stop_impl(",
             "static bool nv_rs_runtime_stop_pending(",
+            "static int nv_rs_open_admission(",
             "static int open_gpu_locked(",
         )
     ])
