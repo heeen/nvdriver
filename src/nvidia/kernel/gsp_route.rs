@@ -9860,7 +9860,7 @@ fn pre_free_virtual_sparse(
         let reflushed = if flush_ok {
             g.flush_pt_writes().is_ok()
         } else {
-            g.mem.drain_bar1_wc();
+            g.mem.drain_pt_writes();
             false
         };
         let reinvalidated = tlb_ok && g.mem.tlb_invalidate(root).is_ok();
@@ -16193,7 +16193,9 @@ pub(crate) fn refuse_uncertain_start(node: &Node, owner: u64, escape: u32, top: 
     };
     let stopped = |client, vas, channel| {
         let classes = &node.classes;
-        classes.must_stay_stopped(m.gpu, classes.resolve_space_id(client, vas, vas, channel))
+        let space = classes.resolve_space_id(client, vas, vas, channel);
+        classes.note_start(m.gpu, space);
+        classes.must_stay_stopped(m.gpu, space)
     };
     // Not the wrong kind of object: the usual answer to that comes later.
     if cmd == nv_rs_core::rmapi::channel::CMD_SCHEDULE && m.class != 0xa06c {
@@ -16377,8 +16379,8 @@ pub(crate) fn ga10x_page_directory_target(client: u32, vas: u32) -> Option<(u32,
 pub(crate) use crate::ga10x_mem::PtWindow;
 
 /// A zeroed 4 KiB UVM page table in `gpu`'s kernel-side video memory ([`nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem`]),
-/// the [`uvm_pt_generation`] of the allocator it came from, and the BAR1 window the tree writes it through
-/// ([`uvm_pt_wr64`], also under `.mmap` without this lock). `None`: `option_sys`, not a GA10x GPU, no BAR1
+/// the [`uvm_pt_generation`] of the allocator it came from, and the window the tree writes it through
+/// ([`uvm_pt_wr64`], also under `.mmap` without this lock). `None`: `option_sys`, not a GA10x GPU, no
 /// write-combined window or no free page in it, or past half the area. The caller holds the RM API node's lock.
 #[cfg(not(test))]
 pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWindow)> {
@@ -16388,7 +16390,7 @@ pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWi
     if !nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem(option_sys, window.is_some(), g.mem.int_used, area) {
         return None;
     }
-    Some((g.mem.alloc_pt()?, g.mem.generation, window?))
+    Some((g.mem.alloc_uvm_pt()?, g.mem.generation, window?))
 }
 
 /// The generation of `gpu`'s kernel-side video memory allocator; `None`: it has none now. The caller holds the RM
@@ -16429,7 +16431,7 @@ pub(crate) fn uvm_pt_zero64_batch(window: &PtWindow, pa: u64, count: u32) -> boo
 }
 
 /// One entry of a table of [`uvm_pt_alloc`] through `window`, the read beside [`uvm_pt_wr64`]. `None`: `pa` is
-/// outside the window, or the BAR1 read failed. A failed read is not a zero entry.
+/// outside the window, or the read failed. A failed read is not a zero entry.
 #[cfg(not(test))]
 pub(crate) fn uvm_pt_rd64(window: &PtWindow, pa: u64) -> Option<u64> {
     window.rd64(pa)
@@ -17734,6 +17736,9 @@ fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::CurrentTaskGuard;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
@@ -18067,9 +18072,9 @@ mod tests {
         }
     }
 
-    struct CurrentTaskGuard;
+    pub(crate) struct CurrentTaskGuard;
     impl CurrentTaskGuard {
-        fn enter(tgid: u32, nice: i32) -> Self {
+        pub(crate) fn enter(tgid: u32, nice: i32) -> Self {
             // SAFETY: sets thread-local host test stub state for the current test thread only.
             unsafe { nv_rs_test_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
             Self
@@ -18141,6 +18146,7 @@ mod tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
@@ -22029,6 +22035,7 @@ mod tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -26396,6 +26403,7 @@ mod tests {
                 dma_limit: 0,
                 default_pdb: None,
                 default_space_id: 0,
+                vidmem_physicality: 0,
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
@@ -30110,6 +30118,7 @@ mod tests {
                     dma_limit: 0,
                     default_pdb: None,
                     default_space_id: 0,
+                    vidmem_physicality: 0,
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
@@ -35297,6 +35306,7 @@ mod tests {
             dma_limit: 0,
             default_pdb: None,
             default_space_id: 0,
+            vidmem_physicality: 0,
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
