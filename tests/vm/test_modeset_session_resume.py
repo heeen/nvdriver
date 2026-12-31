@@ -74,7 +74,7 @@ struct nv_rs_kms_head_state { u8 active; u32 dpy_id, flip_seq; int mode; int vbl
     u8 lut_slot, lut_used, lut_next; u32 hw_sor; u32 hw_dpy_id, hw_audio_cleanup_mask, crc_notifier_ctxdma; u64 hw_cursor_handle_id;
     struct nv_rs_modeset_dma_buf crc_notifier_buf; };
 struct nv_rs_kms_device { struct list_head link; u32 refcount, gpu_id, h_client, num_heads; bool rm_open, removing;
-    bool rm_disp_ready, hw_channels_ready, core_ch_ready, session_down, session_had_core, notify_ready, dp_manual_enabled;
+    bool rm_client_ready, rm_disp_ready, hw_channels_ready, core_ch_ready, session_down, session_had_core, notify_ready, dp_manual_enabled;
     struct { u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class, sf_user_class, max_heads;
              u8 display_present; } caps;
     void *disp_bar0, *disp_fe; bool has_physical_connectors, connector_probe_ok; u32 dp_dpy_mask, dp_sink_gen[32];
@@ -126,8 +126,11 @@ static u32 *object(u32 h) {
 static bool is_channel(u32 h) { return h >= NV_KMS_H_CORE_CH && h < NV_KMS_H_CURSOR_CH_BASE + 8; }
 static void add_object(u32 h) { *object(0) = h; live_channels += is_channel(h); }
 static u32 windows = 2;
+static bool no_subdevice;
 static u32 kms_rm_alloc(u32 client, u32 parent, u32 h, u32 class, void *params) {
-    (void)class; (void)params;
+    (void)params;
+    if (class == 0x0073U && !dev.caps.display_present) return 0x56U;
+    if (class == 0x2080U && no_subdevice) return 0x1aU;
     assert(client == 0xc1 && gsp_up && (parent == client || object(parent)));
     if (object(h))
         return 0x19U; /* NV_ERR_INSERT_DUPLICATE_NAME: the node's server refuses a handle that exists */
@@ -231,7 +234,7 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 head, bool au
 static void kms_close_device(struct nv_rs_kms_device *d) { assert(!d->commit_lock.held && d->refcount > 1); d->refcount--; }
 
 /* the outputs as the running GSP-RM sees them */
-static bool monitor = true, probe_fails;
+static bool monitor = true, probe_fails, no_outputs, no_engine;
 #ifndef IDLE_TEST /* the idle check also looks at a session that has been probed */
 #define check_fresh(d) assert(!(d)->connector_probe_ok && !(d)->dp_dpy_mask && !(d)->dp_sink[8].state && !(d)->dsc_disconnected_mask); \
     assert(!(d)->dsc_teardown_fec_mask && (d)->dsc_teardown_sink_mask == 0x100)
@@ -239,14 +242,20 @@ static bool monitor = true, probe_fails;
 #define check_fresh(d) ((void)0)
 #endif
 static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, u32 *n) {
-    assert(gsp_up && !d->session_down && d->rm_disp_ready && !d->commit_lock.held && max == 32 && irqs == 3);
+    assert(gsp_up && !d->session_down && d->rm_disp_ready == !no_engine && !d->commit_lock.held && max == 32 && irqs == 3);
     /* nothing is left of what was known before the sleep, but for the state of the monitor itself */
     check_fresh(d);
     step('p');
     if (probe_fails)
         return -EIO;
-    c[0] = (struct nv_rs_kms_connector_info){ 0x100, monitor };
     *n = 1;
+    d->has_physical_connectors = !no_outputs;
+    if (no_outputs) { /* kms_virtual_connector_count() */
+        c[0] = (struct nv_rs_kms_connector_info){ 1, 1 };
+        d->connector_probe_ok = true;
+        return 0;
+    }
+    c[0] = (struct nv_rs_kms_connector_info){ 0x100, monitor };
     d->connector_probe_ok = true; d->dp_dpy_mask = 0x100; d->dp_sink[8].state = monitor ? 1 : 2;
     return 0;
 }
@@ -685,6 +694,38 @@ int main(void) {
     ticks(1);
     assert(kms_drm_commit_head(&dev, &on) == -ENODEV && off() && !wakes);
     dev.removing = false; dev.idle_ticks = 0;
+
+    /* A GPU without outputs: the virtual one is no monitor, stays connected for clients, and its return is no news. */
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0);
+    no_outputs = true;
+    go_off();
+    hotplugs = 0;
+    assert(kms_drm_query_connectors(&dev, conns, 32, &count) == 0 && count == 1 && conns[0].dpy_id == 1 && conns[0].connected);
+    assert(!wakes && kms_drm_alloc_memory(&dev, 4096, 0, 0, 0) && wakes == 1 && !off() && !hotplugs);
+    ticks(20); assert(!off()); /* the buffer */
+    LIST_INIT(&dev.mem_list);
+    go_off();
+    /* Without a display engine there is no session either, only the client; one that has the engine needs it back. */
+    assert(dev.session_had_core && kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0);
+    dev.caps.display_present = 0; dev.caps.core_channel_class = dev.caps.window_channel_class = 0; no_engine = true;
+    kms_unregister_irqs(&dev); mutex_lock(&dev.commit_lock);
+    kms_end_session_locked(&dev); kms_free_session_buffers_locked(&dev); mutex_unlock(&dev.commit_lock);
+    dev.session_had_core = false;
+    dev.session_down = false; kms_register_irqs(&dev); errors = 0;
+    for (int i = 0; i < 3; i++) {
+        go_off();
+        assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0 && wakes == 1 && !off() && !dev.rm_disp_ready && !errors);
+    }
+    /* A client that is not complete is a failed wake, and an open that this module does not have is not given back. */
+    go_off();
+    no_subdevice = true;
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == -EIO && off());
+    no_subdevice = false;
+    assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0);
+    dev.rm_open = false; ticks(20); assert(!dev.released); dev.rm_open = true;
+    go_off();
+    dev.caps.display_present = 1; dev.caps.core_channel_class = 0xc57d; dev.caps.window_channel_class = 0xc57e;
+    dev.session_had_core = true; no_engine = no_outputs = false; monitor = false;
 
     /* Without runtime D3 the work ends by itself, and nothing is given back. */
     assert(kms_drm_validate_mode(&dev, 0, 0, 0, NULL, 0) == 0);

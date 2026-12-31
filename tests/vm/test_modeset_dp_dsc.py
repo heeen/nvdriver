@@ -7403,7 +7403,7 @@ struct nv_rs_kms_gpu_caps {{
 struct nv_rs_kms_device {{
     u32 gpu_id, h_client, num_heads, boot_display_mask;
     void *disp_bar0;
-    bool notify_ready, core_ch_ready, hw_channels_ready, rm_disp_ready;
+    bool notify_ready, core_ch_ready, hw_channels_ready, rm_client_ready, rm_disp_ready;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf notify_pb, core_pb, win_pb[NV_RS_KMS_MAX_HEADS];

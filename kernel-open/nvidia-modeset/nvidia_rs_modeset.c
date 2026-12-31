@@ -1109,6 +1109,7 @@ struct nv_rs_kms_device {
 	 * nv_rs_kms_creating). Never cleared: a probe that brings the GPU back gets a new device. Under nv_rs_kms_lock. */
 	bool removing;
 	bool is_placeholder;
+	bool rm_client_ready;	/* h_client has its device and subdevice */
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	/* The core channel object exists, whether or not its initialization
@@ -2623,6 +2624,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	/* After a system suspend the client, its device and its subdevice are still there. */
 	h_client = dev->h_client;
 	if (h_client == 0) {
+		dev->rm_client_ready = false;
 		/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
 		st = kms_rm_alloc_root(&h_client);
 		if (st != 0 || h_client == 0) {
@@ -2670,6 +2672,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			KMS_STEP_FAILED("subdevice", st, 0);
 			goto done;
 		}
+		dev->rm_client_ready = true;
 		KMS_MARK("device+subdevice");
 	}
 
@@ -4865,7 +4868,8 @@ static void kms_end_session_locked(struct nv_rs_kms_device *dev)
 	kms_rm_free(dev->h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER);
 	/* The subdevice stays and keeps its action, also over a sleep that saves GSP-RM's state: RM refuses REPEAT unless
 	 * the action is DISABLE, and takes DISABLE only while the event exists. */
-	st = kms_set_hotplug_notification(dev->h_client, NV2080_EVENT_SET_NOTIFICATION_DISABLE);
+	st = dev->rm_disp_ready ?
+		kms_set_hotplug_notification(dev->h_client, NV2080_EVENT_SET_NOTIFICATION_DISABLE) : 0U;
 	if (st != 0)
 		pr_warn("nvidia_rs_modeset: failed to disable display hotplug notifications: 0x%x\n", st);
 	kms_rm_free(dev->h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_HOTPLUG_EVENT);
@@ -5014,6 +5018,8 @@ static void kms_free_session_buffers_locked(struct nv_rs_kms_device *dev)
  * missing that was there before. Caller holds commit_lock. */
 static bool kms_renew_session_locked(struct nv_rs_kms_device *dev)
 {
+	/* RM gives a GPU without a display engine no display object; its client is all there was */
+	bool want_disp = dev->caps.display_present;
 	u32 boot_mask, boot_dpy, boot_head, boot_sor;
 
 	kms_free_session_buffers_locked(dev);
@@ -5029,8 +5035,8 @@ static bool kms_renew_session_locked(struct nv_rs_kms_device *dev)
 	dev->ca_boot_dpy = boot_dpy;
 	dev->ca_boot_head = boot_head;
 	dev->ca_boot_sor = boot_sor;
-	if (!dev->rm_disp_ready || dev->core_ch_ready != dev->session_had_core ||
-	    !kms_core_session_complete(dev)) {
+	if (!dev->rm_client_ready || (want_disp && !dev->rm_disp_ready) ||
+	    dev->core_ch_ready != dev->session_had_core || !kms_core_session_complete(dev)) {
 		if (dev->h_client != 0U)
 			kms_end_session_locked(dev);
 		return false;
@@ -5104,7 +5110,8 @@ static bool kms_idle_unused(struct nv_rs_kms_device *dev)
 	    kms_dp_pending_dsc_mask(dev) != 0U)
 		return false;
 	mutex_lock(&nv_rs_kms_lock);
-	unused = dev->drm_ref && dev->refcount == 1 && !dev->session_down && dev->rm_disp_ready &&
+	unused = dev->drm_ref && dev->rm_open && dev->refcount == 1 && !dev->session_down &&
+		 (dev->rm_disp_ready || !dev->caps.display_present) &&
 		 !dev->bar1_quiesced && list_empty(&dev->retained_mem_list);
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		struct nv_rs_kms_head_state *hs = &dev->heads[i];
@@ -5138,8 +5145,8 @@ static void kms_idle_drop_client_locked(struct nv_rs_kms_device *dev)
 	kms_give_back_buffers(dev, h_client, h_client == 0U || kms_free_client(h_client), 0U);
 }
 
-/* Releases an unused device, unless a display is connected: that one could go, or be exchanged, unnoticed. Caller holds
- * idle_lock. */
+/* Releases an unused device, unless a display is connected: that one could go, or be exchanged, unnoticed. The virtual
+ * output of a GPU without outputs always counts as connected and is no such display. Caller holds idle_lock. */
 static void kms_idle_release(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_connector_info *conns;
@@ -5157,7 +5164,7 @@ static void kms_idle_release(struct nv_rs_kms_device *dev)
 	WRITE_ONCE(dev->idle_monitor, true);
 	rc = kms_query_connectors(dev, conns, NV_RS_KMS_MAX_CONNECTORS, &count);
 	for (i = 0; !rc && i < count; i++)
-		if (conns[i].connected)
+		if (conns[i].connected && dev->has_physical_connectors)
 			goto out_free;
 	kms_unregister_irqs(dev);
 	/* A hotplug work that waits or runs talks to the session. It is not waited for: through DRM it can commit, which
@@ -5231,8 +5238,8 @@ static int kms_idle_return(struct nv_rs_kms_device *dev)
 	dev->idle_retry = false;
 	kms_register_irqs(dev);
 	connected = kms_reprobe_connectors(dev);
-	/* clients still have the answer from before */
-	if (connected)
+	/* clients still have the answer from before, which the virtual output never changes */
+	if (connected && dev->has_physical_connectors)
 		kms_hotplug_irq_trampoline((unsigned long)dev, connected, 0U);
 	return 0;
 }
@@ -12863,7 +12870,7 @@ static void kms_drm_close_device(struct nv_rs_kms_device *dev)
 	kms_close_device(dev);
 }
 
-/* A probe does not wake the GPU. No display was connected when the device was released. */
+/* A probe does not wake the GPU. No display but the virtual one was connected when the device was released. */
 static int kms_drm_query_connectors(struct nv_rs_kms_device *dev, struct nv_rs_kms_connector_info *out_conns,
 				    u32 max_conns, u32 *out_count)
 {

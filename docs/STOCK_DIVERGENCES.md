@@ -6952,9 +6952,9 @@ Existing entries keep their original numbers.
   `echo on > /sys/bus/pci/devices/<bdf>/power/control`, wait for the hotplug, `echo auto >` it again. A
   monitor plugged in during a system sleep that left the GPU off is missed likewise. Or the first modeset or buffer
   after an idle time takes seconds. Or the GPU does not power off: a compositor has it open, a buffer or text console is
-  still allocated, a monitor is connected, or the GPU has no display to give back. Limit: a GPU without physical outputs
-  shows the virtual one, which counts as connected, and a GPU whose display session did not come up is never released.
-  Both stay on, also in a notebook whose NVIDIA GPU drives no output.
+  still allocated, a monitor is connected, or a client shows a picture on the virtual output of a GPU without outputs
+  (`virtual_display=0` removes that output). Limit: a GPU that has a display engine, but whose display session did not
+  come up, is never released and stays on.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_idle_*`, `kms_drm_*`),
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_modeset_power_users`), `kernel-open/nvidia/acpi_power_adapter.c`.
 - **Status:** open.
