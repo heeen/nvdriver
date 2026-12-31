@@ -87,6 +87,9 @@ struct Ga10xGsp {
     gmc: bool,
     strict: bool,
     fw_family: GspFirmwareChipFamily,
+    pci: *mut c_void,
+    log_mirror: [*mut u8; 8],
+    log_seen: [u64; 8],
 }
 // libos_init's retained-capture and mirror calls. No capture is retained here, and no host mirror is allocated, so
 // each ring is served live, as when a mirror cannot be had.
@@ -117,6 +120,7 @@ fn run(profile: Option<usize>, fw_family: GspFirmwareChipFamily, fail: usize, st
         #[cfg(zero_fb_heap)]
         zero_fb_heap: DmaBuf::default(),
         gmc: profile.is_some(), strict, fw_family,
+        pci: ptr::null_mut(), log_mirror: [ptr::null_mut(); 8], log_seen: [0; 8],
     };
     assert!(!zero_fb || cfg!(zero_fb_heap));
     let result = g.libos_init();
