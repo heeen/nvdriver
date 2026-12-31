@@ -44,7 +44,6 @@ const F_GETDELEG: c_int = 1039;
 const F_SETDELEG: c_int = 1040;
 const F_OFD_GETLK: c_int = 36;
 const F_OFD_SETLK: c_int = 37;
-const F_OFD_SETLKW: c_int = 38;
 const F_RDLCK: c_int = 0;
 const F_WRLCK: c_int = 1;
 const F_UNLCK: c_int = 2;
@@ -268,9 +267,8 @@ pub(crate) fn lock_byte(fd: &impl AsRawFd, offset: u64) -> io::Result<()> {
 }
 
 /// Acquires the lock, which lasts until `fd` is closed.
-pub(crate) fn lock_byte_exclusive(fd: &impl AsRawFd, offset: u64, wait: bool) -> io::Result<()> {
-    let cmd = if wait { F_OFD_SETLKW } else { F_OFD_SETLK };
-    byte_lock(fd, cmd, F_WRLCK, offset).map(drop)
+pub(crate) fn lock_byte_exclusive(fd: &impl AsRawFd, offset: u64) -> io::Result<()> {
+    byte_lock(fd, F_OFD_SETLK, F_WRLCK, offset).map(drop)
 }
 
 pub(crate) fn unlock_byte(fd: &impl AsRawFd, offset: u64) -> io::Result<()> {

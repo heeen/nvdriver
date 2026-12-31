@@ -62,16 +62,11 @@ fn markers() -> PathBuf {
 struct FileLock(#[expect(dead_code, reason = "closing it releases the lock")] File);
 
 impl FileLock {
-    /// Waits for the lock.
-    fn new(dev: u64, inode: u64) -> io::Result<Self> {
-        Self::acquire(dev, inode, true)
-    }
-
     /// Gives up with EAGAIN after `LOCK_PATIENCE`.
     fn soon(dev: u64, inode: u64) -> io::Result<Self> {
         let start = Instant::now();
         loop {
-            match Self::acquire(dev, inode, false) {
+            match Self::new(dev, inode) {
                 Err(e)
                     if e.raw_os_error() == Some(sys::EAGAIN) && start.elapsed() < LOCK_PATIENCE =>
                 {
@@ -82,14 +77,15 @@ impl FileLock {
         }
     }
 
-    fn acquire(dev: u64, inode: u64, wait: bool) -> io::Result<Self> {
+    /// Fails with EAGAIN if somebody else has the lock.
+    fn new(dev: u64, inode: u64) -> io::Result<Self> {
         let locks = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .open(state_directory().join(format!("lock-{dev:x}")))?;
-        sys::lock_byte_exclusive(&locks, inode, wait)?;
+        sys::lock_byte_exclusive(&locks, inode)?;
         Ok(Self(locks))
     }
 }
@@ -301,7 +297,7 @@ fn marker_names() -> io::Result<Vec<String>> {
     }
 }
 
-/// Returns false while reads are in flight.
+/// Returns false while reads are in flight or somebody else has the file's lock.
 fn cleanup_one(device: &File, dev: u64, id: &FileId) -> io::Result<bool> {
     // The device may have been changed in the configuration: its locks and handles would mean other files.
     let mount = open_mount(dev)?;
@@ -311,7 +307,11 @@ fn cleanup_one(device: &File, dev: u64, id: &FileId) -> io::Result<bool> {
     if sys::byte_is_locked(device, id.inode)? {
         return Ok(false);
     }
-    let _lock = FileLock::new(dev, id.inode)?;
+    let _lock = match FileLock::new(dev, id.inode) {
+        // Whoever has it may hang with the drive. The other files must not wait for that.
+        Err(e) if e.raw_os_error() == Some(sys::EAGAIN) => return Ok(false),
+        lock => lock?,
+    };
     let marker = markers().join(id.marker_name());
     if !marker.try_exists()? {
         return Ok(true);
@@ -520,6 +520,28 @@ mod tests {
         assert!(immutable() && !cleaner.is_finished());
         drop(alive);
         assert!(cleaner.join().unwrap() && !immutable());
+
+        // Nor does one whose lock somebody has, whichever of them the cleanup comes to first.
+        for (busy, free) in [(&file, &other), (&other, &file)] {
+            let dead = open_device();
+            // In the same order both times: the order of the markers can depend on it.
+            protect(&file, &dead).unwrap();
+            protect(&other, &dead).unwrap();
+            drop(dead);
+            let is_immutable = |file| sys::inode_flags(file).unwrap() & IMMUTABLE != 0;
+            thread::scope(|scope| {
+                let lock = FileLock::new(dev, busy.metadata().unwrap().ino()).unwrap();
+                let cleaner = scope.spawn(|| cleanup(&open_device(), dev).unwrap());
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while is_immutable(free) {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(is_immutable(busy));
+                drop(lock);
+                assert!(cleaner.join().unwrap() && !is_immutable(busy));
+            });
+        }
         fs::remove_file(&other_path).unwrap();
 
         // A lock on one file does not hold up another. On the same file, a request gives up after a while.
