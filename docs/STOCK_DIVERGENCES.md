@@ -2421,6 +2421,38 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_get_pid`, `nv_rs_rmapi_os_put_pid`, `nv_rs_rmapi_os_pid_ns_nr`).
 - **Status:** open.
 
+### SD-1934: GSP logs go to a host mirror, not to the kernel log
+- **Stock:** `kgspDumpGspLogs` decodes LibOS log records into the RM log (nvlog / dmesg with `NVreg_EnableGpuFirmwareLogs`).
+- **nvdriver:** copies the raw rings at the same points, and once more at teardown, into a fixed 128-ring host mirror,
+  read out by tools; nothing at frame rate reaches dmesg. The mirrors stay readable through debugfs after GSP-RM
+  teardown until the GPU is removed or the next boot attempt sets up its log buffers, which drops them even if that boot
+  then fails: save them before a reload or another attempt. Opening the GPU's device file and resume can start a boot
+  too, so stop the GPU's clients first when the log matters. A saved copy of a mirror can hold unmarked newer data too:
+  the driver may copy new records into it between two chunks of the read.
+- **Why:** dmesg cannot take the volume during modesets; decoding happens offline (`tools/gsp_log_decode.py`,
+  `tools/gsp_log_sites.tsv`).
+- **Stock's likely reason:** guess: the RM log is what a bug report contains, and the RM has the format strings at hand.
+- **Not mirrored:** a GMC profile (`LOGS_GMC`, eight rings, would cost 64 MiB of mirrors per GPU) and a ring
+  whose mirror could not be allocated. There debugfs serves the live ring: only the last ring's worth (64 KiB,
+  4 KiB for LOGROOT/LOGRMON), `lost` stays 0 whatever was overwritten, and nothing is left once GSP-RM is torn
+  down. Slots overwritten during a read are marked per chunk of the read only, so a saved copy can hold newer data
+  that is not marked: decode the debugfs file itself where possible (`tools/gsp_log_decode.py`). At teardown such a
+  ring drops out of the stream and the mirrors behind it move up. A sequential read that spans the teardown fails with
+  `ESTALE` and gets nothing of the chunk that noticed it. Keep the complete rings read before that, marked as an
+  incomplete capture, as `gsp_log_decode.py` does: a live ring among them cannot be read again. Then read the file again
+  from the start for the mirrors. Without any mirror, as with a GMC profile, the read fails with `ENODEV` after the
+  teardown and there is nothing left to read again.
+- **Also unlike stock:** stock samples `put` once and trusts the copy (`libosExtractLogs`); the mirror reads
+  `put` again after copying and counts slots GSP-RM may have lapped meanwhile as lost (`log_intact_from`). It starts
+  over when GSP-RM booted again: `put` went back, or the last qword copied before is another one now. A new log
+  that has already lapped that qword at the first look cannot be told from the old one going on, and neither can one
+  that shows in the same drain whose second read of `put` fails. The mirror then keeps what is left of the old log below
+  the new one, and the old loss count.
+- **Suspect it when:** GSP log records are missing (mirror wrapped, or no mirror) around a failure, or the log of a
+  failure is gone after a boot attempt that failed as well.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (`LOG_MIRROR_RINGS`).
+- **Status:** open.
+
 ### SD-4852: an unbind can leave the last page of a memory mapper's bind that begins inside a page of its memory
 
 - **Stock:** the record of a bind (class `0xfe`) holds the size that was asked for (`rs_server.c`, `serverInterMap`), so
