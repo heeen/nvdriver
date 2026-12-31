@@ -188,7 +188,8 @@ pub(crate) fn protect(file: &File, device: &File) -> io::Result<()> {
     sys::lock_byte(device, inode)?;
     let result = FileLock::soon(dev, inode).and_then(|_lock| set_flag(file));
     if result.is_err() {
-        sys::unlock_byte(device, inode)?;
+        // Not just the unlock: the last reader may have left the flag to us because of our lock.
+        release(file, device)?;
     }
     result
 }
@@ -530,6 +531,22 @@ mod tests {
         );
         assert!(!sys::byte_is_locked(&open_device(), inode).unwrap() && !immutable());
         drop(busy);
+
+        // One that gives up also undoes the flag if the last reader left it because of our lock.
+        let reader = open_device();
+        protect(&file, &reader).unwrap();
+        let busy = FileLock::new(dev, inode).unwrap();
+        thread::scope(|scope| {
+            let late = scope.spawn(|| protect(&file, &b));
+            while !sys::byte_is_locked(&reader, inode).unwrap() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            sys::unlock_byte(&reader, inode).unwrap();
+            thread::sleep(LOCK_PATIENCE + LOCK_PATIENCE / 2);
+            drop(busy);
+            assert!(late.join().unwrap().is_err());
+        });
+        assert!(!immutable());
 
         // The next request also undoes what a dead broker left behind.
         let dead = open_device();
