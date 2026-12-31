@@ -19,7 +19,7 @@ BDF = "0000:01:00.0"
 # LOADED: the modules lsmod lists. RMMOD_HANG: a module whose rmmod never returns. INSMOD_REJECT: the content of a
 # module file insmod refuses. INSTALL_FAIL: a file name install cannot copy. UDEVADM_FAIL: the udevadm command line that
 # fails the first UDEVADM_FAILS times. PINNED: nvidia_rs stays pinned until its release_retained is written; its wait for that then only moves the
-# shell's clock. PS_TASK: the only task ps shows (pid, state, name, wait channel). A module's build ID is its content.
+# shell's clock. CORE_DEPENDS: what nvidia_rs.ko depends on. PS_TASK: the only task ps shows (pid, state, name, wait channel). A module's build ID is its content.
 HOOKS = r'''
 for cmd in modprobe sv systemctl depmod chmod mknod; do
     eval "$cmd() { echo \"$cmd \$*\" >> /work/ops; }"
@@ -64,6 +64,7 @@ modinfo() {
         *"-F nv_rs_profiles"*) echo 615.71.09 620.73.04 620.85.02 621.73.03 ;;
         *"-F nv_rs_profile_chips"*) echo 620.73.04:ad10x,tu10x,gb20x ;;
         *"-F version"*) echo 620.73.04 ;;
+        *"-F depends"*/nvidia_rs.ko) echo "${CORE_DEPENDS:-}" ;;
         *"-F depends"*) echo ;;
         *"-F parm"*) echo ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -81,6 +82,7 @@ if pair == os.environ["PAIR_REFUSED"]:
 '''
 STAGE2 = ("nvidia_rs", "nvidia_rs_modeset", "nvidia_rs_drm")
 BRIDGE = "nvidia_rs_modeset_bridge"
+HELPER = "nvidia_rs_dma_retention"
 OLD = {ko: f"old {ko}" for ko in STAGE2}
 
 
@@ -88,7 +90,7 @@ OLD = {ko: f"old {ko}" for ko in STAGE2}
 class Reload620Tests(unittest.TestCase):
     def reload(self, loaded, rmmod_hang="", pair_refused="", installed=OLD, running=OLD,
                insmod_reject="", install_fail="", udevadm_fail="", udevadm_fails=99, pinned=False, release="0",
-               running_release=RELEASE, task="", rmmod_timeout="1"):
+               running_release=RELEASE, task="", rmmod_timeout="1", helper=False):
         """Reload with the build's modules, each holding its own name, over the files INSTALLED (name: content), while
         the loaded modules are the builds RUNNING. self.installed is what MOD_DIR holds afterwards."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -102,7 +104,7 @@ class Reload620Tests(unittest.TestCase):
             for script in ("reload_stage1.sh", "desktop_release.sh"):
                 shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
             (work / "tools/sign_modules.sh").write_text("exit 0\n")
-            for ko in STAGE2:
+            for ko in (*STAGE2, HELPER) if helper else STAGE2:
                 (work / "kernel-open").mkdir(exist_ok=True)
                 (work / "kernel-open" / f"{ko}.ko").write_text(ko)
             (work / "boot/grub").mkdir(parents=True)
@@ -150,6 +152,7 @@ class Reload620Tests(unittest.TestCase):
                  "--setenv", "NV_RS_ALLOW_MISSING_FW", "1",
                  "--setenv", "NV_RS_RMMOD_TIMEOUT", rmmod_timeout,
                  "--setenv", "LOADED", " ".join(loaded),
+                 "--setenv", "CORE_DEPENDS", HELPER if helper else "",
                  "--setenv", "RMMOD_HANG", rmmod_hang, "--setenv", "INSMOD_REJECT", insmod_reject,
                  "--setenv", "INSTALL_FAIL", install_fail, "--setenv", "UDEVADM_FAIL", udevadm_fail,
                  "--setenv", "UDEVADM_FAILS", str(udevadm_fails),
@@ -193,6 +196,12 @@ class Reload620Tests(unittest.TestCase):
         self.assertEqual(self.mask, [f"install {m} /bin/true" for m in
                                      ("nvidia", "nvidia_uvm", "nvidia_modeset", "nvidia_drm")] + [""])
         self.assertFalse(any("bridge" in op or "nvidia-modeset" in op for op in ops), ops)
+
+    def test_stage2_reload_installs_and_loads_the_helper_the_core_imports_from(self):
+        result, ops = self.reload(STAGE2[::-1], helper=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([Path(op.split()[1]).stem for op in ops if op.startswith("insmod ")], [HELPER, *STAGE2])
+        self.assertEqual(self.installed, {ko: ko for ko in (*STAGE2, HELPER)})
 
     def test_a_pinned_core_is_released_only_when_asked(self):
         loaded = ["nvidia_rs_drm", "nvidia_rs_modeset", "nvidia_rs"]
