@@ -172,10 +172,19 @@ static int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *l) { (void)l; retu
 static void nv_rs_rmapi_engine_events_later(void) {}
 static bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *o) { (void)o; return true; }
 static bool nv_rs_aer_access_closed(struct nv_rs_gpu_owner *o) { (void)o; return false; }
-static bool nv_rs_rmapi_runtime_retirement_pending(u32 id) { (void)id; return false; }
+static bool nv_rs_rmapi_runtime_retirement_pending(u32 id, bool resumed) { (void)id; (void)resumed; return false; }
+static bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *l, u32 id, unsigned int ms) { (void)l; (void)id; (void)ms; return true; }
+static bool nv_rs_aer_bus_master_disabled(struct pci_dev *p) { (void)p; return !(config[PCI_COMMAND / 4] & PCI_COMMAND_MASTER); }
+static bool access_blocked, access_drains = true;
+static bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *l) { (void)l; return access_blocked; }
+static void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *l, bool blocked) { (void)l; access_blocked = blocked; }
+static void nv_rs_pci_close_access(struct nv_rs_pci *l) { (void)l; access_blocked = true; }
+static bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *l, bool frozen, unsigned long deadline) { (void)frozen; (void)deadline; return l && access_blocked && access_drains; }
+#define jiffies 0ul
+#define msecs_to_jiffies(ms) (ms)
+#define NV_RS_AER_OFFLINE_TIMEOUT_MS 1000
+static pci_ers_result_t nv_rs_aer_disconnect(struct pci_dev *p, struct nv_rs_gpu_owner *o, u32 id) { (void)p; (void)o; (void)id; return PCI_ERS_RESULT_DISCONNECT; }
 static void nv_rs_rmapi_runtime_userd_ready(u32 id, bool resumed) { (void)id; (void)resumed; }
-static void nv_rs_rmapi_schedule_revoke_lost(u32 id) { (void)id; }
-static void nv_rs_dmabuf_invalidate_pdev_nowait(struct pci_dev *p) { (void)p; }
 
 #include "turing_bar1_production.inc"
 
@@ -408,13 +417,19 @@ int main(void)
     quarantined = true;
     CHECK(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT && cleanups == 1 && straps_untouched());
     quarantined = false;
-    /* Neither does a recovery that fails. */
-    after_reset();
-    lease.recovery_failed = false;
-    lease.enable_held = true;
-    gpu.enables = 1;
+    /* Neither does a recovery that fails. The device keeps decoding while an access may still be running. */
     bus_master_error = -EIO;
-    CHECK(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT && gpu.enables == 0);
+    for (int drains = 0; drains < 2; drains++) {
+        after_reset();
+        lease.recovery_failed = false;
+        lease.enable_held = true;
+        gpu.enables = 1;
+        access_blocked = false;
+        access_drains = drains;
+        CHECK(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT && access_blocked);
+        CHECK(gpu.enables == !drains && lease.recovery_failed == drains);
+        CHECK(!(config[PCI_COMMAND / 4] & PCI_COMMAND_MASTER));
+    }
     printf("{\"turing_bar1_checks\":%u,\"physical_device_access\":false}\n", checks);
     return 0;
 }
