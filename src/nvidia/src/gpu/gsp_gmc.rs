@@ -2375,7 +2375,7 @@ pub fn imem_copy_tu102(
         secure,
         dst,
         tag,
-        src,
+        src.as_chunks::<4>().0.iter().map(|word| crate::le::idx::u32(word, 0)),
     );
     Ok(())
 }
