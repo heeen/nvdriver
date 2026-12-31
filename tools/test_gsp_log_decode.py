@@ -48,6 +48,12 @@ class LibOS2Split(unittest.TestCase):
         recs = g.records(ring(32, [q for ts in range(100, 600, 100) for q in (SITE, ts)] + [SITE + 8, 600]))
         self.assertEqual([task for _, task, _, _ in recs], [0] * 5 + [0xFF])
 
+    def test_poison_makes_the_first_record_uncertain_when_nothing_is_counted_lost(self):
+        # a live ring cut off by a reboot: `lost` is 0 and [SITE, 5] are the arguments of a poisoned record
+        poison = g.LOG_LOST_POISON
+        self.assertEqual(g.records(ring(16, [SITE, 5, poison, poison, poison, poison])), [(5, 0xFF, SITE, [])])
+        self.assertEqual(g.records(ring(16, [SITE, 5])), [(5, 0, SITE, [])])
+
     def test_lost_qwords_leave_the_start_unknown(self):
         self.assertEqual(g.records(ring(16, [SITE, 1_000]), lost=4), [])
 

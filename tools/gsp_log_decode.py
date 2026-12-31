@@ -209,6 +209,11 @@ def records(ring, lost=0):
         cur = lo
     done.reverse()
     packed_of.reverse()
+    # A live ring read while GSP-RM booted again has poisoned slots with `lost` 0: a LibOS2 record at qword 0 may then be
+    # what is left of a record's arguments.
+    if start == cur and done and not packed_of[0] and any(q(i) == LOG_LOST_POISON for i in range(put)):
+        ts, _, site, args = done[0]
+        done[0] = ts, 0xFF, site, args
     return _vote_libos2(done, packed_of)
 
 
