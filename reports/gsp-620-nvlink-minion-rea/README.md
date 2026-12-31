@@ -32,6 +32,9 @@ That is the bit the device tables of the P100 and the RTX 2080 name for the IOCT
 - Real 30 s suspend to RAM, one per release, with an earlier test build that always reset the unit (same register writes
   and delays, no check of MINION's status): GSP-RM 620.73.04 and 620.85.02 come back. Without the reset 620.73.04 failed
   twice; with a function level reset of the GPU before the load it came back too. 620.85.02 was not tried without it.
+- The same with the reset only when MINION runs, still without the check for a link that is up: both releases come back,
+  also with a CUDA program that computes across the sleep. All these sleeps had the change that makes `sleep_save_vram`
+  work on Turing; the reset alone does not make a sleep work. The check itself was only loaded, with both releases.
 - GSP-RM 580.178.04 comes back without the reset.
 - The unit's own table (from `0xa00000`) names two links, with their DLPL at `0xa10000` and `0xa18000` (type 11), as on
   GV100. Without a bridge their states read `0xbadf5602` and `0xbadf5601`, so the check for an active link must not take

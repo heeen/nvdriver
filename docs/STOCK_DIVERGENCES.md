@@ -7047,9 +7047,11 @@ Existing entries keep their original numbers.
   the reset did not run, `MINION not confirmed as stopped` that it may have had no effect.
 - **Code:** `src/nvidia/src/gpu/nvlink_reset.rs` (`reset_running_minion`), `src/nvidia/kernel/ga10x_gsp.rs`
   (`reset_nvlink_unit`, stock divergence SD-5338).
-- **Status:** open. Shown to work on a TU104 without an NVLink bridge. Not tested with a bridge, or
-  with 615.71.09 and 621.73.03, which get the reset too, or with a unit that stays off. That a link that is up is seen
-  is only unit tested: with a bridge its state could read as an error word at that time, which counts as no link.
+- **Status:** open. Shown to work on a TU104 without an NVLink bridge: loads with this code, and suspends to RAM with
+  builds from before the check for a link that is up. Those also had the change that makes `sleep_save_vram` work on
+  Turing, which a sleep needs besides the reset. Not tested with a bridge, or with 615.71.09 and 621.73.03, which get
+  the reset too, or with a unit that stays off. That a link that is up is seen is only unit tested: with a bridge its
+  state could read as an error word at that time, which counts as no link.
   Evidence: `reports/gsp-620-nvlink-minion-rea/`.
 
 ## NVDEC, SEC2, and Falcon
