@@ -677,6 +677,7 @@ void nvdriver_pci_release_claim(struct nv_rs_pci_claim *c) {
     struct pci_dev *p = c->pdev;
     if (c->bar2) pci_iounmap(p, c->bar2);
     if (c->bar1_wc) iounmap(c->bar1_wc);
+    if (c->bar2_wc) iounmap(c->bar2_wc);
     if (c->bar1) pci_iounmap(p, c->bar1);
     pci_iounmap(p, c->bar0);
     if (c->enable_held) pci_disable_device(p);
@@ -1263,7 +1264,7 @@ static void test_bar_mmio_and_config_access(void)
     assert(nv_rs_pci_bar1_zero(p, 0x1000, 0x1000) == 0);
     assert(*(u32 *)(g_bar1_mem + 0x1000) == 0u);
 
-    assert(nv_rs_pci_bar1_wc_map(p, 0, 0x2000) == 0);
+    assert(nv_rs_pci_bar1_wc_map(p, 0, 0, 0x2000) == 0);
     u64 wvals[2] = { 0x0102030405060708ULL, 0xfedcba9876543210ULL };
     u64 rvals[2] = { 0, 0 };
     reset_mmio_counts();

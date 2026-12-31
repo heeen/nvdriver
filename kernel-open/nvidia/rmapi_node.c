@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /* Character-device adapter of the Rust RM API nodes: one control node and one device node
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
@@ -303,25 +303,60 @@ static DEFINE_MUTEX(nv_rs_rmapi_lock);
  * mutex_trylock() with zero extra atomic traffic on nv_rs_rmapi_lock_waiters. */
 static atomic_t nv_rs_rmapi_lock_waiters = ATOMIC_INIT(0);
 
+/* gtt_evict_mapped (stock divergence SD-243): while memory of this process moves, nv_rs_rmapi_lock is free between two
+ * parts of the copy for everybody but this process, whose calls could change what is already copied. 0: none. Written
+ * with the lock held. */
+static u32 nv_rs_rmapi_held_out;
+static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_held_out_wq);
+
+static inline bool nv_rs_rmapi_is_held_out(void)
+{
+    u32 tgid = READ_ONCE(nv_rs_rmapi_held_out);
+
+    return unlikely(tgid) && tgid == (u32)task_tgid_nr(current);
+}
+
+void nv_rs_rmapi_hold_out(u32 tgid);
+void nv_rs_rmapi_hold_out(u32 tgid)
+{
+    WRITE_ONCE(nv_rs_rmapi_held_out, tgid);
+    if (!tgid)
+        wake_up_all(&nv_rs_rmapi_held_out_wq);
+}
+
 static inline void nv_rs_rmapi_lock_acquire(void)
 {
-    if (likely(mutex_trylock(&nv_rs_rmapi_lock)))
-        return;
-    atomic_inc(&nv_rs_rmapi_lock_waiters);
-    mutex_lock(&nv_rs_rmapi_lock);
-    atomic_dec(&nv_rs_rmapi_lock_waiters);
+    for (;;) {
+        if (unlikely(!mutex_trylock(&nv_rs_rmapi_lock))) {
+            atomic_inc(&nv_rs_rmapi_lock_waiters);
+            mutex_lock(&nv_rs_rmapi_lock);
+            atomic_dec(&nv_rs_rmapi_lock_waiters);
+        }
+        if (!nv_rs_rmapi_is_held_out())
+            return;
+        mutex_unlock(&nv_rs_rmapi_lock);
+        wait_event(nv_rs_rmapi_held_out_wq, !nv_rs_rmapi_is_held_out());
+    }
 }
 
 static inline int nv_rs_rmapi_lock_acquire_interruptible(void)
 {
     int rc;
 
-    if (likely(mutex_trylock(&nv_rs_rmapi_lock)))
-        return 0;
-    atomic_inc(&nv_rs_rmapi_lock_waiters);
-    rc = mutex_lock_interruptible(&nv_rs_rmapi_lock);
-    atomic_dec(&nv_rs_rmapi_lock_waiters);
-    return rc;
+    for (;;) {
+        if (unlikely(!mutex_trylock(&nv_rs_rmapi_lock))) {
+            atomic_inc(&nv_rs_rmapi_lock_waiters);
+            rc = mutex_lock_interruptible(&nv_rs_rmapi_lock);
+            atomic_dec(&nv_rs_rmapi_lock_waiters);
+            if (rc)
+                return rc;
+        }
+        if (!nv_rs_rmapi_is_held_out())
+            return 0;
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (wait_event_interruptible(nv_rs_rmapi_held_out_wq, !nv_rs_rmapi_is_held_out()))
+            return -EINTR;
+    }
 }
 
 #ifndef NV_RS_PCI_TEST_EDU
@@ -9383,7 +9418,7 @@ void nv_rs_rmapi_os_mem_unpin_atomic(u64 token)
         nv_rs_rmapi_alloc_destroy(alloc, charge);
 }
 
-static bool nv_rs_dev_has_translating_iommu(struct device *dev)
+bool nv_rs_dev_has_translating_iommu(struct device *dev)
 {
 #ifdef CONFIG_IOMMU_API
     return nv_rs_dev_translating_domain(dev) != NULL;
@@ -17615,7 +17650,11 @@ void nv_rs_rmapi_node_release_power_slot(u32 gpu_id)
 
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
 {
-    (void)nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL, NULL);
+    int err = nv_rs_rmapi_node_gpu_remove_dev(domain, bus, slot, NULL, NULL);
+
+    if (err)
+        pr_warn("nvidia_rs: rmapi gpu remove %04x:%02x:%02x failed (%d)\n",
+                domain, bus, slot, err);
 }
 
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)
