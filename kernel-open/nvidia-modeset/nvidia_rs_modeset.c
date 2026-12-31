@@ -5765,7 +5765,9 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 	if (!mem->is_vidmem) {
 		/* As stock: ADDFB2 succeeds and the plane check returns -EINVAL (no NVKMS surface: nvidia-drm-fb.c:167,236,
 		 * nvidia-drm-crtc.c:1241). No ContextDma is tried: a TU104 binds one and then refuses the window update. */
+		mutex_lock(&dev->scanout_bind_lock);
 		WRITE_ONCE(mem->no_scanout, 1);
+		mutex_unlock(&dev->scanout_bind_lock);
 		return 0;
 	}
 
