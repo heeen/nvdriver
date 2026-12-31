@@ -538,11 +538,15 @@ mod tests {
         let busy = FileLock::new(dev, inode).unwrap();
         thread::scope(|scope| {
             let late = scope.spawn(|| protect(&file, &b));
-            while !sys::byte_is_locked(&reader, inode).unwrap() {
-                thread::sleep(Duration::from_millis(1));
-            }
+            let wait_until_late_lock_is = |locked| {
+                while sys::byte_is_locked(&reader, inode).unwrap() != locked {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            };
+            wait_until_late_lock_is(true);
             sys::unlock_byte(&reader, inode).unwrap();
-            thread::sleep(LOCK_PATIENCE + LOCK_PATIENCE / 2);
+            // It has given up, and now waits for the file's lock once more.
+            wait_until_late_lock_is(false);
             drop(busy);
             assert!(late.join().unwrap().is_err());
         });
