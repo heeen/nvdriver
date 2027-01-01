@@ -46,7 +46,7 @@ int main(void)
 {
     assert(run(0, 0) && calls == 1 && !fails);
     assert(run(0, 400) && !fails);
-    /* a hung channel, quick and slow answers: one line in the log, and the end within one answer of the limit */
+    /* a hung channel, quick and slow answers: one line in the log, and the end at most two answers after the start */
     assert(!run(0, -1UL) && fails == 1 && jiffies >= 500 && jiffies < 510);
     assert(!run(4000, -1UL) && fails == 1 && jiffies <= 8010);
     /* one slow answer is not the end: the state is asked for once more */
