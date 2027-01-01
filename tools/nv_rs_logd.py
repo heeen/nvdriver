@@ -492,7 +492,8 @@ class Gpu:
         `put` that the ring has lapped since cannot be checked and is kept (the qwords count as skipped)."""
         saved, held = self.last(name), self.held.get(name)
         seen = saved[0] if saved and self.same_boot(saved, ring_off, size, put) else 0
-        if (saved and saved[0] and not seen) or (held and not self.same_boot(held, ring_off, size, put)):
+        # what is held is newer than what is saved, which may still be of the last boot
+        if not self.same_boot(held, ring_off, size, put) if held else saved and saved[0] and not seen:
             # verified reboot: neither what was held for the last boot nor its argument counts say anything about this one
             self.late -= {name}
             self.held.pop(name, None)
@@ -673,8 +674,10 @@ class TraceRecorder:
         make_private_dir(directory)
         self.dir, self.split, self.on_split, self.keep_fds = directory, split, on_split, keep_fds
         self.proc, self.out, self.retry_at, self.want_restart = None, None, 0.0, False
+        self.unfinished = False  # a recording has ended, but finish() has not gone through for it
 
     def start(self):
+        self.finish()
         self.out = segment_name(self.dir, "trace", ".dat")
         # -i: start even while nvidia_rs (not loaded yet) has no events; -C mono: tools/nv_rs_timeline.py maps
         # it to wall time through the GSP log's monotonic column.
@@ -700,7 +703,7 @@ class TraceRecorder:
 
     def stop(self):
         if not self.proc:
-            return
+            return self.finish()
         if self.proc.poll() is None:
             self.proc.send_signal(signal.SIGINT)
             try:
@@ -715,7 +718,13 @@ class TraceRecorder:
             os.killpg(self.proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        self.proc = None
+        self.proc, self.unfinished = None, True
+        self.finish()
+
+    def finish(self):
+        """Cleans up after the last recording. After a failure the next start() or stop() does it again."""
+        if not self.unfinished:
+            return
         for f in os.listdir(self.dir):  # never merged: neither size() nor the budget would see them again
             if f.startswith(os.path.basename(self.out) + ".cpu"):
                 log(f"deleting unmerged trace-cmd file {f}")
@@ -726,6 +735,7 @@ class TraceRecorder:
             self.on_split()
         else:
             log(f"trace-cmd left no output in {self.out}")
+        self.unfinished = False
 
     def restart(self):
         self.stop()

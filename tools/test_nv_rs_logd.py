@@ -508,6 +508,24 @@ class Drain(unittest.TestCase):
         self.assertEqual([r[3] for r in parsed(gpu.poll())[0]], [[1], [1]])
         gpu.close()
 
+    def test_a_ring_that_stays_unreadable_after_a_reboot_is_held_once(self):
+        ring, _ = self.rings()
+        ring.record(0x1000, [1])
+        write_stream(self.path, [ring])
+        gpu = self.gpu()
+        gpu.collect()  # a saved position in the old boot
+        ring.restart()
+        for _ in range(2):
+            ring.record(0x1000, [1])
+        ring.poison(0, ring.put)
+        write_stream(self.path, [ring])
+        self.assertEqual(gpu.poll(), [])
+        self.assertEqual(list(gpu.held), ["LOGINIT"])
+        self.assertIn("not decoded", "".join(gpu.poll()))
+        self.assertEqual((gpu.held, gpu.last("LOGINIT")[0]), ({}, ring.put))
+        self.assertEqual(gpu.poll(), [])
+        gpu.close()
+
     def test_first_held_loss_survives_restart(self):
         ring, _ = self.rings()
         ring.record(0x1000, [])
@@ -1345,6 +1363,26 @@ class RotationBudget(unittest.TestCase):
                 rec.maintain(asked)
                 self.assertEqual(restart.call_count, call)
                 rec.retry_at = 0.0
+
+    def test_a_failed_cleanup_is_done_before_the_next_recording(self):
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch.object(d.shutil, "which", lambda name: "/bin/true"):
+            rec = d.TraceRecorder(root, 1 << 20, unittest.mock.Mock())
+            rec.out, rec.proc = os.path.join(root, "trace-old.dat"), unittest.mock.Mock(returncode=0)
+            for f in (rec.out, rec.out + ".cpu0"):
+                with open(f, "w") as out:
+                    out.write("x")
+            with unittest.mock.patch.object(d.os, "killpg"), unittest.mock.patch.object(d.subprocess, "Popen") as popen, \
+                    unittest.mock.patch.object(d, "try_compress") as compress:
+                with unittest.mock.patch.object(d.os, "unlink", side_effect=OSError(errno.EIO, "unlink")):
+                    rec.maintain(True)
+                    rec.retry_at = 0.0
+                    rec.maintain(False)  # fails again: no new recording yet
+                self.assertEqual((rec.proc, popen.call_count), (None, 0))
+                rec.retry_at = 0.0
+                rec.maintain(False)
+                compress.assert_called_once_with(os.path.join(root, "trace-old.dat"))
+                rec.on_split.assert_called_once_with()
+                self.assertEqual((popen.call_count, os.listdir(root)), (1, ["trace-old.dat"]))
 
     def test_dead_recorder_leaves_no_per_cpu_files(self):
         with tempfile.TemporaryDirectory() as root:
