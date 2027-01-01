@@ -179,6 +179,7 @@ struct nv_rs_rmapi_cpu_info {
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
+extern int nv_rs_rmapi_set_v100_cilp(void *node, u32 enabled);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -1562,11 +1563,11 @@ MODULE_PARM_DESC(wb_highorder_pool_mb,
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
  * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
  */
-static unsigned int force_p2p = 0x11;
-module_param(force_p2p, uint, 0444);
+unsigned int nv_rs_force_p2p = 0x11;
+module_param_named(force_p2p, nv_rs_force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
                  "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
-module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+module_param_named(NVreg_ForceP2P, nv_rs_force_p2p, uint, 0444);
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
@@ -13439,6 +13440,15 @@ static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *
     return false;
 }
 
+static u64 nv_rs_rmapi_alloc_size(u32 class_id, const u8 *params, size_t length)
+{
+    u64 size = 0;
+
+    if ((class_id == 0x3e || class_id == 0x40) && length >= 72)
+        memcpy(&size, params + 64, sizeof(size));
+    return size;
+}
+
 static int nv_rs_rmapi_get_event_data(struct nv_rs_rmapi_file *context, u8 *top, u32 size)
 {
     struct nv_rs_rmapi_event_node *ev_node = NULL;
@@ -13925,8 +13935,21 @@ copy_top:
     if (result == 0) {
         u32 id, st;
 
-        if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st) && st != 0)
-            nv_rs_trace_rm_op(*(u32 *)top, request.command, id, st);
+        if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st)) {
+            if (st != 0)
+                nv_rs_trace_rm_op(*(u32 *)top, request.command, id, st);
+            if (request.command == 0x2b) {
+                u32 client, object;
+
+                memcpy(&client, top, sizeof(client));
+                memcpy(&object, top + 8, sizeof(object));
+                /* A successful root allocation returns the client in hObjectNew. */
+                if (!st && !client && id == 0x41)
+                    client = object;
+                nv_rs_trace_rm_alloc(client, object, id, st,
+                                     nv_rs_rmapi_alloc_size(id, params, length));
+            }
+        }
     }
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
@@ -17042,7 +17065,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,
         .reserved = (desc->primary & 0x1)
-            | (nv_rs_dev_has_translating_iommu(desc->dev) ? 0x2 : 0),
+            | (nv_rs_dev_has_translating_iommu(desc->dev) ? 0x2 : 0)
+            | (desc->atomic_ops_enabled ? 0x4 : 0)
+            | (desc->atomic_ops_root_route ? 0x8 : 0),
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
@@ -17126,8 +17151,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         atomic_set(&node->tensor_fp32_rate, 0);
         atomic_set(&node->gcx_support, 0);
         atomic_set(&node->rtd3_enabled, 0);
-        /* GP100/GP104/GP106/GP107 use a dedicated BAR1 root in the opt-in legacy runtime. */
-        node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
+        /* GM107/GP100/GP104/GP106/GP107 use a dedicated BAR1 root in the opt-in legacy runtime. */
+        node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x117 ||
+                                (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x136 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x137;
@@ -17353,6 +17379,9 @@ static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(struct pci_dev *port)
 int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner)
 {
     struct pci_dev *port = pci_upstream_bridge(pdev);
+    struct nv_rs_pci *pci = owner ? nv_rs_gpu_owner_pci_get(owner) : NULL;
+    bool atomic_ops_enabled = pci ? nv_rs_pci_atomic_ops_enabled(pci) : false;
+    bool atomic_ops_root_route = pci ? nv_rs_pci_atomic_ops_root_route(pci) : false;
     struct nv_rs_rmapi_gpu_desc desc = {
         .dev = &pdev->dev,
         .domain = pci_domain_nr(pdev->bus),
@@ -17374,6 +17403,8 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
         .bar2_size = pci_resource_len(pdev, nv_rs_pci_bar_index(pdev, 2)),
         .boot0 = boot0,
         .primary = nv_rs_rmapi_primary_device(pdev),
+        .atomic_ops_enabled = atomic_ops_enabled,
+        .atomic_ops_root_route = atomic_ops_root_route,
         .ports = {
             nv_rs_rmapi_pcie_port(port),
             nv_rs_rmapi_pcie_port(port ? pci_upstream_bridge(port) : NULL),
@@ -17381,6 +17412,8 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
         .root_port = nv_rs_rmapi_pcie_port(pcie_find_root_port(port)),
         .owner = owner,
     };
+    if (pci)
+        nv_rs_pci_put(pci);
     return nv_rs_rmapi_node_gpu_add_desc(&desc);
 }
 
@@ -18870,7 +18903,8 @@ int nv_rs_rmapi_node_init(void)
             pci_dev_put(bridge);
         }
         nv_rs_rmapi_probe_cpu_info(state);
-        nv_rs_rmapi_set_force_p2p(state, force_p2p);
+        nv_rs_rmapi_set_force_p2p(state, nv_rs_force_p2p);
+        nv_rs_rmapi_set_v100_cilp(state, nv_rs_v100_cilp());
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
