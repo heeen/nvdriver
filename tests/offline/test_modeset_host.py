@@ -1660,6 +1660,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return expected != 0u && size == expected;
     }
     u32 nv_rs_nvkms_dpy_attr_from_615(u32 attr) { return attr; }
+    int nv_rs_nvkms_max_rgb_bpc(const u8 *edid, u32 edid_len, bool dp) { (void)edid; (void)edid_len; (void)dp; return 8; }
     int nv_rs_nvkms_output_bpc(const u8 *edid, u32 edid_len, bool dp, const u8 color[16]) {
         (void)edid; (void)edid_len; (void)dp; (void)color;
         return 8;
