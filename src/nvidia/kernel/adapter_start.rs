@@ -8589,6 +8589,7 @@ mod pm_verify_tests {
         use nv_rs_core::gpu::pcie_bif::{PendingLegacyPcieRestore, UpstreamPortId};
 
         let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _tables = gpu::retained_restore_tables();
         let _clear_gddr5x = ClearRetainedGddr5xGuard;
         struct ClearLegacyPcieGuard;
         impl Drop for ClearLegacyPcieGuard {

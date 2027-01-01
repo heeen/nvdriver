@@ -715,7 +715,7 @@ fn gp104_cold_post_retained_dma_blocks_successor_until_remove_drains() {
     unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
 
     let _guard = OS_MOCK_LOCK.lock().unwrap();
-    let _table = kernel_gpu::gp104_recovery_table();
+    let _table = kernel_gpu::retained_restore_tables();
     let info = kernel_gpu::ProbeInfo {
         vendor: 0x10de,
         device: 0x1bb3,
@@ -921,7 +921,7 @@ fn gp104_cold_post_close_failure_retains_dma_and_preserves_reset_evidence() {
     unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
 
     let _guard = OS_MOCK_LOCK.lock().unwrap();
-    let _table = kernel_gpu::gp104_recovery_table();
+    let _table = kernel_gpu::retained_restore_tables();
     let info = kernel_gpu::ProbeInfo {
         vendor: 0x10de,
         device: 0x1bb3,
