@@ -13,12 +13,10 @@
 //! marker in the state directory. The marker is on disk before the flag is set for the first time, and goes only after
 //! the flag is gone from the disk. That takes a few milliseconds, so it is not done for each request: between requests
 //! the marker stays, and the cleanup after the connection removes it. Its content says whose the flag is. While a broker
-//! has set it, the marker says `OURS`. Once our flag is cleared and that is on disk, it says `CLEARED`: a flag seen then
-//! is the administrator's, whatever boot it is. Any other content, a damaged one included, counts as ours, because a
-//! power cut can bring our flag back.
-//! That leaves three cases in which an administrator's `chattr +i` is undone: during a read, when the flag is set already;
-//! if a broker or the machine died and the cleanup has not run yet; and if a power cut loses the `CLEARED` record after
-//! the flag was cleared, so the marker reads `OURS` again.
+//! has set it, the marker says `OURS`. After that it holds the boot ID: a flag seen then is the administrator's, unless
+//! the machine has been restarted since, because a power cut can bring our flag back.
+//! That leaves two cases in which an administrator's `chattr +i` is undone: during a read, when the flag is set already;
+//! and if a broker died or the machine was restarted, by the cleanup or the next read, while the marker is still there.
 //!
 //! How `cleanup` knows that a dead broker's reads are over: the broker locks a byte of its open block device, at the
 //! file's inode number. Such a lock lasts as long as the open file description. io_uring takes a reference to
@@ -28,7 +26,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -39,10 +37,9 @@ use crate::sys::{self, FileHandle};
 
 const IMMUTABLE: u32 = 0x10;
 
-/// A marker's content: `OURS` or `CLEARED`. One length, so that a change overwrites it in place.
+/// A marker's content: `OURS` or a boot ID. One length, so that a change overwrites it in place.
 type Content = [u8; 36];
 const OURS: Content = [b'-'; 36];
-const CLEARED: Content = [b'+'; 36];
 
 /// How long a request waits for a file's lock. Others hold it for microseconds, or milliseconds if they sync a marker,
 /// unless the drive hangs.
@@ -140,21 +137,27 @@ impl FileId {
     }
 }
 
-/// Whether the file's immutable flag, if it is set, comes from a broker. False without a marker or with `CLEARED`.
+fn boot_id() -> io::Result<Content> {
+    let mut id = OURS;
+    File::open("/proc/sys/kernel/random/boot_id")?.read_exact(&mut id)?;
+    Ok(id)
+}
+
+/// Whether the file's immutable flag, if it is set, comes from a broker. False without a marker.
 fn is_ours(marker: &Path) -> io::Result<bool> {
     match fs::read(marker) {
         // Also if a power cut has damaged the content.
-        Ok(content) => Ok(content != CLEARED),
+        Ok(content) => Ok(content != boot_id()?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-/// Writes the marker's content and waits until it is on disk.
 fn set_content(marker: &Path, content: &Content) -> io::Result<()> {
-    let file = OpenOptions::new().write(true).open(marker)?;
-    file.write_all_at(content, 0)?;
-    file.sync_all()
+    OpenOptions::new()
+        .write(true)
+        .open(marker)?
+        .write_all_at(content, 0)
 }
 
 /// Makes sure that the marker exists, also after a power cut.
@@ -202,7 +205,9 @@ fn set_flag(file: &File) -> io::Result<()> {
     set_content(&marker, &OURS)?;
     sys::set_inode_flags(file, flags | IMMUTABLE).inspect_err(|_| {
         // It may have failed after setting the flag.
-        let _ = clear_flag(file, &marker);
+        let _ = clear(file)
+            .and_then(|()| boot_id())
+            .and_then(|id| set_content(&marker, &id));
     })
 }
 
@@ -223,14 +228,8 @@ pub(crate) fn release(file: &File, device: &File) -> io::Result<()> {
     if !is_ours(&marker)? || sys::byte_is_locked(device, inode)? {
         return Ok(());
     }
-    clear_flag(file, &marker)
-}
-
-/// Clears our flag and records that only once the clear is on disk, so `CLEARED` never sits beside a flag of ours.
-fn clear_flag(file: &File, marker: &Path) -> io::Result<()> {
     clear(file)?;
-    file.sync_all()?;
-    set_content(marker, &CLEARED)
+    set_content(&marker, &boot_id()?)
 }
 
 /// Like chattr, this reads all flags and writes them back; the kernel has no call that changes only one.
@@ -464,7 +463,6 @@ mod tests {
         protect(&file, &a).unwrap();
         release(&file, &a).unwrap();
         assert!(immutable());
-        assert_eq!(fs::read(&marker).unwrap(), CLEARED);
         assert!(cleanup(&open_device(), dev).unwrap() && immutable() && !marker.exists());
         // Nor without a marker.
         protect(&file, &a).unwrap();
@@ -472,25 +470,22 @@ mod tests {
         assert!(cleanup(&open_device(), dev).unwrap() && immutable() && !marker.exists());
         set_admin_flag(false);
 
-        // But a power cut can bring our flag back, with a marker that does not say CLEARED: it is ours, a damaged one too.
+        // But a power cut can bring our flag back: a boot ID of another boot means ours.
         protect(&file, &a).unwrap();
         release(&file, &a).unwrap();
-        for content in [&OURS[..], &b""[..]] {
+        for content in [&b"00000000-0000-0000-0000-000000000000"[..], b""] {
             fs::write(&marker, content).unwrap();
             set_admin_flag(true);
             assert!(cleanup(&open_device(), dev).unwrap() && !immutable() && !marker.exists());
             protect(&file, &a).unwrap();
             release(&file, &a).unwrap();
         }
-
-        // After a restart, the administrator's flag set during the cleanup window is not cleared by a read.
-        fs::write(&marker, CLEARED).unwrap();
+        // The next read takes it for ours, too.
+        fs::write(&marker, "00000000-0000-0000-0000-000000000000").unwrap();
         set_admin_flag(true);
         protect(&file, &a).unwrap();
         release(&file, &a).unwrap();
-        assert!(immutable() && fs::read(&marker).unwrap() == CLEARED);
-        set_admin_flag(false);
-        assert!(cleanup(&open_device(), dev).unwrap() && !marker.exists());
+        assert!(!immutable());
 
         // A killed broker with a read in flight: cleanup has to wait for it.
         protect(&file, &a).unwrap();
