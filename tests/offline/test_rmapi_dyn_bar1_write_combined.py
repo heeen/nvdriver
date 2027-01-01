@@ -69,7 +69,7 @@ int main(void)
     struct nv_rs_dyn_bar1_map *map = map_of_three();
 
     /* Every segment is registered with its own start and size, and freed with the mapping. */
-    map->wc_registered = nv_rs_dyn_bar1_register_wc(map->sc);
+    map->wc_registered = nv_rs_io_register_wc(map->sc->segs, map->sc->count);
     assert(map->wc_registered && live == 3 && warnings == 0);
     assert(ranges[1][0] == 0xfcc0200000 && ranges[1][1] == 0x200000);
     nv_rs_dyn_bar1_free(&map->refcount);
@@ -80,7 +80,7 @@ int main(void)
         map = map_of_three();
         warnings = calls = 0;
         fail_at = n;
-        map->wc_registered = nv_rs_dyn_bar1_register_wc(map->sc);
+        map->wc_registered = nv_rs_io_register_wc(map->sc->segs, map->sc->count);
         assert(!map->wc_registered && live == 0 && warnings == 1);
         nv_rs_dyn_bar1_free(&map->refcount);
     }
@@ -95,7 +95,7 @@ def function(name):
 
 class DynBar1WriteCombined(unittest.TestCase):
     def test_registration_follows_the_mapping(self):
-        code = "\n".join(map(function, ("nv_rs_dyn_bar1_register_wc", "nv_rs_dyn_bar1_free")))
+        code = "\n".join(map(function, ("nv_rs_io_free_wc", "nv_rs_io_register_wc", "nv_rs_dyn_bar1_free")))
         with tempfile.TemporaryDirectory() as directory:
             program = Path(directory) / "fixture"
             source = program.with_suffix(".c")
@@ -106,7 +106,7 @@ class DynBar1WriteCombined(unittest.TestCase):
 
     def test_a_new_mapping_is_registered(self):
         body = SOURCE.read_text().split("u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id", 2)[-1].split("\n}\n", 1)[0]
-        self.assertIn("map->wc_registered = nv_rs_dyn_bar1_register_wc(sc);", body)
+        self.assertIn("map->wc_registered = nv_rs_io_register_wc(sc->segs, sc->count);", body)
 
 
 if __name__ == "__main__":

@@ -2305,7 +2305,7 @@ static void nv_rs_reset_prepare(struct pci_dev *pdev)
     }
     nv_rs_rmapi_pause_user_mappings(gpu_id, true);
     error = nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
-    /* again, for an mmap() whose VMA Linux had not linked yet the first time */
+    /* again: the end of a GSP-RM session can end the pause (Ga10xGpu::teardown) */
     nv_rs_rmapi_pause_user_mappings(gpu_id, true);
     nv_rs_rmapi_expire_video_mappings(gpu_id);
     if (error)
@@ -2333,8 +2333,6 @@ static void nv_rs_reset_done(struct pci_dev *pdev)
         if (nv_rs_pm_do_resume(dev) || nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner))) {
             nv_rs_reset_give_up(pdev, gpu_id, "the GPU did not start again after the reset");
         } else {
-            /* once more, as in nv_rs_reset_prepare(), before the gate lets anyone get the video memory */
-            nv_rs_rmapi_pause_user_mappings(gpu_id, true);
             nv_rs_rmapi_pause_user_mappings(gpu_id, false);
             dev_info(dev, "the GPU runs again after the reset\n");
         }

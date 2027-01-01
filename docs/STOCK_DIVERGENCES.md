@@ -6977,7 +6977,11 @@ Existing entries keep their original numbers.
   the reset can wait without a limit for a DRM commit whose fence belongs to a program that is held back: not tested.
   A GA100 that stopped, but whose memory clock setting could not be put back, counts as stopped: the next boot of
   GSP-RM tries again, checks the result and refuses the GPU if it fails (`boot` in `ga10x.rs`).
+- **Mappings of PCI BARs:** stock inserts all pages in `mmap()`, or after a pause at the first fault (620.85.02
+  `nv-mmap.c:298-330`, `529-560`). Here only faults insert pages, 2 MiB at a time, because Linux links the VMA after
+  `mmap()` and a reset in between would miss pages that are there already. The first access to each 2 MiB costs a fault;
+  suspect it when a program is slow only on its first pass over mapped video memory.
 - **Code:** `nv_rs_reset_prepare`, `nv_rs_reset_done`, `nv_rs_reset_give_up` and, for a GPU that was given up,
   `nv_rs_pmops_runtime_resume` in `kernel-open/nvidia/pci_driver.c`,
-  `nv_rs_rmapi_expire_video_mappings` in `rmapi_node.c`.
+  `nv_rs_rmapi_expire_video_mappings` and `nv_rs_rmapi_io_fault` in `rmapi_node.c`.
 - **Status:** open. Host tests only, not yet run on a GPU.
