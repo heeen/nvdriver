@@ -46,6 +46,7 @@ struct nv_rs_kms_hdmi_sink {
 	bool dsc_1p2;            /* HF-VSDB/HF-SCDB DSC flags bit 7 (DSC_1p2) */
 	uint16_t max_tmds_mhz;   /* Max_TMDS_Character_Rate * 5 MHz (0 if unset / <=340) */
 	uint8_t max_frl_rate;    /* Max_FRL_Rate (0=none, 1..6=3G3L..12G4L) */
+	uint8_t max_rgb_bpc;     /* deepest RGB depth the EDID's HDMI DC_30bit allows (8 or 10); 0 when no EDID was read */
 };
 
 static inline bool kms_edid_block_checksum_ok(const uint8_t *blk)

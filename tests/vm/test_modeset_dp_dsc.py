@@ -4643,6 +4643,7 @@ int main(void)
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "hdmi_sink_caps.h"
 
 typedef uint8_t u8;
 typedef uint32_t u32;
@@ -4859,6 +4860,10 @@ static bool win_log_is_off(bool addr) {{
 }}
 
 struct nv_rs_kms_dp_sink {{ u32 unused; }};
+static void kms_hdmi_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
+                               struct nv_rs_kms_hdmi_sink *out) {{
+    (void)dev; (void)dpy_id; memset(out, 0, sizeof(*out)); /* not probed: the depth stays */
+}}
 static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
                              struct nv_rs_kms_dp_sink *out) {{
     (void)dev; (void)dpy_id;

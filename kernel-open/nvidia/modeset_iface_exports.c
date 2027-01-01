@@ -241,6 +241,7 @@ extern u32 nv_rs_nvkms_vblank_sem_action(u32 request_counter, u32 previous_reque
 extern int nv_rs_nvkms_validate_vrr_semaphore_request(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 edid_len, u32 mode_index, void *out_timing);
 extern int nv_rs_nvkms_output_bpc(const u8 *edid, u32 edid_len, bool dp, const u8 color[16]);
+extern int nv_rs_nvkms_max_rgb_bpc(const u8 *edid, u32 edid_len, bool dp);
 extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h, u32 max_pclk_khz);
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
 extern u8 nv_rs_nvkms_edid_sync_limits(const u8 *edid, u32 edid_len, u32 out_limits[4]);
@@ -1521,6 +1522,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_action);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_vrr_semaphore_request);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_from_edid);
 EXPORT_SYMBOL(nv_rs_nvkms_output_bpc);
+EXPORT_SYMBOL(nv_rs_nvkms_max_rgb_bpc);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_validate);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_name);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_sync_limits);

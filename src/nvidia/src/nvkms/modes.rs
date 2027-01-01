@@ -1175,7 +1175,7 @@ fn hdmi_deep_color_30(edid: &[u8]) -> bool {
 
 /// The most bits per component of an RGB output that the display takes, of the depths 6, 8 and 10 (`rgb444.maxBpc` of
 /// 615.71.09 `nvDpyGetOutputColorFormatInfo`, `nvkms-dpy.c`). `dp`: its signal is DisplayPort.
-fn max_rgb_bpc(edid: &[u8], dp: bool) -> u32 {
+pub fn max_rgb_bpc(edid: &[u8], dp: bool) -> u32 {
     if !edid_base_block_valid(edid) {
         return 8;
     }
