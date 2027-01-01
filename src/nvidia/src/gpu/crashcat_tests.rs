@@ -76,6 +76,41 @@ fn nothing_is_read_before_the_firmware_signs_the_wayfinder() {
     }
 }
 
+/// The firmware writes the location of the ring after its signature: 0 is asked again.
+#[test]
+fn a_ring_whose_place_is_not_written_yet_is_found_later() {
+    let mut core = Core::new(2);
+    core.regs.insert(0x300, 0);
+    let mut r = Reader::default();
+    assert_eq!(r.next(&mut core), None);
+    core.put(0, &report(LIBOS3, 4, 0, 0x300));
+    core.regs.extend([(0x300, L1), (0x308, 64)]);
+    assert_eq!(pc_of(r.next(&mut core)), 0x300);
+}
+
+/// A ring at the end of the 64-bit address space wraps instead of panicking.
+#[test]
+fn a_ring_at_the_top_of_the_address_space_does_not_overflow() {
+    struct Top;
+    impl Io for Top {
+        fn rd(&mut self, reg: u32) -> u32 {
+            match reg {
+                WAYFINDER => 0xdead | 1 << 16 | 2 << 20,
+                0x300 => 0xffff_fc00 | 0xf << 6 | 3 << 3 | aperture::DMEM,
+                0x304 => u32::MAX,
+                0x308 => 0xf_0000,
+                _ => 0xe_0000,
+            }
+        }
+        fn wr(&mut self, _: u32, _: u32) {}
+        fn word(&mut self, _: u32, at: u64) -> Option<u64> {
+            assert!(at < 0x10_0000, "behind the wrap");
+            Some(0)
+        }
+    }
+    assert_eq!(Reader::default().next(&mut Top), Some(Found::Skipped(0)));
+}
+
 #[test]
 fn reports_are_taken_one_by_one_with_their_packets_and_around_the_end() {
     let mut core = Core::new(3);
@@ -193,5 +228,53 @@ fn junk_never_panics_or_loops() {
             .extend([(0x308, rnd() as u32 % 1100), (0x30c, rnd() as u32 % 1100)]);
         let mut r = Reader::default();
         assert!((0..200).any(|_| r.next(&mut core).is_none()));
+    }
+}
+
+#[test]
+fn the_xid_text_is_the_original_drivers_first_line() {
+    let text = |r: Report, r615| {
+        let mut b = [0u8; 0x100];
+        let n = r.text(&mut b, r615);
+        std::string::String::from_utf8(b[..n].to_vec()).unwrap()
+    };
+    let r = Report {
+        implementer: LIBOS3,
+        source_id: 2 << 32 | 5 << 24 | 3 << 16 | 2 << 8 | 1,
+        source_cause: 1 << 4,
+        pc: 0x1234,
+        data: 5,
+    };
+    assert_eq!(
+        text(r, true),
+        "GSP task exception: load access fault (cause:0x5) @ pc:0x1234, partition:1#2, task:5, gfid: 2"
+    );
+    let panic = Report {
+        source_id: 0xff << 24 | 2 << 16,
+        source_cause: 0xb << 32 | 2,
+        ..r
+    };
+    assert_eq!(
+        text(panic, false),
+        "GSP kernel panic: condition failed (11) @ pc:0x1234, aux:0x5, partition:0#0"
+    );
+    let old = Report {
+        implementer: LIBOS2,
+        source_cause: 1,
+        ..r
+    };
+    assert_eq!(text(old, false), "GSP task timeout @ pc:0x1234, task:5");
+    // every number at its longest, for every cause, panic reason and exception
+    for (cause, reason, code) in
+        (0..5).flat_map(|c| (0..14).flat_map(move |r| (0..32).map(move |x| (c, r, x))))
+    {
+        let long = Report {
+            implementer: LIBOS3,
+            source_id: 0xff << 32 | 0xfe00_ffff,
+            source_cause: reason << 32 | cause,
+            pc: u64::MAX,
+            data: 1 << 63 | code,
+        };
+        assert!(text(long, true).len() <= TEXT_BYTES);
     }
 }

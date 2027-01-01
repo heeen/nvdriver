@@ -2512,6 +2512,18 @@ impl Ga10xGpu {
         }
     }
 
+    /// [`crate::ga10x_gsp::Ga10xGsp::take_crashed`]; false without a GSP-RM. Also tells the interrupt handler whether
+    /// GSP-RM is given up.
+    pub(crate) fn take_gsp_crashed(&mut self) -> bool {
+        if self.gsp.is_null() {
+            return false;
+        }
+        // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+        let gsp = unsafe { &mut *self.gsp };
+        self.events().set_gsp_given_up(gsp.given_up());
+        gsp.take_crashed()
+    }
+
     /// [`crate::ga10x_gsp::Ga10xGsp::refresh_recovery_action`]; none without a GSP-RM.
     pub(crate) fn refresh_recovery_action(&mut self, lost: bool) -> Option<u32> {
         // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.

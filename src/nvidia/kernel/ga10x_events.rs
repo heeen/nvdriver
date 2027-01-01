@@ -373,6 +373,8 @@ pub(crate) struct Events {
     busy: AtomicU64,
     /// Consecutive level-triggered stall fires without hardware source ack; masks slot at 8 to prevent IRQ storms.
     unhandled_gsp: AtomicU32,
+    /// GSP-RM is given up (`bFatalError`): its interrupt is not triggered again, nothing could clear the source.
+    gsp_given_up: AtomicBool,
     unhandled_disp: AtomicU32,
     /// Times the hard IRQ masked `SLOT_DISP` after unacknowledged fires (diagnostic, read by `set_vblank_intr`).
     disp_masked: AtomicU32,
@@ -1587,7 +1589,8 @@ impl Ga10xTopBus for EventsTopBus<'_> {
             if ack != 0 {
                 self.e.unhandled_gsp.store(0, Ordering::Relaxed);
                 wr(self.e.pci, GSP_IRQSCLR, ack);
-                if self.e.msi_policy.should_retrigger_gsp(ack) {
+                // `kgspService_TU102`: not for fatal errors, that would be an interrupt storm until the reset
+                if self.e.msi_policy.should_retrigger_gsp(ack) && !self.e.gsp_given_up.load(Ordering::Relaxed) {
                     wr(self.e.pci, GSP_INTR_RETRIGGER, 1);
                 }
             } else if self.e.unhandled_gsp.fetch_add(1, Ordering::Relaxed) >= 7 {
@@ -1928,6 +1931,12 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     Ok(())
 }
 
+impl Events {
+    pub(crate) fn set_gsp_given_up(&self, yes: bool) {
+        self.gsp_given_up.store(yes, Ordering::Relaxed);
+    }
+}
+
 /// A non-stall event was registered on a subdevice of the GPU: the interrupts go on (once).
 /// Returns whether they are on: false without an interrupt vector or when arming it failed.
 #[inline(never)]
@@ -1992,6 +2001,7 @@ pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
     match unsafe { if stop { nv_rs_irq_quiesce(irq) } else { nv_rs_irq_arm(irq) } } {
         0 => {
             if !stop {
+                e.set_gsp_given_up(false); // the next event pass says it again if it still is
                 wr(g.pci, GSP_INTR_RETRIGGER, 1); // as in `arm`
                 e.set_sleep_quiesced(false);
             }
@@ -2494,6 +2504,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     posts: AtomicU64::new(0),
     busy: AtomicU64::new(0),
     unhandled_gsp: AtomicU32::new(0),
+    gsp_given_up: AtomicBool::new(false),
     unhandled_disp: AtomicU32::new(0),
     disp_masked: AtomicU32::new(0),
     disp_storm_masked: AtomicBool::new(false),

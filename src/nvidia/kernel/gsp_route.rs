@@ -2766,6 +2766,9 @@ pub(crate) enum ChannelsEnd {
     /// GPU: a notifier in video memory counts as not told, and callbacks of kernel clients are dropped with the GPU's
     /// event state (stock divergence SD-56).
     Lost,
+    /// GSP-RM crashed (`krcRcAndNotifyAllChannels(GSP_ERROR, bSkipKernelChannels)` of `kgspHealthCheck_TU102`). The
+    /// channels are not halted first (stock divergence SD-9996).
+    Crashed,
 }
 
 /// Each channel gets an error, or its program would wait for ever, or take what it reads for the result of work that
@@ -2778,10 +2781,10 @@ pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>
 ) {
     let gpu = g.gpu_id;
     let lost = why == ChannelsEnd::Lost;
-    let xid = if lost {
-        nv_rs_core::gpu::rc_recovery::xid::GPU_FALLEN_OFF_BUS
-    } else {
-        nv_rs_core::gpu::gsp_xid::XID_PREEMPTIVE_REMOVAL
+    let xid = match why {
+        ChannelsEnd::Lost => nv_rs_core::gpu::rc_recovery::xid::GPU_FALLEN_OFF_BUS,
+        ChannelsEnd::Crashed => nv_rs_core::gpu::crashcat::XID_GSP_ERROR,
+        ChannelsEnd::Teardown => nv_rs_core::gpu::gsp_xid::XID_PREEMPTIVE_REMOVAL,
     };
     if lost && let Some(c) = classes {
         // the list delivery of (xid, 0); a full callback ring is only noted for this call
@@ -15764,6 +15767,9 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
             let gpu = g.gpu_id;
             write_rc_notifiers(g, gpu, classes);
             post_gsp_timeouts(g, gpu, classes);
+            if g.take_gsp_crashed() {
+                fail_channels(g, Some(classes), ChannelsEnd::Crashed);
+            }
             post_recovery_action(g, gpu, classes, false);
             g.log_gsp_xids(gpu);
         });
@@ -20263,6 +20269,49 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// A crash of GSP-RM: the next event pass writes error 120 for every channel but the display module's, once.
+    #[test]
+    fn channels_are_told_of_a_gsp_rm_crash_once() {
+        unsafe extern "C" {
+            fn fixture_kernel_write_log(on: bool);
+            fn fixture_kernel_write_take(i: u32, at: *mut u64, bytes: *mut u8) -> u32;
+        }
+        let _regs = RegsFixture::on();
+        let (gpu, user, display) = (0xd1d2, 0xc1d2_0001u32, 0xc1d2_0002u32);
+        let mut node = Node::new();
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            gsp.test_crash();
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let modeset = (display, display, CLASS_ROOT);
+                let (client, object, class) = modeset;
+                assert!(add(Mirror { gpu, owner: KERNEL_MODESET_OWNER, client, object, class, ..EMPTY }));
+                let g = ga10x::get(gpu).unwrap();
+                g.runlist_valid[1] = true;
+                objs::test_seed_notifiers(g, &[(user, 0x51), (display, 0x52)]);
+                // SAFETY: a switch of the single-threaded test adapter.
+                unsafe { fixture_kernel_write_log(true) };
+                for _ in 0..2 {
+                    later_pass(&mut node);
+                }
+                let mut got = std::vec::Vec::new();
+                let (mut at, mut bytes) = (0u64, [0u8; 16]);
+                // SAFETY: `at` and `bytes` have the sizes the adapter fills.
+                while got.len() < unsafe {
+                    fixture_kernel_write_take(got.len() as u32, &mut at, bytes.as_mut_ptr())
+                } as usize
+                {
+                    got.push((at >> 32, at as u32, rd(&bytes, 8)));
+                }
+                // the code first, then the status on its own
+                assert_eq!(got, [(0x51, 0, 120), (0x51, 12, 0)]);
+                // SAFETY: as above.
+                unsafe { fixture_kernel_write_log(false) };
+                clear_nonstall_actions(|a| a.gpu == gpu);
+                drop_client(gpu, display);
+            });
+        });
     }
 
     /// A lost GPU: every channel with a notifier in system memory gets "fallen off the bus", the display module's too,

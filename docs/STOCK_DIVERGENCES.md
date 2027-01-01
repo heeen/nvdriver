@@ -553,6 +553,26 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gsp_event.rs` (`RecoveryFlags::action`, comment `stock divergence SD-195`); `src/nvidia/kernel/ga10x_gsp.rs` (`refresh_recovery_action`); `src/nvidia/kernel/gsp_route.rs` (`post_recovery_action`, `0x2080_01b2`).
 - **Status**: Open.
 
+### SD-9996: a firmware crash is reported without halting the channels first, and always as Xid 120
+
+- **Stock:** `krcRcAndNotifyAllChannels_IMPL` (620.85.02 `kernel_rc.c:644-712`) halts every user channel on GA100 and
+  later (`kfifoStartChannelHalt_GA100`, `_GB202`: channel disabled in the channel RAM, runlist preempted), waits for the
+  preemption for up to one GPU timeout, and then writes the error notifiers. On Turing both halt functions are empty.
+  The GPU is marked for reset after that. The report of a LibOS 2 firmware (Turing, GA100) has Xid 120 in 580.178.04,
+  but Xid 1 from 615.71.09 on: `crashcatReportLogSource_V1_LIBOS2` passes `NV_TRUE` where
+  `kcrashcatEngineVprintf_IMPL` now expects the Xid. Only the first line of a report goes into the Xid, further lines
+  have the registers and the stack.
+- **nvdriver:** after a crash report that takes GSP-RM down, the GPU is marked, and the next event pass writes the
+  notifiers and wakes the listeners without a halt, also on GA100 and later. Every report has Xid 120, a crash with an
+  unknown cause too, which stock does not print. The further lines are not printed.
+- **Why:** nvdriver has no register path for the halt yet. GSP-RM did it, and it is gone. Xid 1 looks like an oversight.
+- **Stock's likely reason:** work of a channel that is told "error" must not go on writing to memory its program reuses.
+- **Suspect it when:** after an Xid 120 on Ampere or later, memory changes that a program owns and no longer gives to
+  the GPU; or a tool expects Xid 1 for a crash of Turing's firmware.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`ChannelsEnd::Crashed`, comment `stock divergence SD-9996`),
+  `src/nvidia/src/gpu/crashcat.rs`.
+- **Status:** open.
+
 ### SD-4349: fast non-stall OS event posting keeps using the previous snapshot table during `RM_ALLOC` and `RM_FREE`
 
 - **Stock:** 580.178.04 `src/nvidia/src/kernel/rmapi/event_notification.c:239-245,258-273,292-306`
