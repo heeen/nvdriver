@@ -2200,6 +2200,7 @@ int main(void) {
         mock_nv_dev.caps.window_channel_class = 0xc37eU; /* Volta takes one */
         assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
         st.degamma_lut = NULL;
+        mock_nv_dev.caps.window_channel_class = 0xc57eU;
         st.gamma_lut = &lut;
         assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
         st.gamma_lut = NULL;
