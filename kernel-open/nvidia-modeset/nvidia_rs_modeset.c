@@ -7181,12 +7181,16 @@ static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *dev,
  * nvkms-evo3.c): the refusals that follow do not say that the Core update is what hangs. */
 static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
 {
-	u32 tries, st, state = 0U;
+	/* By time, not by tries: with a hung core channel GSP-RM takes 4 s for each answer. */
+	unsigned long deadline = jiffies + msecs_to_jiffies(500U);
+	u32 st, state = 0U;
+	bool last;
 
-	for (tries = 0; tries < 250U; tries++) {
+	do {
 		/* subDevice, channelClass, channelInstance, bIsChannelInDebugMode, channelState */
 		u32 params[5] = { 0, dev->caps.core_channel_class };
 
+		last = time_after(jiffies, deadline);
 		st = kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
 				    NVC370_CMD_GET_CHANNEL_INFO, params, sizeof(params));
 		if (st != 0U) {
@@ -7196,8 +7200,9 @@ static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
 		state = params[4];
 		if (state == 1U) /* STATE_IDLE */
 			return true;
-		usleep_range(1000, 2000);
-	}
+		if (!last)
+			usleep_range(1000, 2000);
+	} while (!last);
 	kms_fail(-ETIMEDOUT, "timed out waiting for the Core channel to go idle (state 0x%x)", state);
 	return false;
 }
