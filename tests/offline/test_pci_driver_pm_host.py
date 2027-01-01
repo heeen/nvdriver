@@ -1812,11 +1812,15 @@ static void test_runtime_pm_suspend_resume(void)
     assert(M.pci_advance_gen_calls == 1);
     assert(M.diag_unlock_calls == 1);
 
-    for (int fail = 0; fail < 2; fail++) {
+    /* BAR1 preparation fails (0), the strap restore fails (1), or preparation fails after an AER slot reset that
+     * enabled the suspended GPU, and D3hot is refused (2). */
+    for (int step = 0; step < 3; step++) {
+        bool fail = step == 1, held = step == 2;
         reset_mock();
         init_test_pdev(&pdev, &bus);
         pci_set_drvdata(&pdev, &M.owner_obj);
-        pdev.enabled = false;
+        pdev.enabled = held;
+        M.leave_state_d0_on_d3hot = held;
         pdev.state_saved = true;
         prepare_calls = straps_calls = 0;
         prepare_fail = fail ? 0 : -EIO;
@@ -1824,9 +1828,10 @@ static void test_runtime_pm_suspend_resume(void)
         M.is_runtime_suspended = true;
         assert(pm->runtime_resume(&pdev.dev) == -EIO);
         assert(M.is_runtime_suspended && M.runtime_resume_finish_calls == 0);
-        assert(pdev.state_saved && pdev.current_state == PCI_D3hot && !pdev.enabled);
+        assert(pdev.state_saved && !pdev.enabled && M.clear_master_calls > 0);
+        assert(M.last_power_state == PCI_D3hot && pdev.current_state == (held ? PCI_D0 : PCI_D3hot));
         assert(prepare_calls == 1 && straps_calls == fail);
-        assert(M.enable_mem_calls == fail && M.disable_dev_calls == fail);
+        assert(M.enable_mem_calls == fail && M.disable_dev_calls == (fail || held));
         assert(M.pci_pm_err_schedule_calls == 1);
         assert(M.pci_pm_err_can_retry(&pdev));
         prepare_fail = straps_fail = 0;

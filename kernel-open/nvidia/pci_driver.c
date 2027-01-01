@@ -907,11 +907,8 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     /* pci_restore_state() writes BAR1 from saved config, but on kernels that skip a second restore
      * once state_saved is clear the PCI core's earlier restore is the only one. Repair BAR1 from the
      * assigned resource before decode goes on, including on a retry after a failed strap restore. */
-    if (nv_rs_turing_bar1_prepare_decode(pdev)) {
-        pdev->state_saved = true;
-        pci_set_power_state(pdev, PCI_D3hot);
-        return -EIO;
-    }
+    if (nv_rs_turing_bar1_prepare_decode(pdev))
+        goto bar1_failed;
     error = nv_rs_pci_transition(pdev, true, false);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
@@ -919,16 +916,9 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         return -EIO;
     }
     pci_clear_master(pdev);
-    /* A power loss resets the BAR1 straps; on failure decode stays off and the caller's retry path runs.
-     * Not nv_rs_pm_return_to_d3hot(): its pci_save_state() would snapshot the undefined BAR1. Mark the
-     * last-good saved config restorable so a later pci_restore_state() still writes it on kernels that
-     * skip restore when state_saved is clear. */
-    if (nv_rs_turing_bar1_straps(pdev)) {
-        pdev->state_saved = true;
-        nv_rs_pci_transition(pdev, false, false);
-        pci_set_power_state(pdev, PCI_D3hot);
-        return -EIO;
-    }
+    /* A power loss resets the BAR1 straps. */
+    if (nv_rs_turing_bar1_straps(pdev))
+        goto bar1_failed;
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
@@ -980,6 +970,18 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     if (out_was_revoked)
         *out_was_revoked = was_revoked;
     return 0;
+
+bar1_failed:
+    /* Decode stays off and the caller's retry path runs. The lease may hold its enable reference already, from an
+     * AER slot reset of the suspended GPU: release it, or a refused D3hot leaves a GPU that looks usable.
+     * Not nv_rs_pm_return_to_d3hot(): its pci_save_state() would snapshot the undefined BAR1. Mark the
+     * last-good saved config restorable so a later pci_restore_state() still writes it on kernels that
+     * skip restore when state_saved is clear. */
+    pdev->state_saved = true;
+    pci_clear_master(pdev);
+    nv_rs_pci_transition(pdev, false, false);
+    pci_set_power_state(pdev, PCI_D3hot);
+    return -EIO;
 }
 
 static int nv_rs_pm_do_resume(struct device *dev)
