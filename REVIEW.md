@@ -43,8 +43,8 @@ this driver.
 - **An undo counts once it is confirmed.** When an error path undoes a hardware change (restore, rollback, disarm,
   reset), keep the undo obligation until a readback confirms the original state, or for a write-only register the
   completion or state check that the hardware offers. A successful write status alone is enough only where the write
-  call guarantees that the value took effect. Do not clear a saved value, release a reservation or set a completion flag on a failed undo, and
-  do not discard its error; return it with the state still pending.
+  call guarantees that the value took effect. Do not clear a saved value, release a reservation or set a completion
+  flag on a failed undo, and do not discard its error; return it with the state still pending.
 - **The record follows the hardware.** Change a local record that mirrors a firmware or hardware object (mirror,
   binding, backing, handle, bookkeeping entry) only after the firmware's free or write result is confirmed. On failure
   or ambiguity keep it in place, return the real status, and queue a retry that can still confirm.
