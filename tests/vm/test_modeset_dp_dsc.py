@@ -2192,6 +2192,7 @@ int main(void) {
     st.needs_modeset = true;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
+    st.needs_modeset = false; /* plain flips from here on */
 
     /* From C97E on modeset refuses a framebuffer without a DMA address: a commit that shows one fails here,
      * synchronous or not. */
@@ -2206,7 +2207,6 @@ int main(void) {
 
         mock_validate_rc = 0;
         mock_new_ps = &ps;
-        st.needs_modeset = false; /* left true by the modeset checks above; the async case must not see it */
         for (int async = 0; async < 2; async++) {
             st.async_flip = async;
             mock_nv_dev.caps.window_channel_class = 0xc57eU;
