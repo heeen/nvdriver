@@ -3007,7 +3007,9 @@ Existing entries keep their original numbers.
   the gate. Calls find no such GPU and accesses to its BARs end with SIGBUS. The driver retries every 5 s and
   restarts the GPU when it powers on. Before the kernel
   freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
-  running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
+  running kernel is interrupted, not even one that spins until its program's CPU side writes a flag. An access to such a
+  mapping is tried again until the pause ends, as in stock (620.85.02 `nvidia_fault` in `nv-mmap.c`), but sleeps for 1 to
+  2 ms before each try; stock keeps a CPU busy. The program goes on up to 2 ms after the pause ends.
   A restore that fails restarts the GPU without its programs. While an open of the diagnostic node holds the GPU
   that is refused, so it is tried again every 5 s and the programs stay blocked until then.
   A GPU whose context buffers have outgrown the kernel side's area, so that it borrows memory of the client heap
