@@ -20562,6 +20562,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            ctrl_ext2::CMD_PERF_A0B1
+                if let Some(clocks) = gpu
+                    .tesla_clocks()
+                    .filter(|c| c.vfe_vars_read && c.vfe_var_info_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_info_tesla(clocks, params)
+            }
             ctrl_ext4::CMD_PERF_A0B3
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
             {
@@ -20658,18 +20665,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_INFO => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
             }
-            // Integrated energy from runtime worker power readings (stock divergence SD-3278).
-            CMD_PMGR_PWR_MONITOR_GET_STATUS
-                if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
-            {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
-                    gpu.live_power_mw,
-                    gpu.live_energy_mj,
-                    params,
-                )
-            }
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_for_gpu(gpu, params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO
             | CMD_PMGR_PWR_POLICY_GET_CONTROL
