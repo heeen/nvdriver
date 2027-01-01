@@ -41,8 +41,9 @@ this driver.
   unload reach that retry, and that the retained object is not dropped or pinned forever once the device is gone,
   including on the removed-device path.
 - **An undo counts once it is confirmed.** When an error path undoes a hardware change (restore, rollback, disarm,
-  reset), keep the undo obligation until a readback, or for a write-only register the status of the write, confirms
-  the original state. Do not clear a saved value, release a reservation or set a completion flag on a failed undo, and
+  reset), keep the undo obligation until a readback confirms the original state, or for a write-only register the
+  completion or state check that the hardware offers. A successful write status alone is enough only where the write
+  call guarantees that the value took effect. Do not clear a saved value, release a reservation or set a completion flag on a failed undo, and
   do not discard its error; return it with the state still pending.
 - **The record follows the hardware.** Change a local record that mirrors a firmware or hardware object (mirror,
   binding, backing, handle, bookkeeping entry) only after the firmware's free or write result is confirmed. On failure
