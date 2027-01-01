@@ -746,8 +746,11 @@ fn a_failed_copy_is_unmapped_and_leaves_the_section() {
         with_mapping(io, descriptor, |io| io.copy_to(descriptor, 0, &[0; 4]))
     });
     assert_eq!(done, Err(Error::Provider(NvStatus(0x1a))));
-    let trace: Vec<_> = model.trace.iter().map(|entry| &entry[..2]).collect();
-    assert_eq!(trace, ["gs", "m:", "c:", "u:", "gs"]);
+    assert_eq!(model.trace.len(), 5);
+    assert_eq!(model.trace[0], "gs:1");
+    assert!(model.trace[2].starts_with("c:1000+4:"));
+    assert_eq!(model.trace[3], "u:1000:10");
+    assert_eq!(model.trace[4], "gs:0");
 }
 
 #[test]
