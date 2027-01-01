@@ -107,6 +107,22 @@ impl VfReservation {
     pub(crate) const fn new_for_test(state: u32) -> Self {
         Self(AtomicU32::new(state))
     }
+
+    pub(crate) const fn owned_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_OWNED))
+    }
+
+    pub(crate) const fn scrubbing_for_test() -> Self {
+        Self(AtomicU32::new(VF_RESERVATION_SCRUBBING))
+    }
+
+    pub(crate) fn own_for_test(&self) {
+        self.set_state(VF_RESERVATION_OWNED);
+    }
+
+    pub(crate) fn released_for_test(&self) -> bool {
+        self.released()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +632,17 @@ pub(crate) struct VfSession {
 impl VfSession {
     pub(crate) fn owns_client_handle(&self, client: u32) -> bool {
         client != 0 && self.clients.iter().any(|c| c.handle == client)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_client_handle(&mut self, client: u32) {
+        self.clients[0].handle = client;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test(&mut self, gfid: Gfid, reservation: &'static VfReservation) {
+        self.slots[gfid].reservation = Some(reservation);
+        self.slots[gfid].ready = !self.slots[gfid].scrubbing();
     }
 
     pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
@@ -1206,6 +1233,35 @@ pub(crate) fn is_confirming_page_directory_control(
     hold.covered_by(client, device, vaspace, all_channels, ch_id)
 }
 
+pub(crate) const fn is_gpfifo_class(class: u32) -> bool {
+    nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
+        || matches!(class, 0xc76f | 0xcb6f)
+}
+
+/// The mediator converts no embedded pointer, so a VF control goes to GSP-RM only as a block
+/// without one, and no GPFIFO channel is allocated through the generic escape.
+pub(crate) fn admit_vf_escape_for_abi(
+    abi: super::GspAbiVersion,
+    escape: u32,
+    top: &[u8],
+) -> Result<(), NvStatus> {
+    let refused = match escape {
+        0x2a => !nv_rs_core::gpu::gsp_pointer_controls::vf_forwards_flat(
+            abi,
+            le_get::u32(top, 8).ok_or(NvStatus::INVALID_ARGUMENT)?,
+        ),
+        0x2b => is_gpfifo_class(le_get::u32(top, 12).ok_or(NvStatus::INVALID_ARGUMENT)?),
+        _ => false,
+    };
+    if refused { Err(NvStatus::NOT_SUPPORTED) } else { Ok(()) }
+}
+
+/// Not called by any production path yet: the VF escape forwarder in a later `1280-C*` slice calls it.
+pub(crate) fn admit_vf_escape(gpu: &Ga10xGpu, escape: u32, top: &[u8]) -> Result<(), NvStatus> {
+    let abi = if gpu.gmc() { super::GspAbiVersion::R620 } else { super::GspAbiVersion::R580 };
+    admit_vf_escape_for_abi(abi, escape, top)
+}
+
 /// Adapts R620-resized tail-extended alloc params (`0xa06c` 32->20, `0x9067` 16->12) to R580 GSP-RM.
 pub(crate) fn vf_alloc_params_for_firmware<'a>(gmc: bool, class: u32, p: &'a mut [u8]) -> &'a mut [u8] {
     if gmc { return p; }
@@ -1636,6 +1692,41 @@ pub(crate) fn has_vf_session_for(gpu_id: u32) -> bool {
     #[cfg(not(test))]
     let _lock = NodeLockGuard::acquire();
     pf(gpu_id).is_some()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VfProvision {
+    Ready,
+    Rejected,
+    Retiring,
+}
+
+pub(crate) fn matches_reservation(
+    vf: &VfSession,
+    gfid: Gfid,
+    reservation: &VfReservation,
+) -> bool {
+    vf.slots[gfid]
+        .reservation
+        .is_some_and(|owner| core::ptr::eq(owner, reservation))
+}
+
+/// Confirms that all VFs on this PF have been reset, releasing their firmware clients and
+/// finishing retirement of every reserved slot.
+///
+/// # Safety
+/// The caller must hold `NodeLockGuard` (serializing RM API node access) for the duration of
+/// this call; this function does not acquire the non-recursive RM API node mutex itself.
+pub(crate) unsafe fn confirm_pf_vfs_reset(vf: &mut VfSession) {
+    vf.release_clients(|handle| {
+        // SAFETY: Caller guarantees `NodeLockGuard` is held, serializing RM API node access.
+        unsafe { rmapi_node::release_vf_firmware_client(handle) };
+    });
+    for (_, slot) in vf.slots.iter_mut() {
+        if slot.reservation.is_some() {
+            slot.finish_retirement();
+        }
+    }
 }
 
 pub(super) fn bar0(pci: *mut c_void) -> GspPciHost<'static> {
@@ -3235,5 +3326,138 @@ mod tests {
         // Unknown GPU ID returns false without mutating buffers.
         assert!(!populate_vgpu_static_blobs(0xdead_beef, 0, &profile, 0, 0, 0, &mut sd, &mut gr));
         assert!(sd.iter().all(|&b| b == 0xa5) && gr.iter().all(|&b| b == 0x5a));
+    }
+
+    #[test]
+    fn vf_reservation_helpers_matches_and_confirm_pf_vfs_reset() {
+        static SCRUB: VfReservation = VfReservation::scrubbing_for_test();
+        static OWNED: VfReservation = VfReservation::owned_for_test();
+        static FRESH: VfReservation = VfReservation::owned_for_test();
+        let mut vf = empty_session();
+
+        assert_ne!(VfProvision::Ready, VfProvision::Rejected);
+        assert_ne!(VfProvision::Rejected, VfProvision::Retiring);
+        assert!(!SCRUB.released_for_test() && !OWNED.released_for_test());
+        assert!(!matches_reservation(&vf, G1, &SCRUB));
+
+        vf.test_seed_client_handle(0xc1e0_0001);
+        assert!(vf.owns_client_handle(0xc1e0_0001));
+        assert!(!vf.owns_client_handle(0) && !vf.owns_client_handle(0xc1e0_0002));
+
+        vf.slots[G1] = VfVmmuSlot { ready: false, ..ready_slot() };
+        vf.reserve_for_test(G1, &SCRUB);
+        assert!(matches_reservation(&vf, G1, &SCRUB) && !matches_reservation(&vf, G1, &OWNED));
+        assert!(vf.has_reservations() && vf.has_only_provisional_reservations());
+        assert!(vf.slot(G1).is_none() && vf.pf_chid_limit() == PF_CHIDS as usize);
+
+        let base = vf.slots[G1].base;
+        let mut writes = 0usize;
+        assert!(!scrub_vf_framebuffer(base, 0x2_0000, |_, _| {
+            if !vf.slots[G1].scrubbing() {
+                return false;
+            }
+            writes += 1;
+            vf.cancel_scrubs();
+            true
+        }));
+        assert_eq!(writes, 1);
+        assert!(!SCRUB.released_for_test());
+
+        vf.slots[G2] = VfVmmuSlot { ready: false, ..ready_slot() };
+        vf.reserve_for_test(G2, &OWNED);
+        assert!(vf.slot(G2).is_some() && !vf.has_only_provisional_reservations());
+
+        // SAFETY: Unit test runs single-threaded with no concurrent RM API node access.
+        unsafe { confirm_pf_vfs_reset(&mut vf) };
+        assert!(!vf.owns_client_handle(0xc1e0_0001));
+        assert!(!vf.has_reservations() && !vf.has_only_provisional_reservations());
+        assert_eq!(vf.pf_chid_limit(), usize::MAX);
+        assert!(SCRUB.released_for_test() && OWNED.released_for_test());
+        assert!(!matches_reservation(&vf, G1, &SCRUB) && !matches_reservation(&vf, G2, &OWNED));
+
+        FRESH.own_for_test();
+        vf.reserve_for_test(G1, &FRESH);
+        assert!(matches_reservation(&vf, G1, &FRESH) && !FRESH.released_for_test());
+    }
+
+    #[test]
+    fn admit_vf_escape_and_gpfifo_class_policy() {
+        for class in [0xc56f, 0xc76f, 0xca6f, 0xcb6f] {
+            assert!(is_gpfifo_class(class), "{class:#x}");
+        }
+        for class in [0x80, 0x2080, 0x9067, 0xa06c] {
+            assert!(!is_gpfifo_class(class), "{class:#x}");
+        }
+
+        let mut top = [0u8; 16];
+        for abi in [super::super::GspAbiVersion::R580, super::super::GspAbiVersion::R620] {
+            wr32(&mut top, 8, 0x2080_1116);
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top), Ok(()));
+            for cmd in [0x2080_0122, 0x5080_0101, 0xb06f_010d] {
+                wr32(&mut top, 8, cmd);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top), Err(NvStatus::NOT_SUPPORTED));
+            }
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &top[..11]), Err(NvStatus::INVALID_ARGUMENT));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2a, &[]), Err(NvStatus::INVALID_ARGUMENT));
+
+            for class in [0xc56f, 0xc76f, 0xcb6f] {
+                wr32(&mut top, 12, class);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top), Err(NvStatus::NOT_SUPPORTED));
+            }
+            for class in [0x80, 0x9067, 0xa06c] {
+                wr32(&mut top, 12, class);
+                assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top), Ok(()));
+            }
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top[..15]), Err(NvStatus::INVALID_ARGUMENT));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x2b, &top[..12]), Err(NvStatus::INVALID_ARGUMENT));
+
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x29, &[]), Ok(()));
+            assert_eq!(admit_vf_escape_for_abi(abi, 0x27, &top[..4]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn channel_doorbell_and_token_lookup_edge_cases() {
+        let mut vf = empty_session();
+        let ci = vf.record_client_alloc(0, G1, 1, 0x100, Ok(0)).unwrap();
+        let slot = vf.free_channel_slot(G1).unwrap();
+        let ch = VfChannel {
+            gfid: G1,
+            client: 0x100,
+            handle: 0x20,
+            runlist: 2,
+            guest_chid: 4,
+            ..VfChannel::EMPTY
+        };
+        assert_eq!(vf.record_channel_alloc(slot, ch, Ok(0), |_, _| {}), Ok(()));
+        let tok = (2 << 16) | 4;
+
+        // Doorbell lookup finds live allocated channel within VF's partition only.
+        assert_eq!(vf.channel_for_doorbell(G1, 2, 4).map(|c| c.handle), Some(0x20));
+        assert!(vf.channel_for_doorbell(G1, 3, 4).is_none());
+        assert!(vf.channel_for_doorbell(G1, 2, 5).is_none());
+        assert!(vf.channel_for_doorbell(G2, 2, 4).is_none());
+        // Unreserved slot blocks token lookup even though doorbell lookup succeeds.
+        assert!(vf.channel_for_token(G1, tok).is_none());
+
+        vf.slots[G1] = ready_slot();
+        assert_eq!(vf.channel_for_token(G1, tok).map(|c| c.handle), Some(0x20));
+        assert!(vf.channel_for_token(G1, (3 << 16) | 4).is_none());
+        assert!(vf.channel_for_token(G2, tok).is_none());
+
+        // Non-allocated phase or non-live lifetime hides the channel from both lookups.
+        vf.channels[slot].phase = VfChannelPhase::Retiring;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_none());
+        assert!(vf.channel_for_token(G1, tok).is_none());
+        vf.channels[slot].phase = VfChannelPhase::Allocated;
+        vf.channels[slot].lifetime = RmObjectLifetime::AllocUnconfirmed;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_none());
+        assert!(vf.channel_for_token(G1, tok).is_none());
+        vf.channels[slot].lifetime = RmObjectLifetime::Live;
+
+        // Inactive client blocks token lookup.
+        vf.clients[ci].root_lifetime = RmObjectLifetime::FreeUnconfirmed;
+        assert!(vf.channel_for_doorbell(G1, 2, 4).is_some());
+        assert!(vf.channel_for_token(G1, tok).is_none());
     }
 }

@@ -233,7 +233,7 @@ activation_configure_journal() {
 }
 
 activation_validate_journal() {
-    case "${stage_dir:-}" in /*) ;; *) return 1 ;; esac
+    case "${stage_dir:-}" in /*) ;; -) [ "${journal_kind:-}" = activation ] || return 1 ;; *) return 1 ;; esac
     case "${stage_dir:-}${staged_identity:-}${previous_identity:-}${previous_core_instance:-}${activation_id:-}${restore_activation_id:-}" in *[[:space:]]*) return 1 ;; esac
     if [ "${journal_kind:-}" = disk ]; then
         [ -z "${previous_core_instance:-}" ] && [ -z "${activation_id:-}" ] && [ -z "${restore_activation_id:-}" ] &&
@@ -241,9 +241,14 @@ activation_validate_journal() {
             LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+)$'
         return
     fi
-    [ "${journal_kind:-}" = activation ] &&
+    [ "${journal_kind:-}" = activation ] || return 1
+    if [ "$stage_dir" = - ]; then
+        [ "${staged_identity:-}" = - ] && [ "${previous_identity:-}" = - ] &&
+            printf '%s\n' "${previous_core_instance:-}" | LC_ALL=C grep -Eq '^(-|[0-9]+:[0-9]+)$'
+    else
         printf '%s %s %s\n' "${staged_identity:-}" "${previous_identity:-}" "${previous_core_instance:-}" |
-        LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+) (-|[0-9]+:[0-9]+)$' &&
+            LC_ALL=C grep -Eq '^[0-9]+:[0-9]+ (-|[0-9]+:[0-9]+) (-|[0-9]+:[0-9]+)$'
+    fi &&
         [ -n "${activation_id:-}" ] && [ "${#activation_id}" -eq 32 ] &&
         [ "${restore_activation_id:-}" = "restore-$activation_id" ] &&
         printf '%s\n' "$activation_id" | LC_ALL=C grep -Eq '^[0-9a-f]{32}$'
@@ -325,6 +330,48 @@ RECORD
     fi
 }
 
+activation_begin_journal() {
+    case "${journal_kind:-}" in disk|activation) ;; *) return 1 ;; esac
+    [ -n "${stage_dir:-}" ] || return 1
+    if [ "$stage_dir" != - ]; then
+        [ -n "${INSTALL_DIR:-}" ] || return 1
+        previous_identity=$(activation_identity "$INSTALL_DIR") || return
+        staged_identity=$(activation_identity "$stage_dir") || return
+    else
+        previous_identity=-; staged_identity=-
+    fi
+    if [ "$journal_kind" = disk ]; then
+        activation_write_journal ""
+    else
+        [ -n "${restore_dir:-}" ] || return 1
+        _snap_dir=$(activation_snapshot_root "$restore_dir") || return
+        previous_core_instance=$(activation_root cat -- "$_snap_dir/core-instance") || return
+        activation_new_identity || return
+        activation_write_journal "$previous_core_instance $activation_id $restore_activation_id"
+    fi
+}
+
+activation_check_previous_core() (
+    if [ "${previous_core_instance:-}" = - ]; then
+        core_kind=$(_activation_path_kind "$nvdriver_sysfs_module_root/nvidia_rs") || return
+        [ "$core_kind" != d ] && return 0
+    elif [ -n "${previous_core_instance:-}" ] && activation_previous_core_is_loaded; then
+        return 0
+    fi
+    echo "ABORT: the loaded core differs from the activation snapshot." >&2
+    return 1
+)
+
+activation_stage_transaction() {
+    [ "$#" -gt 0 ] && [ -n "$1" ] || return 1
+    activation_begin_journal || return
+    if [ "$journal_kind" = activation ]; then
+        activation_check_previous_core || return
+    fi
+    activation_publish_files || return
+    "$@"
+}
+
 acquire_dma_retention_lock() {
     case "$#:${1:-}" in 0:|1:|1:--recovery) ;; *) echo "ABORT: invalid nvdriver lock arguments." >&2; return 1 ;; esac
     _lock_attempts=$nvdriver_lock_attempts
@@ -350,6 +397,67 @@ with_dma_retention_lock() (
     acquire_dma_retention_lock "" || return 1
     if ( "$@" ) 8<&-; then return 0; else return "$?"; fi
 )
+
+acquire_sudo_dma_retention_lock() {
+    case "$#:${1:-}" in 0:|1:|1:--recovery) ;; *) echo "ABORT: invalid nvdriver lock arguments." >&2; return 1 ;; esac
+    case "${activation_tools_dir:-}" in /*) ;; *) echo "ABORT: activation_tools_dir must be an absolute path." >&2; return 1 ;; esac
+    _lock_helper=$activation_tools_dir/dma_retention_module.sh
+    [ ! -L "$_lock_helper" ] && [ -f "$_lock_helper" ] || return 1
+    sudo sh -c ':' || return 1
+    lock_channels=$(mktemp -d -- "${TMPDIR:-/tmp}/nvdriver-lock.XXXXXX") || return 1
+    if ! mkfifo -- "$lock_channels/hold" "$lock_channels/ready" || ! command exec 8<> "$lock_channels/hold"; then
+        rm -rf -- "$lock_channels"; return 1
+    fi
+    (
+        sudo -n sh -c '
+            # Root resolves the helper physically and requires it, its directory, and every ancestor
+            # to be root-owned and not group/other-writable (sticky root dirs allowed for ancestors),
+            # then sources that resolved path.
+            uid=$(id -u)
+            [ -f "$1" ] && [ ! -L "$1" ] && helper=$(readlink -f -- "$1") && [ -f "$helper" ] || {
+                echo "ABORT: $1 must be a regular root-owned file." >&2; exit 1
+            }
+            dir=$(dirname -- "$helper")
+            for p in "$helper" "$dir"; do
+                if [ -n "$(find "$p" -maxdepth 0 \( \( ! -user 0 -a ! -user "$uid" \) -o -perm -020 -o -perm -002 \) -print)" ]; then
+                    echo "ABORT: $p must be root-owned and not group- or other-writable." >&2; exit 1
+                fi
+            done
+            anc=$(dirname -- "$dir")
+            while :; do
+                if [ -n "$(find "$anc" -maxdepth 0 \( \( ! -user 0 -a ! -user "$uid" \) -o \( \( -perm -020 -o -perm -002 \) -a ! -perm -1000 \) \) -print)" ]; then
+                    echo "ABORT: $anc must be root-owned and not group- or other-writable." >&2; exit 1
+                fi
+                [ "$anc" != / ] || break
+                anc=$(dirname -- "$anc")
+            done
+            . "$helper"
+            acquire_dma_retention_lock "$2" || exit 1
+            printf "locked\n"
+            cat >/dev/null
+        ' sh "$_lock_helper" "${1:-}"
+    ) < "$lock_channels/hold" > "$lock_channels/ready" 8>&- &
+    lock_holder_pid=$!
+    if ! command exec 9< "$lock_channels/ready"; then
+        rm -rf -- "$lock_channels"
+        kill "$lock_holder_pid" 2>/dev/null || :
+        release_sudo_dma_retention_lock || :; return 1
+    fi
+    rm -rf -- "$lock_channels"
+    if IFS= read -r lock_ready <&9 && [ "$lock_ready" = locked ]; then
+        command exec 9<&-; return 0
+    fi
+    command exec 9<&-
+    release_sudo_dma_retention_lock || :; return 1
+}
+
+release_sudo_dma_retention_lock() {
+    command exec 8>&-
+    if [ -n "${lock_holder_pid:-}" ]; then
+        _lock_wait_rc=0; wait "$lock_holder_pid" || _lock_wait_rc=$?
+        lock_holder_pid=''; return "$_lock_wait_rc"
+    fi
+}
 
 exchange_module_directories() (
     [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
@@ -1235,3 +1343,201 @@ activation_recover() {
     activation_recover_disk || return
     [ "${journal_kind:-}" = disk ] || activation_recover_devices "$@"
 }
+
+activation_reload_udev_rules() (
+    activation_root udevadm control --reload-rules || return
+    [ "${1:-}" = activation ] || return 0
+    activation_root udevadm trigger --settle --action=add --subsystem-match=nvidia-rs-compat \
+        --sysname-match='nvidiactl' --sysname-match='nvidia[0-9]*' \
+        --sysname-match='nvidia-rs-rmapi-gpu[0-9]*' --sysname-match='nvidia-rs-uvm' || return
+    activation_root udevadm trigger --settle --action=add --subsystem-match=misc --sysname-match='nvidia-rs-*' || return
+    records=$(activation_snapshot_bindings) || return
+    while read -r bdf _identity || [ -n "$bdf" ]; do
+        [ -n "$bdf" ] || continue
+        validate_retention_policy_value "$bdf" || return 1
+        device=$(_activation_readlink_line -f "$nvdriver_sysfs_pci_root/drivers/nvidia_rs/$bdf") || return
+        activation_root udevadm trigger --settle --action=add --subsystem-match=drm --parent-match="$device" \
+            --sysname-match='card[0-9]*' --sysname-match='renderD[0-9]*' || return
+    done <<RECORD
+$records
+RECORD
+)
+
+activation_stage_reload_pair() (
+    [ "$#" -eq 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    core=$1 destination=$2
+    if [ ! -f "$core" ] || [ ! -r "$core" ]; then
+        echo "ABORT: cannot read staged nvidia_rs module $core." >&2; return 1
+    fi
+    retention=$(dirname -- "$core")/nvidia_rs_dma_retention.ko
+    if [ ! -f "$retention" ] || [ ! -r "$retention" ]; then
+        echo "ABORT: cannot read staged nvidia_rs_dma_retention module $retention." >&2; return 1
+    fi
+    created=''
+    trap '[ -z "$created" ] || rm -rf -- "$created" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    mkdir -- "$destination" || return
+    created=$destination
+    cp -- "$core" "$retention" "$destination/" || return
+    created=''
+)
+
+activation_restore_pair() (
+    [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] || return 1
+    dir=$1 override=${2:-} target=${3:-}
+    snap=$(activation_snapshot_root "$dir") || return
+    bid_kind=$(_activation_path_kind "$snap/core-build-id") || return
+    no_core_kind=$(_activation_path_kind "$snap/no-core") || return
+    core_kind=$(_activation_path_kind "$nvdriver_sysfs_module_root/nvidia_rs") || return
+    if [ "$core_kind" != d ]; then
+        if [ "$bid_kind" = f ]; then
+            module=$snap/nvidia_rs.ko
+            if ! module_matches_build_id "$module" "$snap/core-build-id" ||
+                ! restore_saved_retention "$dir" 1 ||
+                ! restore_saved_module "$snap" nvidia_rs "$override" "$target"; then
+                echo "ABORT: the previous module pair could not be restored. The nvidia_rs core is unloaded." >&2
+                return 1
+            fi
+            echo "ABORT: activation refused; previous nvidia_rs core restored." >&2
+            return 0
+        fi
+        [ "$no_core_kind" = f ] || { echo "ABORT: incomplete snapshot; missing core-build-id and no-core marker." >&2; return 1; }
+    fi
+    restore_saved_retention "$dir" 1
+)
+
+load_core_dependencies() (
+    [ "$#" -eq 1 ] && [ -n "$1" ] || return 1
+    dependencies=$(modinfo -F depends -- "$1") || return 1
+    IFS=,
+    set -f
+    for dependency in $dependencies; do
+        [ -n "$dependency" ] || continue
+        case "$dependency" in
+            nvidia_rs_dma_retention|nvidia-rs-dma-retention) ;;
+            *) modprobe -- "$dependency" || return 1 ;;
+        esac
+    done
+)
+
+activation_activate_snapshot() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    snapshot=$1 module=$2; shift 2
+    verify_retention_rollback_snapshot "$snapshot" || return
+    activation_activate_recorded_core "$snapshot" "$module" "$@"
+)
+
+activation_activate_recorded_core() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    snapshot=$1 module=$2; shift 2
+    load_core_dependencies "$module" || return
+    activation_load_recorded_retention "$snapshot" || return
+    insmod_with_supported_nvdriver_args "$module" "$@"
+)
+
+activation_load_staged() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] || return 1
+    case "$2" in --staged|--retention) ;; *) return 1 ;; esac
+    tool_dir=$1 mode=$2; shift 2
+    snapshot=${NVDRIVER_ACTIVATION_SNAPSHOT:-}
+    if [ "${1:-}" = --rollback-snapshot ]; then
+        [ "$#" -ge 2 ] && [ -n "$2" ] || return 1
+        snapshot=$2
+        verify_retention_rollback_snapshot "$snapshot" || return
+        shift 2
+    elif [ -n "$snapshot" ]; then
+        running_module_matches_build nvidia_rs_dma_retention "$snapshot/replacement/nvidia_rs_dma_retention.ko" || return
+    fi
+    module=$(dma_retention_pair_member "$tool_dir" nvidia_rs) || return
+    retention=$(dma_retention_pair_member "$tool_dir" nvidia_rs_dma_retention) || return
+    pair_dir=$(mktemp -d -- "${TMPDIR:-/tmp}/nvdriver-pair.XXXXXX") || return
+    trap 'rm -rf -- "$pair_dir"' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    copy_verified_dma_retention_pair "$tool_dir" "$pair_dir" "${module##*/}" "${retention##*/}" || return
+    module=$pair_dir/${module##*/}
+    retention=$pair_dir/${retention##*/}
+    if [ -n "$snapshot" ]; then
+        retention_image=$retention
+        case "$retention_image" in
+            *.ko.gz|*.ko.xz|*.ko.zst)
+                retention_image=$pair_dir/nvidia_rs_dma_retention.ko
+                copy_module_image "$retention" "$retention_image" || return
+                ;;
+        esac
+        if ! cmp -s -- "$retention_image" "$snapshot/replacement/nvidia_rs_dma_retention.ko"; then
+            echo "ABORT: the staged DMA retention image differs from the activation record." >&2
+            return 1
+        fi
+        if [ "$mode" = --retention ]; then
+            activation_load_recorded_retention "$snapshot"
+            return
+        fi
+        activation_activate_recorded_core "$snapshot" "$module" "$@"
+        return
+    fi
+    if [ "$mode" = --retention ]; then
+        prepare_dma_retention dependency "$retention" "$@"
+    else
+        load_core_dependencies "$module" || return
+        activate_dma_retention_pair_preserving "$retention" insmod_with_supported_nvdriver_args "$module" "$@"
+    fi
+)
+
+activation_load_from_path() (
+    [ "$#" -ge 1 ] && [ -n "$1" ] || return 1
+    module=$1; shift
+    retention=$(dirname -- "$module")/nvidia_rs_dma_retention.ko
+    load_core_dependencies "$module" || return
+    activate_dma_retention_pair_preserving "$retention" insmod -- "$module" "$@"
+)
+
+load_dma_retention_pair() {
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    with_dma_retention_lock activate_dma_retention_pair "$@"
+}
+
+activate_dma_retention_pair() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    retention=$1; shift
+    activate_dma_retention_pair_transaction load "$retention" "$@"
+)
+
+activate_dma_retention_pair_preserving() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] || return 1
+    activate_dma_retention_pair_transaction preserve "$@"
+)
+
+activate_dma_retention_pair_transaction() (
+    [ "$#" -ge 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] || return 1
+    mode=$1 retention=$2; shift 2
+    sysfs=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention
+    policy=$(configured_retention_policy) || return
+    instance=''; previous_policy=''
+    sysfs_kind=$(_activation_path_kind "$sysfs") || return
+    if [ "$sysfs_kind" = d ]; then
+        instance=$(activation_root stat -c '%d:%i' -- "$sysfs") || return
+        param_kind=$(_activation_path_kind "$sysfs/parameters/retained_dma_flr") || return
+        if [ -n "$policy" ] && [ "$param_kind" != n ]; then
+            read_module_parameter "$sysfs/parameters/retained_dma_flr" || return
+            previous_policy="retained_dma_flr=$parameter_value"
+        fi
+    fi
+    activation_status=0; prepared=0
+    if prepare_dma_retention_with_policy "$mode" "$retention" ${policy:+"$policy"}; then
+        prepared=1
+        "$@" || activation_status=$?
+    else
+        activation_status=$?
+    fi
+    [ "$activation_status" -ne 0 ] || return 0
+    if [ -z "$instance" ] && [ "$prepared" -eq 1 ]; then
+        remove_introduced_retention "$retention" ||
+            echo "ABORT: could not remove DMA retention after failed core activation." >&2
+    elif [ -n "$previous_policy" ] && [ "$previous_policy" != "$policy" ]; then
+        current_instance=$(activation_root stat -c '%d:%i' -- "$sysfs" 2>/dev/null) || current_instance=''
+        if [ "$current_instance" != "$instance" ] || ! apply_retention_policy "$previous_policy"; then
+            echo "ABORT: could not restore DMA retention policy after failed core activation." >&2
+        fi
+    fi
+    return "$activation_status"
+)

@@ -1006,6 +1006,289 @@ class DmaRetentionModuleHelpersTest(unittest.TestCase):
         rec_sh = f'v() {{ echo v >> "{ev}"; }}; td() {{ echo td >> "{ev}"; rm -rf "{core}"; }}; rd() {{ echo rd >> "{ev}"; }}; {base} journal_kind=activation activation_id=act-new activation_recover v td rd'
         self.assertEqual((self.run_sh(rec_sh).returncode, ev.read_text().splitlines()), (0, ["v", "td", "v", "rd"]))
 
+    def test_udev_reload_and_stage_reload_pair_helpers(self):
+        udev_log = self.tmp / "udevadm.log"
+        self.write_stub("udevadm", f'printf "%s\\n" "$*" >> "{udev_log}"')
+        pci_dev = self.tmp / "sys" / "bus" / "pci" / "devices" / "0000:b3:00.0"
+        pci_drv = self.tmp / "sys" / "bus" / "pci" / "drivers" / "nvidia_rs"
+        pci_dev.mkdir(parents=True); pci_drv.mkdir(parents=True)
+        os.symlink(pci_dev, pci_drv / "0000:b3:00.0")
+        r_non = self.run_sh("activation_reload_udev_rules")
+        self.assertEqual((r_non.returncode, udev_log.read_text().splitlines()), (0, ["control --reload-rules"]), r_non.stderr)
+        udev_log.unlink()
+        r_act = self.run_sh("activation_reload_udev_rules activation")
+        self.assertEqual(
+            (r_act.returncode, udev_log.read_text().splitlines()),
+            (0, [
+                "control --reload-rules",
+                "trigger --settle --action=add --subsystem-match=nvidia-rs-compat --sysname-match=nvidiactl --sysname-match=nvidia[0-9]* --sysname-match=nvidia-rs-rmapi-gpu[0-9]* --sysname-match=nvidia-rs-uvm",
+                "trigger --settle --action=add --subsystem-match=misc --sysname-match=nvidia-rs-*",
+                f"trigger --settle --action=add --subsystem-match=drm --parent-match={pci_dev.resolve()} --sysname-match=card[0-9]* --sysname-match=renderD[0-9]*",
+            ]),
+            r_act.stderr,
+        )
+        self.assertNotEqual(self.run_sh('activation_snapshot_bindings() { printf "../bad 1:2\\n"; }; activation_reload_udev_rules activation').returncode, 0)
+        nl_dev = self.tmp / "sys" / "bus" / "pci" / "devices" / "bad\ndev"; nl_dev.mkdir(parents=True)
+        (pci_drv / "0000:b3:00.0").unlink(); os.symlink(nl_dev, pci_drv / "0000:b3:00.0")
+        self.assertNotEqual(self.run_sh("activation_reload_udev_rules activation").returncode, 0)
+        (pci_drv / "0000:b3:00.0").unlink(); os.symlink(pci_dev, pci_drv / "0000:b3:00.0")
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            self.assertNotEqual(self.run_sh("activation_via_sudo=1 activation_reload_udev_rules activation").returncode, 0)
+        finally:
+            sudo_stub.unlink()
+
+        src, dst = self.tmp / "stage_src", self.tmp / "stage_dst"
+        src.mkdir(); core = src / "nvidia_rs.ko"; ret = src / "nvidia_rs_dma_retention.ko"
+        for bad in ("activation_stage_reload_pair", f'activation_stage_reload_pair "" "{dst}"', f'activation_stage_reload_pair "{core}" ""', f'activation_stage_reload_pair "{core}" "{dst}"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        self.assertFalse(dst.exists())
+        core.write_bytes(b"CORE")
+        r_no_ret = self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"')
+        self.assertEqual((r_no_ret.returncode, "cannot read staged nvidia_rs_dma_retention" in r_no_ret.stderr, dst.exists()), (1, True, False))
+        ret.write_bytes(b"RET")
+        cp_stub = self.write_stub("cp", "exit 7")
+        try:
+            self.assertEqual((self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"').returncode, dst.exists()), (7, False))
+        finally:
+            cp_stub.unlink()
+        r_ok = self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"')
+        self.assertEqual((r_ok.returncode, (dst / "nvidia_rs.ko").read_bytes(), (dst / "nvidia_rs_dma_retention.ko").read_bytes()), (0, b"CORE", b"RET"), r_ok.stderr)
+        self.assertNotEqual(self.run_sh(f'activation_stage_reload_pair "{core}" "{dst}"').returncode, 0)
+
+    def test_restore_pair_dependencies_and_activation_helpers(self):
+        dep_log, ins_log = self.tmp / "dep.log", self.tmp / "ins.log"
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        self.write_stub("modinfo", 'if [ "$1" = -F ]; then printf "drm,,nvidia_rs_dma_retention,nvidia-rs-dma-retention,i2c_core\\n"; else printf "uvm_sysfs_compat:c\\n"; fi')
+        self.write_stub("modprobe", f'if [ "$1" = -c ]; then exit 0; fi; printf "%s\\n" "$*" >> "{dep_log}"')
+        self.write_stub("insmod", f'printf "%s\\n" "$*" >> "{ins_log}"')
+
+        r_dep = self.run_sh("load_core_dependencies /m/nvidia_rs.ko")
+        self.assertEqual((r_dep.returncode, dep_log.read_text().splitlines()), (0, ["-- drm", "-- i2c_core"]), r_dep.stderr)
+        for bad in ("load_core_dependencies", 'load_core_dependencies ""', "load_core_dependencies a b"):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        snap = self.tmp / "snap"; snap.mkdir()
+        (snap / "core-build-id").write_bytes(b"CORE-BID"); (snap / "nvidia_rs.ko").write_bytes(b"CORE-BID")
+        (snap / "no-retention").write_text(""); (snap / "parameter.debug").write_text("1\n")
+        r_rp = self.run_sh(f'activation_restore_pair "{snap}" "override=1" "target=2"')
+        self.assertEqual((r_rp.returncode, "previous nvidia_rs core restored" in r_rp.stderr, ins_log.read_text().splitlines()), (0, True, [f"{snap}/nvidia_rs.ko debug=1 override=1 target=2"]), r_rp.stderr)
+        (snap / "nvidia_rs.ko").write_bytes(b"WRONG")
+        r_fail = self.run_sh(f'activation_restore_pair "{snap}"')
+        self.assertEqual((r_fail.returncode, "could not be restored" in r_fail.stderr), (1, True))
+        (snap / "core-build-id").unlink()
+        self.assertNotEqual(self.run_sh(f'activation_restore_pair "{snap}"').returncode, 0)
+        (snap / "no-core").write_text("")
+        self.assertEqual(self.run_sh(f'activation_restore_pair "{snap}"').returncode, 0)
+        (snap / "no-core").unlink(); (snap / "core-build-id").write_bytes(b"CORE-BID")
+        (self.sysfs / "nvidia_rs").mkdir(parents=True)
+        self.assertEqual(self.run_sh(f'activation_restore_pair "{snap}"').returncode, 0)
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 activation_restore_pair "{snap}"').returncode, 0)
+        finally:
+            sudo_stub.unlink()
+
+        (snap / "replacement").mkdir(); (snap / "replacement" / "nvidia_rs_dma_retention.ko").write_bytes(b"RET-BID")
+        (snap / "replacement" / "retention-policy").write_text("\n")
+        core_mod = self.tmp / "new_core.ko"; core_mod.write_bytes(b"NEW-CORE")
+        dep_log.unlink(); ins_log.unlink()
+        r_act = self.run_sh(f'activation_activate_snapshot "{snap}" "{core_mod}" runtime_engines=1')
+        self.assertEqual(
+            (r_act.returncode, dep_log.read_text().splitlines(), ins_log.read_text().splitlines()),
+            (0, ["-- drm", "-- i2c_core"], [f"{snap}/replacement/nvidia_rs_dma_retention.ko", f"{core_mod} runtime_engines=1"]),
+            r_act.stderr,
+        )
+        for bad in ("activation_activate_snapshot", f'activation_activate_snapshot "{snap}"', 'activation_activate_snapshot "" /m', "activation_activate_recorded_core", f'activation_activate_recorded_core "{snap}"'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        loader = ROOT / "tools" / "load_nvdriver_module.sh"
+        ins_log.unlink()
+        for argv in (["--locked", "--recover-pair", str(snap)], ["--locked", "--replace-retention", str(snap), str(core_mod), "k=1"]):
+            proc = subprocess.run(["sh", str(loader), *argv], env=self.base_env, text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, (argv, proc.stderr))
+        self.assertEqual(ins_log.read_text().splitlines(), [f"{snap}/replacement/nvidia_rs_dma_retention.ko", f"{core_mod} k=1"])
+
+    def test_pair_transaction_and_load_from_path(self):
+        ins_log, rm_log, dep_log = self.tmp / "ins.log", self.tmp / "rm.log", self.tmp / "dep.log"
+        ret_sysfs = self.sysfs / "nvidia_rs_dma_retention"
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        self.write_stub("modinfo", 'if [ "$1" = -F ]; then printf "drm,nvidia_rs_dma_retention\\n"; else printf "\\n"; fi')
+        self.write_stub("modprobe", f'if [ "$1" = -c ]; then printf "%s\\n" "${{TEST_MODPROBE_CFG:-}}"; exit 0; fi; printf "%s\\n" "$*" >> "{dep_log}"')
+        self.write_stub("insmod", f'printf "%s\\n" "$*" >> "{ins_log}"; mkdir -p "{ret_sysfs}/notes" "{ret_sysfs}/parameters"; cp -- "$1" "{ret_sysfs}/notes/.note.gnu.build-id"; printf "0\\n" > "{ret_sysfs}/refcnt"; printf "\\n" > "{ret_sysfs}/parameters/retained_dma_flr"')
+        self.write_stub("rmmod", f'printf "%s\\n" "$*" >> "{rm_log}"; rm -rf "{ret_sysfs}"')
+        mod_dir = self.tmp / "mods"; mod_dir.mkdir()
+        core, ret = mod_dir / "nvidia_rs.ko", mod_dir / "nvidia_rs_dma_retention.ko"
+        core.write_bytes(b"CORE-BID"); ret.write_bytes(b"RET-BID")
+
+        for bad in ("load_dma_retention_pair", "activate_dma_retention_pair a", "activate_dma_retention_pair_preserving a", "activate_dma_retention_pair_transaction load a", "activation_load_from_path"):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        r_ok = self.run_sh(f'load_dma_retention_pair "{ret}" printf "core:%s\\n" ok')
+        self.assertEqual((r_ok.returncode, r_ok.stdout.strip(), ins_log.read_text().splitlines()), (0, "core:ok", [str(ret)]), r_ok.stderr)
+
+        (ret_sysfs / "parameters" / "retained_dma_flr").write_text("0000:00:00.0\n")
+        cfg = {"TEST_MODPROBE_CFG": "options nvidia_rs_dma_retention retained_dma_flr=0000:b3:00.0"}
+        r_pol = self.run_sh(f'activate_dma_retention_pair_preserving "{ret}" sh -c "exit 9"', cfg)
+        self.assertEqual((r_pol.returncode, (ret_sysfs / "parameters" / "retained_dma_flr").read_bytes().rstrip(b"\0\n")), (9, b"0000:00:00.0"), r_pol.stderr)
+        r_unloaded = self.run_sh(f'activate_dma_retention_pair_preserving "{ret}" sh -c \'rm -rf "{ret_sysfs}"; exit 8\'', cfg)
+        self.assertEqual((r_unloaded.returncode, "could not restore DMA retention policy" in r_unloaded.stderr), (8, True))
+
+        ins_log.unlink()
+        r_rm = self.run_sh(f'activate_dma_retention_pair "{ret}" sh -c "exit 7"')
+        self.assertEqual((r_rm.returncode, rm_log.read_text().splitlines(), ret_sysfs.exists()), (7, ["nvidia_rs_dma_retention"], False), r_rm.stderr)
+        self.write_stub("rmmod", "exit 1")
+        r_rm_fail = self.run_sh(f'activate_dma_retention_pair "{ret}" sh -c "exit 6"')
+        self.assertEqual((r_rm_fail.returncode, "could not remove DMA retention" in r_rm_fail.stderr), (6, True))
+
+        self.write_stub("insmod", f'printf "%s\\n" "$*" >> "{ins_log}"')
+        ins_log.unlink(); rm_log.unlink()
+        (ret_sysfs / "notes" / ".note.gnu.build-id").write_bytes(b"RET-BID")
+        r_path = self.run_sh(f'activation_load_from_path "{core}" runtime_engines=1')
+        self.assertEqual((r_path.returncode, dep_log.read_text().splitlines(), ins_log.read_text().splitlines()), (0, ["-- drm"], [f"-- {core} runtime_engines=1"]), r_path.stderr)
+
+    def test_activation_load_staged_and_loader_dispatch(self):
+        ins_log = self.tmp / "ins.log"
+        self.write_stub("objcopy", 'while [ "$#" -gt 2 ]; do shift; done; cat -- "$1" > "$2"')
+        self.write_stub("modinfo", 'if [ "$1" = -F ]; then printf "drm\\n"; else printf "uvm_sysfs_compat:c\\n"; fi')
+        self.write_stub("modprobe", 'exit 0')
+        self.write_stub("insmod", f'printf "%s\\n" "$*" >> "{ins_log}"')
+
+        tdir = self.tmp / "tools"; tdir.mkdir()
+        (tdir / "dma_retention_module.sh").write_bytes(HELPER.read_bytes())
+        ldr = tdir / "load_nvdriver_module.sh"
+        ldr.write_bytes((ROOT / "tools" / "load_nvdriver_module.sh").read_bytes()); ldr.chmod(0o755)
+        core_b, ret_b = b"STAGED-CORE", b"STAGED-RET"
+        (tdir / "nvidia_rs.ko").write_bytes(core_b); (tdir / "nvidia_rs_dma_retention.ko").write_bytes(ret_b)
+        (tdir / "dma-retention-pair.sha256").write_text(f"{hashlib.sha256(core_b).hexdigest()}  nvidia_rs.ko\n{hashlib.sha256(ret_b).hexdigest()}  nvidia_rs_dma_retention.ko\n")
+
+        for bad in ("activation_load_staged", f'activation_load_staged "{tdir}" --bogus', f'activation_load_staged "{tdir}" --staged --rollback-snapshot'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+
+        r_ret = subprocess.run(["sh", str(ldr), "--locked", "--retention"], env=self.base_env, text=True, capture_output=True)
+        r_stg = subprocess.run(["sh", str(ldr), "--locked", "--staged", "k=1"], env=self.base_env, text=True, capture_output=True)
+        r_pth = subprocess.run(["sh", str(ldr), "--locked", str(tdir / "nvidia_rs.ko"), "k=2"], env=self.base_env, text=True, capture_output=True)
+        self.assertEqual((r_ret.returncode, r_stg.returncode, r_pth.returncode), (0, 0, 0), (r_ret.stderr, r_stg.stderr, r_pth.stderr))
+        lines = ins_log.read_text().splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(lines[0].endswith("/nvidia_rs_dma_retention.ko") and lines[2].endswith("/nvidia_rs.ko k=1"))
+        self.assertEqual(lines[4], f"-- {tdir}/nvidia_rs.ko k=2")
+
+        snap = self.tmp / "snap"; (snap / "replacement").mkdir(parents=True)
+        (snap / "no-retention").write_text(""); (snap / "replacement" / "retention-policy").write_text("\n")
+        (snap / "replacement" / "nvidia_rs_dma_retention.ko").write_bytes(ret_b)
+        ins_log.unlink()
+        r_rb = self.run_sh(f'activation_load_staged "{tdir}" --staged --rollback-snapshot "{snap}" a=1')
+        r_rb_ret = self.run_sh(f'activation_load_staged "{tdir}" --retention --rollback-snapshot "{snap}"')
+        self.assertEqual((r_rb.returncode, r_rb_ret.returncode), (0, 0), (r_rb.stderr, r_rb_ret.stderr))
+        self.assertEqual(ins_log.read_text().splitlines()[0], f"{snap}/replacement/nvidia_rs_dma_retention.ko")
+
+        (tdir / "nvidia_rs_dma_retention.ko").unlink()
+        ret_gz = gzip.compress(ret_b); (tdir / "nvidia_rs_dma_retention.ko.gz").write_bytes(ret_gz)
+        (tdir / "dma-retention-pair.sha256").write_text(f"{hashlib.sha256(core_b).hexdigest()}  nvidia_rs.ko\n{hashlib.sha256(ret_gz).hexdigest()}  nvidia_rs_dma_retention.ko.gz\n")
+        (snap / "replacement" / "nvidia_rs_dma_retention.ko").write_bytes(b"DIFF")
+        r_diff = self.run_sh(f'activation_load_staged "{tdir}" --staged --rollback-snapshot "{snap}"')
+        self.assertEqual((r_diff.returncode, "differs from the activation record" in r_diff.stderr), (1, True))
+        (snap / "replacement" / "nvidia_rs_dma_retention.ko").write_bytes(ret_b)
+        (self.sysfs / "nvidia_rs_dma_retention" / "notes").mkdir(parents=True)
+        (self.sysfs / "nvidia_rs_dma_retention" / "notes" / ".note.gnu.build-id").write_bytes(ret_b)
+        r_env = self.run_sh(f'activation_load_staged "{tdir}" --retention', {"NVDRIVER_ACTIVATION_SNAPSHOT": str(snap)})
+        self.assertEqual(r_env.returncode, 0, r_env.stderr)
+
+    def test_begin_journal_check_core_and_stage_transaction(self):
+        restore, stage, install = self.tmp / "restore", self.tmp / "stage", self.tmp / "install"
+        restore.mkdir(); stage.mkdir(); install.mkdir()
+        (stage / "ver").write_text("new\n"); (install / "ver").write_text("old\n")
+        for bad in (
+            'journal_kind=bogus stage_dir=- activation_begin_journal',
+            f'activation_configure_journal "{restore}" && stage_dir="" activation_begin_journal',
+            f'activation_configure_journal "{restore}" && stage_dir="{stage}" INSTALL_DIR="" activation_begin_journal',
+            'journal_kind=activation stage_dir=- restore_dir="" activation_begin_journal',
+            f'activation_configure_journal "{restore}" && journal_kind=disk stage_dir=- activation_begin_journal',
+            f'activation_configure_journal "{restore}" && stage_dir=- activation_begin_journal',
+        ):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        s_st, i_st = stage.stat(), install.stat()
+        r_disk = self.run_sh(f'activation_configure_journal "{restore}" dev-reload && journal_kind=disk stage_dir="{stage}" INSTALL_DIR="{install}" && activation_begin_journal && activation_read_journal && printf "%s|%s|%s\\n" "$journal_kind" "$staged_identity" "$previous_identity"')
+        self.assertEqual((r_disk.returncode, r_disk.stdout.strip()), (0, f"disk|{s_st.st_dev}:{s_st.st_ino}|{i_st.st_dev}:{i_st.st_ino}"), r_disk.stderr)
+
+        (restore / "current").mkdir(); (restore / "current" / "core-instance").write_text("-\n")
+        r_dash = self.run_sh(f'activation_configure_journal "{restore}" dev-reload && stage_dir=- && activation_begin_journal && activation_read_journal && printf "%s|%s|%s|%s|%s\\n" "$stage_dir" "$staged_identity" "$previous_identity" "$previous_core_instance" "$activation_id"')
+        self.assertEqual(r_dash.returncode, 0, r_dash.stderr)
+        sd, si, pi, pci, aid = r_dash.stdout.strip().split("|")
+        self.assertEqual((sd, si, pi, pci, len(aid)), ("-", "-", "-", "-", 32))
+
+        self.assertEqual(self.run_sh('previous_core_instance=- activation_check_previous_core').returncode, 0)
+        self.assertNotEqual(self.run_sh('previous_core_instance="" activation_check_previous_core').returncode, 0)
+        core = self.sysfs / "nvidia_rs"; (core / "notes").mkdir(parents=True)
+        (core / "notes" / ".note.gnu.build-id").write_bytes(b"CORE-BID")
+        r_loaded = self.run_sh('previous_core_instance=- activation_check_previous_core')
+        self.assertEqual((r_loaded.returncode, "differs from the activation snapshot" in r_loaded.stderr), (1, True))
+        sudo_stub = self.write_stub("sudo", "exit 1")
+        try:
+            r_sudo = self.run_sh('activation_via_sudo=1 previous_core_instance=- activation_check_previous_core')
+            self.assertNotEqual(r_sudo.returncode, 0); self.assertNotIn("differs from the activation snapshot", r_sudo.stderr)
+            self.assertNotEqual(self.run_sh(f'activation_via_sudo=1 activation_configure_journal "{restore}" && stage_dir=- && activation_via_sudo=1 activation_begin_journal').returncode, 0)
+        finally:
+            sudo_stub.unlink()
+
+        c_st = core.stat(); c_id = f"{c_st.st_dev}:{c_st.st_ino}"
+        (restore / "current" / "core-build-id").write_bytes(b"CORE-BID"); (restore / "current" / "core-instance").write_text(f"{c_id}\n")
+        tdir = self.tmp / "tools"; tdir.mkdir(); (tdir / "load_nvdriver_module.sh").write_text("#!/bin/sh\nexit 0\n")
+        self.assertEqual(self.run_sh(f'activation_tools_dir="{tdir}" restore_dir="{restore}" previous_core_instance="{c_id}" activation_check_previous_core').returncode, 0)
+        (restore / "current" / "core-build-id").write_bytes(b"WRONG")
+        r_mis = self.run_sh(f'activation_tools_dir="{tdir}" restore_dir="{restore}" previous_core_instance="{c_id}" activation_check_previous_core')
+        self.assertEqual((r_mis.returncode, "differs from the activation snapshot" in r_mis.stderr), (1, True))
+
+        for bad in ("activation_stage_transaction", 'activation_stage_transaction ""'):
+            self.assertNotEqual(self.run_sh(bad).returncode, 0, bad)
+        r_abort = self.run_sh(f'activation_tools_dir="{tdir}" activation_configure_journal "{restore}" dev-reload && stage_dir="{stage}" INSTALL_DIR="{install}" && activation_stage_transaction printf "RAN\\n"')
+        self.assertEqual((r_abort.returncode, r_abort.stdout, (install / "ver").read_text()), (1, "", "old\n"))
+        (restore / "current" / "core-build-id").write_bytes(b"CORE-BID")
+        r_tx = self.run_sh(f'activation_tools_dir="{tdir}" activation_configure_journal "{restore}" dev-reload && stage_dir="{stage}" INSTALL_DIR="{install}" && activation_stage_transaction sh -c \'printf "cb:%s\\n" "$(cat "$1/ver")"\' _ "{install}" && printf "id:%s\\n" "$activation_id"')
+        lines = r_tx.stdout.splitlines()
+        self.assertEqual((r_tx.returncode, lines[0], len(lines[1]), (install / "ver").read_text(), (stage / "ver").read_text()), (0, "cb:new", 35, "new\n", "old\n"), r_tx.stderr)
+        r_dtx = self.run_sh(f'activation_configure_journal "{restore}" dev-reload && journal_kind=disk stage_dir="{stage}" INSTALL_DIR="{install}" && activation_stage_transaction printf "disk-ok\\n"')
+        self.assertEqual((r_dtx.returncode, r_dtx.stdout.strip(), (install / "ver").read_text()), (0, "disk-ok", "old\n"), r_dtx.stderr)
+
+    def test_sudo_dma_retention_lock_helpers(self):
+        lock_path, tmp_sub, tdir = self.run_dir / "dma-retention.lock", self.tmp / "locktmp", ROOT / "tools"
+        tmp_sub.mkdir(); env = {"TMPDIR": str(tmp_sub)}
+        self.write_stub("sudo", 'if [ "${1:-}" = -n ]; then shift; fi; exec "$@"')
+        r_ok = self.run_sh(f'cd "{self.tmp}" && activation_tools_dir="{tdir}" && acquire_sudo_dma_retention_lock && [ -n "$lock_holder_pid" ] && ! (true <&9) 2>/dev/null && ! flock -x -n "{lock_path}" true && release_sudo_dma_retention_lock && [ -z "$lock_holder_pid" ] && ! (true >&8) 2>/dev/null && flock -x -n "{lock_path}" true && release_sudo_dma_retention_lock && printf "ok\\n"', env)
+        self.assertEqual((r_ok.returncode, r_ok.stdout.strip(), list(tmp_sub.iterdir())), (0, "ok", []), r_ok.stderr)
+
+        unsafe = self.tmp / "unsafe-tools"; unsafe.mkdir(); unsafe.chmod(0o777)
+        (unsafe / "dma_retention_module.sh").write_text((tdir / "dma_retention_module.sh").read_text())
+        r_unsafe = self.run_sh(f'activation_tools_dir="{unsafe}" acquire_sudo_dma_retention_lock', env)
+        self.assertEqual((r_unsafe.returncode, "root-owned" in r_unsafe.stderr, list(tmp_sub.iterdir())), (1, True, []))
+        unsafe_anc = self.tmp / "unsafe-anc"; sub = unsafe_anc / "tools"; sub.mkdir(parents=True); unsafe_anc.chmod(0o777)
+        (sub / "dma_retention_module.sh").write_text((tdir / "dma_retention_module.sh").read_text())
+        r_anc = self.run_sh(f'activation_tools_dir="{sub}" acquire_sudo_dma_retention_lock', env)
+        self.assertEqual((r_anc.returncode, "root-owned" in r_anc.stderr, list(tmp_sub.iterdir())), (1, True, []))
+
+        (self.run_dir / "activation.pending").write_text("")
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" && acquire_sudo_dma_retention_lock --recovery && release_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (0, []))
+        (self.run_dir / "activation.pending").unlink()
+
+        with open(lock_path, "r") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+        for bad in (f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock --bogus', 'activation_tools_dir=/nonexistent acquire_sudo_dma_retention_lock'):
+            self.assertNotEqual(self.run_sh(bad, env).returncode, 0, bad)
+        mkfifo_stub = self.write_stub("mkfifo", "exit 1")
+        try:
+            self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+        finally:
+            mkfifo_stub.unlink()
+        self.write_stub("sudo", "exit 1")
+        self.assertEqual((self.run_sh(f'activation_tools_dir="{tdir}" acquire_sudo_dma_retention_lock', env).returncode, list(tmp_sub.iterdir())), (1, []))
+
 
 if __name__ == "__main__":
     unittest.main()
