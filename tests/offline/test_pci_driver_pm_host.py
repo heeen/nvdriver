@@ -1821,13 +1821,17 @@ static void test_runtime_pm_suspend_resume(void)
         prepare_calls = straps_calls = 0;
         prepare_fail = fail ? 0 : -EIO;
         straps_fail = fail ? -EIO : 0;
+        M.is_runtime_suspended = true;
         assert(pm->runtime_resume(&pdev.dev) == -EIO);
+        assert(M.is_runtime_suspended && M.runtime_resume_finish_calls == 0);
         assert(pdev.state_saved && pdev.current_state == PCI_D3hot && !pdev.enabled);
         assert(prepare_calls == 1 && straps_calls == fail);
         assert(M.enable_mem_calls == fail && M.disable_dev_calls == fail);
         assert(M.pci_pm_err_schedule_calls == 1);
+        assert(M.pci_pm_err_can_retry(&pdev));
         prepare_fail = straps_fail = 0;
         assert(pm->runtime_resume(&pdev.dev) == 0);
+        assert(!M.is_runtime_suspended && M.runtime_resume_finish_calls == 1);
         assert(prepare_calls == 2 && straps_calls == fail + 1);
         assert(pdev.enabled && M.restore_state_calls == 2);
     }
