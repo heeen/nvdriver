@@ -5458,7 +5458,7 @@ static bool nv_rs_is_fbdev_ttm_client(const struct drm_file *file_priv,
 }
 
 /* Video memory behind a dynamic BAR1 window (bar1_cookie != 0) loses the window
- * at suspend and runtime teardown (kms_revoke_dyn_bar1) and nothing maps it
+ * at suspend and runtime teardown (kms_revoke_bar1_deadline) and nothing maps it
  * again: from then on every console draw fails. A static BAR1 mapping survives.
  * The Turing window class (C57E) keeps the dynamic window all the same, as stock
  * keeps its console in video memory: a TU104 refuses every update that shows
@@ -5469,9 +5469,10 @@ static bool nv_rs_fbdev_dyn_bar1_ok(const struct nv_rs_drm_device *nv_dev)
 	return nv_rs_has_window(nv_dev) && nv_dev->caps.window_channel_class == 0xc57eU;
 }
 
-/* Whether drm_fbdev_ttm's buffer has to be re-made in system memory. System memory returned by a non-forced allocation also needs
- * NV_RS_KMS_ALLOC_FORCE_SYSMEM so pre-C97E gets that context DMA and C97E+
- * builds its DMA-mapped fbdev_sgt. */
+/* Whether drm_fbdev_ttm's buffer has to be re-made in system memory. System
+ * memory returned by a non-forced allocation also needs
+ * NV_RS_KMS_ALLOC_FORCE_SYSMEM so pre-C97E gets a bound display context DMA and
+ * C97E+ builds its DMA-mapped fbdev_sgt. */
 static bool nv_rs_fbdev_mem_needs_sysmem(const struct nv_rs_drm_device *nv_dev,
 					 const struct nv_rs_kms_memory *mem)
 {
@@ -5548,7 +5549,9 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 
 			nv_gem = nv_rs_gem_create_nvkms_ext(nv_dev, size, 0, 0,
 							    NV_RS_KMS_ALLOC_STATIC_BAR1, true);
-			/* no room in the static window */
+			/* No room in the static window. Not nv_rs_gem_create_user_dumb's
+			 * sequence: the fbdev tag, the check of a static result too, and
+			 * -ENODEV when the GPU is gone. */
 			if (IS_ERR(nv_gem) && PTR_ERR(nv_gem) == -ENOMEM &&
 			    nv_rs_fbdev_dyn_bar1_ok(nv_dev))
 				nv_gem = nv_rs_gem_create_nvkms_ext(nv_dev, size, 0, 0, 0U, true);

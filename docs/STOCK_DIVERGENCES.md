@@ -3416,11 +3416,12 @@ Existing entries keep their original numbers.
   in-flight blits to drain before `iounmap`, asks for memory in the static BAR1 window first
   (`NV_RS_KMS_ALLOC_STATIC_BAR1`), and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when that allocation
   returns `-ENOMEM` (no static window, or it is full) or unscannable system memory. With window channel class `C57E`
-  (Turing) video memory behind a dynamic BAR1 window (`bar1_cookie != 0`) comes before system memory, as in stock. A suspend or runtime teardown revokes a dynamic window for good: every later draw of a
-  console behind one fails, the first with a kernel warning (`drm_WARN_ONCE`, which taints the kernel), and what the
-  video memory holds after a resume is not known. The window (about 33 MiB at 3840x2160) stays taken as long as the
-  buffer exists, also under a compositor; stock keeps its mapping as long. When no video memory with a window can be
-  had, and for other in-kernel clients, system memory is still the fallback.
+  (Turing) video memory behind a dynamic BAR1 window (`bar1_cookie != 0`) comes before system memory, as in stock. A
+  suspend or runtime teardown revokes a dynamic window for good: every later draw of a console behind one fails, the
+  first with a kernel warning (`drm_WARN_ONCE`, which taints the kernel), and what the video memory holds after a
+  resume is not known. The window (about 33 MiB at 3840x2160) stays taken as long as the buffer exists, also under a
+  compositor; stock keeps its mapping as long. When no video memory with a window can be had, and for other in-kernel
+  clients, system memory is still the fallback.
   Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
   with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
   system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
@@ -3436,8 +3437,7 @@ Existing entries keep their original numbers.
   `-ENOMEM` above single-segment DMA / `MAX_PAGE_ORDER` contiguous system-memory limits, an importer of a userspace dumb
   buffer receives `-EOPNOTSUPP` on kernel `vmap`, or `drm_fbdev_ttm` falls back to system memory on a small-BAR1 GPU
   (no room in the static window) other than Turing, or the console of a small-BAR1 Turing GPU no longer changes after a
-  resume
-  (`Damage blitter failed: ret=-19`).
+  resume (`Damage blitter failed: ret=-19`).
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
   `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
   `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_dyn_bar1_ok`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
