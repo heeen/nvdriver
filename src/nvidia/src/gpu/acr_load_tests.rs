@@ -357,6 +357,10 @@ impl Services for Model {
         bytes: &[u8],
     ) -> Result<(), NvStatus> {
         assert_eq!(bytes.len() % 4, 0);
+        let status = self.failing("store");
+        if status != 0 {
+            return Err(NvStatus(status));
+        }
         self.trace.push(format!(
             "s:{:x}+{:x}",
             self.at(descriptor) + offset,
@@ -872,6 +876,42 @@ fn gv100_region_writer_visits_only_registered_falcons() {
             "r:87108:20420100",
         ]
     );
+}
+
+#[test]
+#[ignore = "requires the GV100 firmware container"]
+fn gv100_region_writer_switches_section_off_after_failed_store() {
+    let firmware = firmware();
+    let pack = Pack::parse(&firmware.bytes).unwrap();
+    let used = Gv100Inputs {
+        nvdec_select_word: None,
+        ..TRACED
+    };
+    let mut workspace = Box::new(Workspace::new());
+    let (image, composed) = composed_image(&pack, &mut workspace, &used);
+    let mut io = Model {
+        reads: BTreeMap::from([
+            (flcn::REG_10AC08, vec![used.pmu_debug_word]),
+            (PMU_BASE + HWCFG, vec![used.pmu_hwcfg]),
+            (SEC2_BASE + HWCFG, vec![used.sec2_hwcfg]),
+        ]),
+        ..Model::default()
+    };
+    io.fail.insert("store".to_string(), (1, 0x1a));
+    let region = io.add(
+        composed.request.allocation_bytes.into(),
+        Some(used.region_base),
+    );
+    assert!(write_region_image(&mut io, region, &image, &composed, &used).is_err());
+    // The section that the failed store ran in must be switched off again.
+    let sections: Vec<_> = io
+        .trace
+        .iter()
+        .filter(|entry| entry.starts_with("gs:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(sections, ["gs:1", "gs:0"]);
+    assert!(io.trace.last().unwrap().starts_with("U:"), "still mapped");
 }
 
 #[test]
