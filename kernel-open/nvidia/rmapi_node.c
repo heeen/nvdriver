@@ -12449,6 +12449,18 @@ static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
 #define NV_RS_IO_PAUSED 1 /* an access waits */
 #define NV_RS_IO_GONE 2 /* it ends with SIGBUS: the GPU is off and the program's state given up */
 
+/* The answer to a fault on a mapping that a pause took away. The access is tried again until the pause ends; the sleep
+ * keeps its thread from using a CPU for that long (stock divergence SD-190). It is short because the fault holds the
+ * lock of the mapping or of the address space: mmap() waits no longer than it, and for an access from user mode neither
+ * do signals and the freezer. Called without our locks. */
+static vm_fault_t nv_rs_rmapi_io_paused_fault(u8 paused)
+{
+    if (paused == NV_RS_IO_GONE)
+        return VM_FAULT_SIGBUS;
+    usleep_range(1000, 2000);
+    return VM_FAULT_NOPAGE;
+}
+
 /* Caller holds nv_rs_rmapi_lock. */
 static u32 nv_rs_rmapi_acquire_pending_kcb_refs_locked(u32 start_slot)
 {
@@ -14466,15 +14478,18 @@ static vm_fault_t nv_rs_dyn_bar1_fault(struct vm_fault *vmf)
     struct vm_area_struct *vma = vmf->vma;
     struct nv_rs_dyn_bar1_map *map = vma->vm_private_data;
     vm_fault_t result = VM_FAULT_SIGBUS;
+    u8 paused;
 
     if (!map)
         return VM_FAULT_SIGBUS;
     mutex_lock(&nv_rs_dyn_bar1_lock);
-    if (!map->revoked && READ_ONCE(nv_rs_rmapi_io_paused[map->minor])) {
-        if (READ_ONCE(nv_rs_rmapi_io_paused[map->minor]) != NV_RS_IO_GONE)
-            result = VM_FAULT_NOPAGE; /* the access is tried again */
-    } else if (!map->revoked && vmf->pgoff >= map->pgoff &&
-               nv_rs_rmapi_dyn_bar1_faultable(map->minor, map->generation)) {
+    paused = map->revoked ? 0 : READ_ONCE(nv_rs_rmapi_io_paused[map->minor]);
+    if (paused) {
+        mutex_unlock(&nv_rs_dyn_bar1_lock);
+        return nv_rs_rmapi_io_paused_fault(paused);
+    }
+    if (!map->revoked && vmf->pgoff >= map->pgoff &&
+        nv_rs_rmapi_dyn_bar1_faultable(map->minor, map->generation)) {
         u64 off = (u64)(vmf->pgoff - map->pgoff) << PAGE_SHIFT;
         u64 phys = 0;
 
@@ -16065,15 +16080,16 @@ static vm_fault_t nv_rs_rmapi_io_fault(struct vm_fault *vmf)
     struct nv_rs_file_map_record mapping;
     vm_fault_t result = VM_FAULT_SIGBUS;
     u64 off, phys;
+    u8 paused;
 
     mutex_lock(&nv_rs_rmapi_io_lock);
     if (!nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation) ||
         vmf->pgoff < context->io_pgoff)
         goto done;
-    if (nv_rs_rmapi_io_paused[context->gpu]) {
-        if (nv_rs_rmapi_io_paused[context->gpu] != NV_RS_IO_GONE)
-            result = VM_FAULT_NOPAGE; /* the access is tried again */
-        goto done;
+    paused = nv_rs_rmapi_io_paused[context->gpu];
+    if (paused) {
+        mutex_unlock(&nv_rs_rmapi_io_lock);
+        return nv_rs_rmapi_io_paused_fault(paused);
     }
     off = (u64)(vmf->pgoff - context->io_pgoff) << PAGE_SHIFT;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
