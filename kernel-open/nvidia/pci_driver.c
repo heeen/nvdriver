@@ -614,6 +614,18 @@ static int nv_rs_pci_transition(struct pci_dev *pdev, bool enable, bool failed)
     return error;
 }
 
+static bool nv_rs_aer_access_closed(struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+    bool closed = true;
+
+    if (lease) {
+        closed = nv_rs_pci_is_removed(lease);
+        nv_rs_pci_put(lease);
+    }
+    return closed;
+}
+
 #ifdef CONFIG_PM
 static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
 {
@@ -1761,6 +1773,10 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
                 gpu_id);
         return -EIO;
     }
+    /* Given up until the next bind: nothing to start. An error would stay in the device's runtime PM state, where the
+     * next probe and the next reset find it. */
+    if (nv_rs_aer_access_closed(owner))
+        return 0;
     {
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
         bool suspend_revoked = lease && nv_rs_pci_is_suspend_dma_revoked(lease);
@@ -1870,18 +1886,6 @@ static void nv_rs_shutdown(struct pci_dev *pdev)
     }
     pci_clear_master(pdev);
     udelay(1);
-}
-
-static bool nv_rs_aer_access_closed(struct nv_rs_gpu_owner *owner)
-{
-    struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
-    bool closed = true;
-
-    if (lease) {
-        closed = nv_rs_pci_is_removed(lease);
-        nv_rs_pci_put(lease);
-    }
-    return closed;
 }
 
 static void nv_rs_aer_close_access(struct nv_rs_gpu_owner *owner)
@@ -2252,9 +2256,9 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 
-/* pci_error_handlers.reset_done: a bound reset whose BAR1 restore fails leaves
+/* After a reset that does not go through nv_rs_pm_do_resume(), which restores BAR1 itself: a restore that fails leaves
  * the lease unusable until a new probe builds the GPU state again. */
-static void nv_rs_reset_done(struct pci_dev *pdev)
+static void nv_rs_reset_restore_bar1(struct pci_dev *pdev)
 {
     if (!nv_rs_turing_bar1_straps(pdev))
         return;
@@ -2262,11 +2266,92 @@ static void nv_rs_reset_done(struct pci_dev *pdev)
     dev_err(&pdev->dev, "turing_bar1_straps: BAR1 restore failed after a reset; GPU disabled, unbind it from nvidia_rs and bind it again\n");
 }
 
+#ifdef CONFIG_PM
+/* The GPU stays off until nvidia_rs is bound to it again: the same bounded end as for a link that failed for good. */
+static void nv_rs_reset_give_up(struct pci_dev *pdev, u32 gpu_id, const char *why)
+{
+    dev_err(&pdev->dev, "%s: it stays off until nvidia_rs is bound to it again\n", why);
+    nv_rs_rmapi_fail_user_mappings(gpu_id); /* first: a waiting access may hold what the next call waits for */
+    nv_rs_rmapi_expire_video_mappings(gpu_id);
+    (void)nv_rs_aer_error_detected(pdev, pci_channel_io_perm_failure);
+}
+
+/* `echo 1 > /sys/bus/pci/devices/<bdf>/reset` and other callers of pci_reset_function(): the PCI core holds the device
+ * lock, calls this, resets the chip and calls nv_rs_reset_done(). The GPU goes down as for a system sleep, which ends
+ * its programs' work with an error, and starts again as after one. Neither can refuse. stock divergence SD-9997. */
+static void nv_rs_reset_prepare(struct pci_dev *pdev)
+{
+    struct device *dev = &pdev->dev;
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+    int error;
+
+    /* A GPU whose memory is saved for a sleep is off, and the sleep code starts it. */
+    if (!owner || nv_rs_ga10x_asleep(gpu_id))
+        return;
+    /* A reset of the whole bus comes without a reference. Kept until nv_rs_reset_done(). */
+    error = pm_runtime_get_sync(dev);
+    if (nv_rs_aer_access_closed(owner))
+        return;
+    if (error < 0) {
+        nv_rs_reset_give_up(pdev, gpu_id, "the GPU did not wake up for the reset");
+        return;
+    }
+    dev_info(dev, "resetting the GPU: the work of its programs is lost\n");
+    /* Whoever is still inside may hold the locks that the suspend waits for without a limit. */
+    if (nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS)) {
+        nv_rs_reset_give_up(pdev, gpu_id, "a call into the driver did not finish before the reset of the GPU");
+        return;
+    }
+    nv_rs_rmapi_pause_user_mappings(gpu_id, true);
+    error = nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
+    /* again, for an mmap() that was under way the first time */
+    nv_rs_rmapi_pause_user_mappings(gpu_id, true);
+    nv_rs_rmapi_expire_video_mappings(gpu_id);
+    if (error)
+        nv_rs_reset_give_up(pdev, gpu_id, "the GPU could not be stopped for the reset");
+    /* The PCI core saves the configuration next. A function without No_Soft_Reset lost it in D3hot. A GPU that did not
+     * stop has its own still, and nothing newer saved than what it had before its BARs were resized. */
+    if (pdev->current_state != PCI_D0) {
+        pci_set_power_state(pdev, PCI_D0);
+        pci_restore_state(pdev);
+    }
+}
+
+static void nv_rs_reset_done(struct pci_dev *pdev)
+{
+    struct device *dev = &pdev->dev;
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
+
+    if (!owner || nv_rs_ga10x_asleep(gpu_id)) {
+        nv_rs_reset_restore_bar1(pdev);
+        return;
+    }
+    if (!nv_rs_aer_access_closed(owner)) {
+        /* 0 also for a GPU that an earlier failed resume left suspended */
+        if (nv_rs_pm_do_resume(dev) || nv_rs_gpu_pm_is_suspended(nv_rs_gpu_owner_state(owner))) {
+            nv_rs_reset_give_up(pdev, gpu_id, "the GPU did not start again after the reset");
+        } else {
+            nv_rs_rmapi_pause_user_mappings(gpu_id, false);
+            dev_info(dev, "the GPU runs again after the reset\n");
+        }
+    }
+    nv_rs_gate_open(dev);
+    pm_runtime_put_noidle(dev);
+}
+#endif /* CONFIG_PM */
+
 static const struct pci_error_handlers nv_rs_err_handlers = {
     .error_detected = nv_rs_aer_error_detected,
     .slot_reset     = nv_rs_aer_slot_reset,
     .resume         = nv_rs_aer_resume,
+#ifdef CONFIG_PM
+    .reset_prepare  = nv_rs_reset_prepare,
     .reset_done     = nv_rs_reset_done,
+#else
+    .reset_done     = nv_rs_reset_restore_bar1,
+#endif
 };
 
 static const struct pci_device_id nv_rs_ids[] = {

@@ -10631,10 +10631,11 @@ mod tests {
         }
         const ALLOWED: [(&str, &str, usize); 12] = [
             (
-                // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
+                // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver, and
+                // `nv_rs_reset_done`, balancing the pm_runtime_get_sync of `nv_rs_reset_prepare`.
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_put_noidle(",
-                1,
+                2,
             ),
             (
                 "kernel-open/nvidia/pci_adapter.c",

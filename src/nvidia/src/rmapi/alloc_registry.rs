@@ -2635,20 +2635,62 @@ mod tests {
         assert_eq!(FileMappingLedger::remove(&mut slots, 0x10), None);
         assert_eq!(FileMappingLedger::get(&slots, 0x10), None);
 
-        // Scatter IO mapping attaches a non-zero C scatter pointer with is_io=true and io_phys=0.
-        assert!(
-            FileMappingLedger::insert_io_scatter(&mut slots, 0x30, 0xbb00, 0x6000, 3, 2).is_ok()
-        );
+        // Scatter IO mapping attaches a non-zero C scatter pointer with is_io=true.
+        assert!(FileMappingLedger::insert_io_scatter(
+            &mut slots,
+            0x30,
+            0xbb00,
+            0xd000_2000,
+            0x6000,
+            3,
+            2
+        )
+        .is_ok());
         assert_eq!(
-            FileMappingLedger::insert_io_scatter(&mut slots, 0x30, 0xcc00, 0x2000, 3, 2),
+            FileMappingLedger::insert_io_scatter(
+                &mut slots,
+                0x30,
+                0xcc00,
+                0xd000_2000,
+                0x2000,
+                3,
+                2
+            ),
             Err(true)
         );
         let sc = FileMappingLedger::get(&slots, 0x30).unwrap();
         assert!(sc.is_io);
         assert_eq!(sc.alloc_ptr, 0xbb00);
-        assert_eq!(sc.io_phys, 0);
+        assert_eq!(sc.io_phys, 0xd000_2000);
         assert_eq!(sc.io_bytes, 0x6000);
         assert_eq!(FileMappingLedger::remove(&mut slots, 0x30), Some(sc));
+    }
+
+    #[test]
+    fn expired_video_mappings_map_nothing_and_registers_stay() {
+        const BAR1: u64 = 0xd000_0000;
+        const SIZE: u64 = 0x1000_0000;
+        let mut slots = [None; 7];
+        let io = [
+            (1, BAR1, 2),                 // video memory at the start
+            (2, BAR1 + SIZE - 0x1000, 2), // and at the end of BAR1
+            (3, BAR1 + 0x3000, 6),        // the doorbell page in BAR1 (Hopper and later)
+            (4, 0xf000_0000, 6),          // BAR0
+            (5, BAR1 + SIZE, 2),          // the next GPU's video memory
+        ];
+        for (owner, phys, caching) in io {
+            FileMappingLedger::insert_io(&mut slots, owner, phys, 0x1000, 3, caching).unwrap();
+        }
+        FileMappingLedger::insert_io_scatter(&mut slots, 6, 0xbb00, BAR1 + 0x5000, 0x2000, 3, 2)
+            .unwrap();
+        FileMappingLedger::insert_alloc(&mut slots, 7, 0xaa00, 0, 3, 2, 0x1000).unwrap();
+
+        FileMappingLedger::expire_video(&mut slots, BAR1, SIZE);
+        let bytes = |owner| FileMappingLedger::get(&slots, owner).unwrap().io_bytes;
+        assert_eq!([1, 2, 6].map(bytes), [0; 3]);
+        assert_eq!([3, 4, 5, 7].map(bytes), [0x1000; 4]);
+        // the scatter list is still there to be freed with the file
+        assert_eq!(FileMappingLedger::get(&slots, 6).unwrap().alloc_ptr, 0xbb00);
     }
 
     #[test]
@@ -4412,6 +4454,9 @@ pub struct FileMappingRecord {
 pub struct FileMappingLedger;
 
 impl FileMappingLedger {
+    /// Write-combined: how `rmapi_node.c` maps video memory in BAR1, and only that.
+    const CACHING_VIDEO: u32 = 2;
+
     /// Attaches a system-memory allocation mapping context to `owner`.
     /// Returns `Err(true)` if `owner` already has a mapping context (`STATE_IN_USE`),
     /// or `Err(false)` if `slots` is full and must be grown.
@@ -4476,13 +4521,14 @@ impl FileMappingLedger {
     }
 
     /// Attaches a scatter-gather BAR1 IO mapping context (`scatter_ptr` owned by C,
-    /// `io_bytes` total aligned span) to `owner`.
+    /// `io_phys` its first address, `io_bytes` total aligned span) to `owner`.
     /// Returns `Err(true)` if `owner` already has a mapping context (`STATE_IN_USE`),
     /// or `Err(false)` if `slots` is full and must be grown.
     pub fn insert_io_scatter(
         slots: &mut [Option<FileMappingRecord>],
         owner: u64,
         scatter_ptr: usize,
+        io_phys: u64,
         io_bytes: u64,
         protection: u32,
         caching: u32,
@@ -4498,13 +4544,29 @@ impl FileMappingLedger {
             owner,
             alloc_ptr: scatter_ptr,
             page_index: 0,
-            io_phys: 0,
+            io_phys,
             io_bytes,
             protection,
             caching,
             is_io: true,
         });
         Ok(())
+    }
+
+    /// The video memory behind the mappings in this BAR1 is gone: from now on they map nothing. The records stay, so
+    /// a file is not used twice and its scatter list is freed with it. Registers ([`Self::CACHING_VIDEO`] is not
+    /// theirs) are where they were.
+    pub fn expire_video(slots: &mut [Option<FileMappingRecord>], bar1: u64, bar1_size: u64) {
+        for r in slots.iter_mut().flatten() {
+            if r.is_io
+                && r.caching == Self::CACHING_VIDEO
+                && r.io_phys
+                    .checked_sub(bar1)
+                    .is_some_and(|off| off < bar1_size)
+            {
+                r.io_bytes = 0;
+            }
+        }
     }
 
     pub fn get(slots: &[Option<FileMappingRecord>], owner: u64) -> Option<FileMappingRecord> {
@@ -4651,6 +4713,14 @@ impl GpuSlotLedger {
         let start = s.bar0.checked_add(offset)?;
         start.checked_add(length)?;
         Some(start)
+    }
+
+    /// Base and size of a live GPU's BAR1.
+    pub fn bar1(&self, minor: usize) -> Option<(u64, u64)> {
+        self.slots
+            .get(minor)
+            .filter(|s| s.live)
+            .map(|s| (s.bar1, s.bar1_size))
     }
 
     pub fn validate_bar1_map(

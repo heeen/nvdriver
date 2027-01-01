@@ -919,8 +919,9 @@ extern int nv_rs_file_map_insert_alloc(u64 owner, void *alloc_ptr, u64 page_inde
                                        u32 protection, u32 caching, u64 area_size);
 extern int nv_rs_file_map_insert_io(u64 owner, u64 io_phys, u64 io_bytes,
                                     u32 protection, u32 caching);
-extern int nv_rs_file_map_insert_io_scatter(u64 owner, void *scatter_ptr, u64 io_bytes,
+extern int nv_rs_file_map_insert_io_scatter(u64 owner, void *scatter_ptr, u64 io_phys, u64 io_bytes,
                                             u32 protection, u32 caching);
+extern void nv_rs_file_map_expire_video(u32 minor);
 extern bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out);
 extern bool nv_rs_file_map_take(u64 owner, struct nv_rs_file_map_record *out);
 extern void *nv_rs_file_map_remove(u64 owner);
@@ -11124,7 +11125,7 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
     if (status == 0) {
         int rc;
         mutex_lock(&nv_rs_rmapi_alloc_lock);
-        rc = nv_rs_file_map_insert_io_scatter(context->owner, sc, total_aligned, 3, 2);
+        rc = nv_rs_file_map_insert_io_scatter(context->owner, sc, sc->segs[0].io_phys, total_aligned, 3, 2);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (rc == 0) {
             *address = first_user_addr;
@@ -16139,8 +16140,28 @@ static int nv_rs_rmapi_minor_of(u32 gpu_id)
     return minor;
 }
 
-/* After a pause: the mappings of a GPU that stays off do not come back. The end of the pause, with the GPU's restart,
- * ends this too. */
+/* Removes the pages of the programs' PCI BAR mappings of a GPU; nv_rs_rmapi_io_fault() decides what comes next. */
+static void nv_rs_rmapi_zap_io_locked(int minor)
+{
+    struct nv_rs_rmapi_file *context;
+
+    list_for_each_entry(context, &nv_rs_rmapi_io_files, io_link) {
+        struct nv_rs_file_map_record mapping;
+        bool found;
+
+        if (context->gpu != minor)
+            continue;
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+        found = nv_rs_file_map_get(context->owner, &mapping);
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (found && mapping.io_bytes) /* 0: expired; as a length it means up to the end of the file */
+            unmap_mapping_range(context->file->f_mapping, (loff_t)context->io_pgoff << PAGE_SHIFT,
+                                mapping.io_bytes, 1);
+    }
+}
+
+/* The mappings of a GPU that stays off go away, if a pause has not taken them already, and do not come back. The end of
+ * a pause, with the GPU's restart, ends this too. */
 void nv_rs_rmapi_fail_user_mappings(u32 gpu_id)
 {
     int minor = nv_rs_rmapi_minor_of(gpu_id);
@@ -16149,7 +16170,21 @@ void nv_rs_rmapi_fail_user_mappings(u32 gpu_id)
         return;
     mutex_lock(&nv_rs_rmapi_io_lock);
     WRITE_ONCE(nv_rs_rmapi_io_paused[minor], NV_RS_IO_GONE);
+    nv_rs_rmapi_zap_io_locked(minor);
     mutex_unlock(&nv_rs_rmapi_io_lock);
+}
+
+/* During a pause, after the GPU lost its video memory: the programs' mappings of it do not come back, because the same
+ * addresses soon belong to others. Their doorbell and register mappings do. The caller holds the device lock. */
+void nv_rs_rmapi_expire_video_mappings(u32 gpu_id)
+{
+    int minor = nv_rs_rmapi_minor_of(gpu_id);
+
+    if (minor == NV_RS_RMAPI_MAX_GPUS)
+        return;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_file_map_expire_video(minor);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
 /* Takes the programs' mappings of a GPU's BARs away, or lets them fault back in, as stock's
@@ -16158,7 +16193,6 @@ void nv_rs_rmapi_fail_user_mappings(u32 gpu_id)
  * way at the pause is not covered; a system sleep pauses again when the programs are frozen. */
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause)
 {
-    struct nv_rs_rmapi_file *context;
     struct nv_rs_dyn_bar1_map *map;
     int minor = nv_rs_rmapi_minor_of(gpu_id);
 
@@ -16167,21 +16201,8 @@ void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause)
 
     mutex_lock(&nv_rs_rmapi_io_lock);
     WRITE_ONCE(nv_rs_rmapi_io_paused[minor], pause ? NV_RS_IO_PAUSED : 0);
-    if (pause) {
-        list_for_each_entry(context, &nv_rs_rmapi_io_files, io_link) {
-            struct nv_rs_file_map_record mapping;
-            bool found;
-
-            if (context->gpu != minor)
-                continue;
-            mutex_lock(&nv_rs_rmapi_alloc_lock);
-            found = nv_rs_file_map_get(context->owner, &mapping);
-            mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            if (found)
-                unmap_mapping_range(context->file->f_mapping, (loff_t)context->io_pgoff << PAGE_SHIFT,
-                                    mapping.io_bytes, 1);
-        }
-    }
+    if (pause)
+        nv_rs_rmapi_zap_io_locked(minor);
     mutex_unlock(&nv_rs_rmapi_io_lock);
     if (!pause)
         return;

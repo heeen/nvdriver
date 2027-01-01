@@ -2937,7 +2937,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)o; (void)a; (void)pi; (void)p; (void)c; (void)sz; return 0;
     }
     int nv_rs_file_map_insert_io(u64 o, u64 ip, u64 ib, u32 p, u32 c) { (void)o; (void)ip; (void)ib; (void)p; (void)c; return 0; }
-    int nv_rs_file_map_insert_io_scatter(u64 o, void *sp, u64 ib, u32 p, u32 c) { (void)o; (void)sp; (void)ib; (void)p; (void)c; return 0; }
+    int nv_rs_file_map_insert_io_scatter(u64 o, void *sp, u64 ip, u64 ib, u32 p, u32 c) { (void)o; (void)sp; (void)ip; (void)ib; (void)p; (void)c; return 0; }
+    void nv_rs_file_map_expire_video(u32 m) { (void)m; }
     struct mock_file_map_record {
         u64 owner;
         void *alloc_ptr;

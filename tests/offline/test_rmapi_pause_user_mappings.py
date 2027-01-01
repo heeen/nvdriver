@@ -53,7 +53,7 @@ static bool nv_rs_rmapi_dyn_bar1_faultable(int gpu, unsigned generation) { (void
 static vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *v, unsigned long a, u64 pfn, int prot)
 { (void)v; (void)a; (void)prot; inserted = pfn; return VM_FAULT_NOPAGE; }
 static void unmap_mapping_range(struct address_space *m, loff_t start, loff_t len, int even_cows)
-{ assert(m && even_cows); zapped_at[zaps] = start; zapped_len[zaps++] = len; }
+{ assert(m && len && even_cows); zapped_at[zaps] = start; zapped_len[zaps++] = len; }
 static struct file *nv_rs_plat_io_try_get_file(struct file *f) { ++f->refs; return f; }
 static void fput(struct file *f) { --f->refs; }
 static int sleeps;
@@ -85,11 +85,12 @@ int main(void) {
 
     /* the GPU stays off: a signal instead of an endless wait, for this GPU only */
     nv_rs_rmapi_fail_user_mappings(0x100); inserted = 0;
+    assert(zaps == 3 && zapped_at[2] == 1000LL << 12); /* also without a pause before, and only this GPU's */
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS && nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_SIGBUS);
     assert(inserted == 0 && nv_rs_rmapi_io_fault(&second_gpu) == VM_FAULT_NOPAGE && inserted == 0xabc);
 
     nv_rs_rmapi_pause_user_mappings(0x100, false);
-    assert(zaps == 2); inserted = 0;
+    assert(zaps == 3); inserted = 0;
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_NOPAGE && inserted == 0xabc);
     assert(nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_NOPAGE && inserted == 0x91);
     record.alloc_ptr = &sc; record.io_bytes = 0x3000; doorbell.pgoff = 1001;
@@ -97,12 +98,16 @@ int main(void) {
 
     inserted = 0; doorbell.pgoff = 1003;
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS); /* past the mapping */
-    doorbell.pgoff = 1000; context.generation = 6;
+    doorbell.pgoff = 1000; record.io_bytes = 0;
+    assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS && inserted == 0); /* expired by a reset */
+    nv_rs_rmapi_fail_user_mappings(0x100); nv_rs_rmapi_pause_user_mappings(0x100, false);
+    assert(zaps == 3); /* nothing left to take away */
+    record.io_bytes = 0x3000; context.generation = 6;
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS); /* the GPU is gone */
     map.revoked = true; nv_rs_rmapi_io_paused[0] = true;
     assert(nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_SIGBUS && inserted == 0);
     nv_rs_rmapi_pause_user_mappings(0x999, true); /* no such GPU */
-    assert(zaps == 2 && sleeps == 2); /* only a pause makes an access sleep */
+    assert(zaps == 3 && sleeps == 2); /* only a pause makes an access sleep */
     return 0;
 }
 """
@@ -113,7 +118,8 @@ class PauseUserMappings(unittest.TestCase):
         source = SOURCE.read_text()
         functions = [
             re.search(rf"^(static )?\w+ {name}\([^;{{]*\)\n\{{.*?^}}\n", source, re.S | re.M).group(0)
-            for name in ("nv_rs_io_scatter_phys", "nv_rs_rmapi_io_paused_fault", "nv_rs_dyn_bar1_fault",
+            for name in ("nv_rs_io_scatter_phys", "nv_rs_rmapi_zap_io_locked", "nv_rs_rmapi_io_paused_fault",
+                         "nv_rs_dyn_bar1_fault",
                          "nv_rs_rmapi_io_fault", "nv_rs_rmapi_minor_of", "nv_rs_rmapi_fail_user_mappings",
                          "nv_rs_rmapi_pause_user_mappings")
         ]

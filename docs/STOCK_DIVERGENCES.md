@@ -6958,3 +6958,24 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_idle_*`, `kms_drm_*`),
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_modeset_power_users`), `kernel-open/nvidia/acpi_power_adapter.c`.
 - **Status:** open.
+
+### SD-9997: the driver survives a PCI function reset of a GPU in use
+- **Stock:** has no `reset_prepare` or `reset_done` callback: 580.178.04 (open source) has no `pci_error_handlers`,
+  620.85.02 has them without these two (`nv_pci_error_handlers`, `nv-pci.c:2617`). `echo 1 > /sys/bus/pci/devices/<bdf>/reset` resets the chip under the running driver, and the GPU
+  does not work until a new bind, at times a reboot.
+- **nvdriver:** before the reset it holds new calls back, waits up to 12 s for those inside, and takes the GPU down as for
+  a system sleep without saved memory. Afterwards it starts the GPU again. GPU work and objects of the programs are
+  lost, as after such a sleep. Their mappings of video memory stay invalid, those of registers and doorbells come back.
+  When a step fails the GPU stays off until nvidia_rs is bound to it again, as after a PCIe link that failed for good.
+- **Why:** a hung or misbehaving GPU can be reset without ending every program's process or unloading the driver.
+- **Stock's likely reason:** guess: it resets the GPU itself, from RM, and only when no client uses it
+  (`nvidia-smi --gpu-reset`).
+- **Suspect it when:** programs get errors from every call after a line "resetting the GPU" in the log, or a GPU is gone
+  after one that ends in "stays off until nvidia_rs is bound to it again". Limits: a call that takes more than 12 s, or
+  a wake-up that fails, costs the GPU until the next bind, also if it was healthy. A worker thread of the driver that
+  never ends blocks the reset, as it blocks a system sleep. A GPU whose GSP-RM hangs stays off. With a display in use
+  the reset can wait without a limit for a DRM commit whose fence belongs to a program that is held back: not tested.
+- **Code:** `nv_rs_reset_prepare`, `nv_rs_reset_done`, `nv_rs_reset_give_up` and, for a GPU that was given up,
+  `nv_rs_pmops_runtime_resume` in `kernel-open/nvidia/pci_driver.c`,
+  `nv_rs_rmapi_expire_video_mappings` in `rmapi_node.c`.
+- **Status:** open. Host tests only, not yet run on a GPU.
