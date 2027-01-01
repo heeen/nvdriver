@@ -7740,10 +7740,7 @@ impl Ga10xGsp {
         }
         if fsp::boots_through_cot(self.fw_family) {
             // kgspTeardown_GH100: the FMC ends GSP-RM and halts the core (RISCV_CPUCTL.HALTED); nothing is reset here
-            let halted = poll_sleep(2_000_000, || {
-                let v = self.frd(GSP, RV + 0x388);
-                v != u32::MAX && v & 0x10 != 0
-            });
+            let halted = poll_sleep(2_000_000, || self.core_halted());
             let values = [RV + 0x388, 0x040, 0x044].map(|r| u64::from(self.frd(GSP, r)));
             self.note(
                 b"unload: GSP halted, RISCV_CPUCTL, mailbox 0, 1\0",
