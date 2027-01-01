@@ -6975,6 +6975,8 @@ Existing entries keep their original numbers.
   a wake-up that fails, costs the GPU until the next bind, also if it was healthy. A worker thread of the driver that
   never ends blocks the reset, as it blocks a system sleep. A GPU whose GSP-RM hangs stays off. With a display in use
   the reset can wait without a limit for a DRM commit whose fence belongs to a program that is held back: not tested.
+  A GA100 that stopped, but whose memory clock setting could not be put back, counts as stopped: the next boot of
+  GSP-RM tries again, checks the result and refuses the GPU if it fails (`boot` in `ga10x.rs`).
 - **Code:** `nv_rs_reset_prepare`, `nv_rs_reset_done`, `nv_rs_reset_give_up` and, for a GPU that was given up,
   `nv_rs_pmops_runtime_resume` in `kernel-open/nvidia/pci_driver.c`,
   `nv_rs_rmapi_expire_video_mappings` in `rmapi_node.c`.
