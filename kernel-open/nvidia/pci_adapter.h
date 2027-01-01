@@ -25,6 +25,8 @@ bool nv_rs_pci_relaxed_ordering_active(struct nv_rs_pci *pci);
 void nv_rs_pci_ro_exit(void);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
+/* A failed reset or AER recovery blocks access for the rest of the lease. */
+int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
