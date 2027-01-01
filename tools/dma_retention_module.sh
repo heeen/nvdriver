@@ -445,3 +445,203 @@ insmod_with_supported_nvdriver_args() (
     done
     insmod "$module" "$@"
 )
+
+restore_saved_module() {
+    [ "$#" -ge 3 ] && [ "$#" -le 4 ] && [ -n "$1" ] && [ -d "$1" ] && _is_valid_module_name "$2" &&
+        [ ! -L "$1/$2.ko" ] && [ -f "$1/$2.ko" ] || return 1
+    with_saved_module_parameters "$1" "$3" "${4:-}" insmod_with_supported_nvdriver_args "$1/$2.ko"
+}
+
+stage_dma_retention_pair() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] && [ -d "$2" ] || return 1
+    source=$1 dest=$2; shift 2
+    [ "$(stat -L -c '%d:%i' -- "$source")" != "$(stat -L -c '%d:%i' -- "$dest")" ] || return 1
+    tmp=''
+    trap '[ -z "$tmp" ] || "$@" rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    hashes=$(dma_retention_pair_hashes "$source") || return 1
+    record_dma_retention_install "$dest" "$@" || return 1
+    for f in nvidia_rs.ko nvidia_rs_dma_retention.ko; do
+        tmp=$dest/.$f.$$
+        "$@" rm -f -- "$tmp" && "$@" install -m 0644 -T -- "$source/$f" "$tmp" &&
+            "$@" mv -fT -- "$tmp" "$dest/$f" || return 1
+        tmp=''
+    done
+    installed_hashes=$(dma_retention_pair_hashes "$dest") || return 1
+    if [ "$hashes" != "$installed_hashes" ]; then
+        echo "ABORT: installed modules in $dest differ from the source pair in $source." >&2; return 1
+    fi
+    tmp=$dest/.dma-retention-pair.sha256.$$
+    "$@" rm -f -- "$tmp" && printf '%s\n' "$hashes" | "$@" tee -- "$tmp" >/dev/null &&
+        "$@" chmod 0644 -- "$tmp" && "$@" mv -fT -- "$tmp" "$dest/dma-retention-pair.sha256" || return 1
+    tmp=''
+)
+
+stage_nvdriver_companions() (
+    [ "$#" -ge 2 ] && [ -n "$1" ] && [ -d "$1" ] || return 1
+    dest=$1; shift
+    nl='
+'
+    seen=$nl
+    for file do
+        base=${file##*/}
+        case "$base" in ''|.|..|*"$nl"*) return 1 ;; esac
+        case "$seen" in *"$nl$base$nl"*) return 1 ;; esac
+        seen="$seen$base$nl"
+        [ ! -L "$file" ] && [ -f "$file" ] && [ ! -d "$dest/$base" ] || return 1
+    done
+    tmp=''
+    trap '[ -z "$tmp" ] || rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    for file do
+        base=${file##*/}
+        tmp=$(mktemp -- "$dest/.stage_companion.XXXXXX") || return 1
+        install -m 0644 -T -- "$file" "$tmp" && cmp -s -- "$file" "$tmp" && mv -fT -- "$tmp" "$dest/$base" || return 1
+        tmp=''
+    done
+)
+
+verify_dma_retention_pair() (
+    if [ "$#" -ge 1 ] && [ "$#" -le 3 ] && [ -n "$1" ] && [ -d "$1" ] &&
+        [ ! -L "$1/dma-retention-pair.sha256" ] && [ -f "$1/dma-retention-pair.sha256" ] &&
+        hashes=$(dma_retention_pair_hashes "$@") &&
+        printf '%s\n' "$hashes" | cmp -s -- "$1/dma-retention-pair.sha256" -; then
+        return 0
+    fi
+    echo "ABORT: nvidia_rs and nvidia_rs_dma_retention do not match the staged pair in ${1:-}; restage both modules." >&2
+    return 1
+)
+
+copy_verified_dma_retention_pair() (
+    [ "$#" -ge 2 ] && [ "$#" -le 4 ] && [ -n "$1" ] && [ -n "$2" ] && [ -d "$1" ] && [ -d "$2" ] || return 1
+    source=$1 dest=$2 module=${3:-nvidia_rs.ko} retention=${4:-nvidia_rs_dma_retention.ko}
+    for f in "$module" "$retention"; do case "$f" in ''|.|..|*/*) return 1 ;; esac; done
+    [ ! -L "$source/dma-retention-pair.sha256" ] && [ -f "$source/dma-retention-pair.sha256" ] || return 1
+    verify_dma_retention_pair "$source" "$module" "$retention" || return 1
+    for f in "$module" "$retention" dma-retention-pair.sha256; do
+        [ ! -d "$dest/$f" ] || return 1
+        [ ! -e "$dest/$f" ] || [ "$(stat -L -c '%d:%i' -- "$source/$f")" != "$(stat -L -c '%d:%i' -- "$dest/$f")" ] || return 1
+    done
+    tmp=''
+    trap '[ -z "$tmp" ] || rm -f -- "$tmp" >/dev/null 2>&1 || :' EXIT
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    for f in "$module" "$retention" dma-retention-pair.sha256; do
+        tmp=$(mktemp -- "$dest/.copy_pair.XXXXXX") || return 1
+        cp -f -- "$source/$f" "$tmp" && chmod 0644 -- "$tmp" && mv -fT -- "$tmp" "$dest/$f" || return 1
+        tmp=''
+    done
+    verify_dma_retention_pair "$dest" "$module" "$retention"
+)
+
+remove_introduced_retention() {
+    if [ "$#" -ne 1 ] || [ -z "$1" ] || ! running_module_matches_build nvidia_rs_dma_retention "$1"; then
+        echo "ABORT: loaded DMA retention module does not match the replacement image." >&2; return 1
+    fi
+    if ! retention_has_refcount 0; then
+        echo "ABORT: cannot remove DMA retention without a zero reference count." >&2; return 1
+    fi
+    rmmod nvidia_rs_dma_retention
+}
+
+prepare_dma_retention() (
+    [ "$#" -ge 2 ] || return 1
+    mode=$1 staged=$2; shift 2
+    policy=$(configured_retention_policy "$@") || return
+    prepare_dma_retention_with_policy "$mode" "$staged" ${policy:+"$policy"}
+)
+
+prepare_dma_retention_with_policy() (
+    [ "$#" -ge 2 ] || return 1
+    mode=$1 staged=$2; shift 2
+    case "$mode" in load|restore|preflight|preserve|dependency) ;; *) return 1 ;; esac
+    if [ -L "$staged" ] || [ ! -f "$staged" ] || [ ! -r "$staged" ]; then
+        echo "ABORT: cannot read staged nvidia_rs_dma_retention module $staged." >&2; return 1
+    fi
+    sysfs=$nvdriver_sysfs_module_root/nvidia_rs_dma_retention
+    if [ -d "$sysfs" ]; then
+        match_rc=0; running_module_matches_build nvidia_rs_dma_retention "$staged" || match_rc=$?
+        if [ "$match_rc" -eq 0 ]; then
+            case "$mode" in preflight|dependency) return 0 ;; esac
+            apply_retention_policy "$@"; return
+        elif [ "$match_rc" -ne 1 ]; then
+            echo "ABORT: could not compare loaded nvidia_rs_dma_retention build ID with $staged." >&2; return 1
+        fi
+        replaceable_refs=0
+        if [ "$mode" = preflight ] && [ -e "$sysfs/holders/nvidia_rs" ]; then replaceable_refs=1; fi
+        refcount_status=0; retention_has_refcount "$replaceable_refs" || refcount_status=$?
+        if [ "$refcount_status" -eq 2 ]; then
+            if [ "$mode" = preflight ]; then
+                echo "Activation of nvidia_rs.ko and nvidia_rs_dma_retention.ko is deferred. nvidia_rs_dma_retention is pinned." >&2
+            else
+                echo "ABORT: nvidia_rs_dma_retention is pinned and cannot be replaced." >&2
+            fi
+            return 2
+        fi
+        [ "$refcount_status" -eq 0 ] || return 1
+        if [ "$mode" = preserve ] || [ "$mode" = dependency ]; then
+            echo "ABORT: use tools/dev_reload.sh to replace the loaded DMA retention module with rollback." >&2; return 1
+        fi
+        if [ "$mode" = preflight ]; then return 0; fi
+        rmmod nvidia_rs_dma_retention || return 1
+    fi
+    if [ "$mode" != preflight ]; then insmod_with_supported_nvdriver_args "$staged" "$@"; fi
+)
+
+activation_loader() (
+    loader=${activation_tools_dir:-tools}/load_nvdriver_module.sh
+    [ ! -L "$loader" ] && [ -f "$loader" ] || return 1
+    activation_root sh -- "$loader" --locked "$@"
+)
+
+activation_verify_kmod_softdeps() (
+    while read -r type pattern _rest || [ -n "$type" ]; do
+        [ "$type" = softdep ] && [ -n "$pattern" ] || continue
+        norm=$pattern
+        case "$norm" in
+            *-*) norm=$(printf '%s\n' "$norm" | awk '{o="";b=0;for(i=1;i<=length($0);i++){c=substr($0,i,1);if(c=="[")b=1;else if(c=="]")b=0;else if(c=="-"&&!b)c="_";o=o c}print o}') || return 1 ;;
+        esac
+        for module in nvidia_rs nvidia_rs_dma_retention; do
+            # shellcheck disable=SC2254
+            case "$module" in
+                $norm) echo "ABORT: the managed loader cannot honor modprobe soft dependencies for $module ($pattern)." >&2; return 1 ;;
+            esac
+        done
+    done
+)
+
+_same_regular_file() (
+    [ -f "$1" ] && [ -f "$2" ] && id1=$(stat -L -c '%d:%i' -- "$1") && id2=$(stat -L -c '%d:%i' -- "$2") && [ "$id1" = "$id2" ]
+)
+
+activation_verify_kmod_selection() (
+    [ "$#" -eq 1 ] && [ -n "$1" ] && [ -d "$1" ] || return 1
+    config=$(activation_modprobe_config) || return
+    activation_verify_kmod_softdeps <<CONFIG || return
+$config
+CONFIG
+    for member in nvidia_rs nvidia_rs_dma_retention; do
+        expected=$(dma_retention_pair_member "$1" "$member") || return
+        selected=$(modinfo -n -- "$member") || return
+        if ! _same_regular_file "$expected" "$selected"; then
+            echo "ABORT: kmod selects $selected instead of $expected." >&2; return 1
+        fi
+    done
+    plan=$(modprobe --show-depends nvidia_rs) || return
+    seen_core=0 seen_retention=0
+    while read -r action path _rest; do
+        [ "$action" = insmod ] || continue
+        case "${path##*/}" in
+            nvidia_rs.ko|nvidia_rs.ko.*) member=nvidia_rs; seen_core=1 ;;
+            nvidia_rs_dma_retention.ko|nvidia_rs_dma_retention.ko.*) member=nvidia_rs_dma_retention; seen_retention=1 ;;
+            *) continue ;;
+        esac
+        expected=$(dma_retention_pair_member "$1" "$member") || return
+        if ! _same_regular_file "$expected" "$path"; then
+            echo "ABORT: kmod plans to insert $path instead of $expected." >&2; return 1
+        fi
+    done <<PLAN
+$plan
+PLAN
+    if [ "$seen_core" -ne 1 ]; then echo "ABORT: kmod does not plan to insert nvidia_rs." >&2; return 1; fi
+    if [ "$seen_retention" -ne 1 ]; then echo "ABORT: kmod does not plan to insert nvidia_rs_dma_retention." >&2; return 1; fi
+)
