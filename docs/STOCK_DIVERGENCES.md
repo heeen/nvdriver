@@ -2950,10 +2950,11 @@ Existing entries keep their original numbers.
   `NVreg_PreserveVideoMemoryAllocations` (`kernel-open/nvidia/nv-reg.h`); only allocated memory is copied
   (`memmgrSavePowerMgmtState_KERNEL` in `mem_mgr_pwr_mgmt.c`). `nv_preempt_user_channels` in `kernel-open/nvidia/nv.c`
   revokes the programs' mappings and stops their channels at once, without a wait for running kernels.
-- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x with the 580 GSP-RM, AD10x
-  with the 615 one) the programs are paused, their video memory and all of the kernel side's area are copied to system
-  memory, and GSP-RM saves itself. Free memory is left out, as in stock. The driver hands free memory out as zeroed, so
-  it queues the zero of the free heap again after the sleep. The system memory is reserved before the programs are
+- **nvdriver**: by default a sleep ends the programs (SD-48). With `sleep_save_vram=1` (GB20x and Turing with the 580
+  GSP-RM, AD10x and Turing with the 615 one or a later one) the programs are paused, their video memory and all of the
+  kernel side's area are copied to system memory, and GSP-RM saves itself. Free memory is left out, as in stock. The
+  driver hands free memory out as zeroed, so it queues the zero of the free heap again after the sleep. The system
+  memory is reserved before the programs are
   frozen, with room for 256 MiB that they allocate until then. When they allocate more, the sleep is refused with
   `EBUSY` before any device suspends; the next one has room for it. That holds also when `s2idle_keep_gpu=1` would
   leave the GPU on, as AC power can go before the GPU's turn. If any step fails the GPU is torn down as before. A
@@ -2979,8 +2980,12 @@ Existing entries keep their original numbers.
   that is refused, so it is tried again every 5 s and the programs stay blocked until then.
   A GPU whose context buffers have outgrown the kernel side's area, so that it borrows memory of the client heap
   (SD-102), is torn down instead of saved.
-  A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. The page list of GSP-RM's own video memory
-  has to fit four RPC records (about 127 MiB); a GPU with more is torn down too.
+  A GPU that does not get quiet before the freeze, or is busy again after it, is torn down instead of saved. On Turing
+  that includes a channel that was disabled with work left, as after an error, while its program is still open.
+  Copies do not count as work. A kernel that waits for one can therefore start between the last look and the pause, and
+  is then interrupted.
+  The page list of GSP-RM's own video memory has to fit four RPC records (about 127 MiB); a GPU with more is torn down
+  too.
 - **Stock's likely reason** (a guess): a sleep must never cost a program its state.
 - **Why**: a program with a GPU VA space in UVM is what cannot start over by itself. A desktop session cannot either,
   but its save is less tested, so it is a value of its own.
@@ -2990,6 +2995,11 @@ Existing entries keep their original numbers.
 - **Seen on hardware**: AD102 with the 615.71.09 GSP-RM, 2026-12-27, suspend to RAM for 20 s: a CUDA program with
   8.9 GiB of video memory, and (`2`) an X server with a GL program beside it went on with their data intact. The save
   takes 0.6 s and the restore 0.9 s. Hibernation was not run there.
+  TU104 with 620.73.04 and 620.85.02, 2026-12-31, suspend to RAM for 30 s (`1`): a CUDA program with 4 GiB that kept
+  running small kernels went on with its data intact; save 0.6 s, restore 0.7 s. Only with `pm_test=devices`, so without
+  a loss of power: a stream that waits for a semaphore, and with 620.73.04 a kernel of 6 s, whose end the save waited
+  for. One program at a time. With 580.178.04 a TU104 slept with an earlier build and no open program. Not run:
+  Turing with 615 or 621, TU11x, hibernation on Turing.
 - **Status**: Open.
 
 ### SD-311: Before FSP, GSP-RM that did not suspend is not saved
@@ -6787,7 +6797,7 @@ Existing entries keep their original numbers.
   and it has loaded the image itself. A stock reload followed by a sleep should fail the same way; not tried.
 - **Suspect it when:** NVLink between two Turing GPUs drops when nvidia_rs starts on one of them, or the log has
   `NVLink unit did not come back on after its reset` or `NVLink unit is off in NV_PMC_ENABLE`. The other way round, when
-  GSP-RM does not return from a sleep: `NVLink unit not reset` and `NVLink unit left alone, a link is up` mean that
+  GSP-RM does not return from a sleep: `NVLink unit not reset` and `NVLink unit not reset because of a trained link` mean that
   the reset did not run, `MINION not confirmed as stopped` that it may have had no effect.
 - **Code:** `src/nvidia/src/gpu/nvlink_reset.rs` (`reset_running_minion`), `src/nvidia/kernel/ga10x_gsp.rs`
   (`reset_nvlink_unit`, stock divergence SD-5338).

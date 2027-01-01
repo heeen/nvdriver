@@ -43,8 +43,8 @@ pub enum Outcome {
     Off(Unit),
     /// MINION is not running, as after power-on; nothing was changed.
     NotRunning,
-    /// A link is up, so the unit is left alone: the reset would drop that link.
-    LinkActive(Unit),
+    /// Not reset, because that would take down a trained link. Nothing was changed.
+    LinkUp(Unit),
     /// Turned off and on again, and MINION stopped. Holds its status before.
     Reset { unit: Unit, before: u32 },
     /// Turned off and on again, but MINION is not confirmed as stopped. Holds what the status read gave, all ones if the
@@ -88,8 +88,8 @@ fn is_down(state: u8) -> bool {
     )
 }
 
-/// Turns the NVLink unit off and on again if MINION runs and no link is up (stock divergence SD-5338). An error means
-/// that nothing was changed.
+/// Stops a running MINION by switching the NVLink unit off and on (stock divergence SD-5338), unless a link is trained.
+/// On an error nothing was changed.
 pub fn reset_running_minion<R: RegisterIo>(
     io: &mut R,
     mut delay_us: impl FnMut(u32),
@@ -114,7 +114,7 @@ pub fn reset_running_minion<R: RegisterIo>(
     for link in (0..LINKS).filter(|link| resets & (LINK0_OUT_OF_RESET << link) != 0) {
         let state = read32_checked(io, dlpl_base(link) + DLPL_LINK_STATE)?;
         if !is_down(state as u8) {
-            return Ok(Outcome::LinkActive(unit));
+            return Ok(Outcome::LinkUp(unit));
         }
     }
     io.write32(PMC_ENABLE, enabled & !bit)?;
@@ -275,7 +275,7 @@ mod tests {
         (io.resets, io.links[0]) = (0x100, 3);
         assert_eq!(
             reset_running_minion(&mut io, |_| ()),
-            Ok(Outcome::LinkActive(UNIT))
+            Ok(Outcome::LinkUp(UNIT))
         );
         // (reset register, state of link 1)
         let run = |resets, state, failing_read| {
@@ -289,7 +289,7 @@ mod tests {
         const NONE: u32 = u32::MAX;
         // active, asleep, in recovery, in training
         for state in [3, 5, 8, 0xb] {
-            assert_eq!(run(0x200, state, NONE), Ok(Outcome::LinkActive(UNIT)));
+            assert_eq!(run(0x200, state, NONE), Ok(Outcome::LinkUp(UNIT)));
         }
         // out of reset without a readable state, and an unreadable reset register
         for (resets, state) in [
