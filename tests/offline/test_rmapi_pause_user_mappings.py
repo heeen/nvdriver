@@ -127,7 +127,7 @@ int main(void) {
     doorbell.pgoff = io.vm_pgoff = 1000; record.io_bytes = 0;
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS && inserted == 0); /* expired by a reset */
     nv_rs_rmapi_fail_user_mappings(0x100); nv_rs_rmapi_pause_user_mappings(0x100, false);
-    assert(zaps == 4 && zapped_len[3] == 0x1000); /* still taken away: an mmap() may have been missed before */
+    assert(zaps == 4 && zapped_len[3] == 0x1000); /* an expired record has no length, the file has */
     record.io_bytes = 0x3000; context.generation = 6;
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS); /* the GPU is gone */
     map.revoked = true; nv_rs_rmapi_io_paused[0] = true;
@@ -156,6 +156,17 @@ int main(void) {
     fail_address = 0x40213000; assert(nv_rs_rmapi_io_fault(&fault) == VM_FAULT_NOPAGE);
     fail_address = 0x40212000; assert(nv_rs_rmapi_io_fault(&fault) == VM_FAULT_OOM);
     fail_address = 0;
+    /* around a fault, across the border of two ranges, in a VMA that begins with the second page */
+    record = (struct nv_rs_file_map_record){true, 0x10000, 0x3000, &sc, 2};
+    struct vm_area_struct part = vma;
+    part.vm_start = 0x50001000; part.vm_end = 0x50003000; part.vm_pgoff = big.io_pgoff + 1;
+    struct vm_fault in_part = {&part, part.vm_pgoff + 1, 0x50002000};
+    insertions = 0;
+    assert(nv_rs_rmapi_io_fault(&in_part) == VM_FAULT_NOPAGE && insertions == 2 && inserted == 0x91);
+    part.vm_start = 0x50000000; part.vm_pgoff = big.io_pgoff; insertions = 0;
+    assert(nv_rs_rmapi_io_fault(&in_part) == VM_FAULT_NOPAGE && insertions == 3 && first_address == 0x50000000);
+    record = (struct nv_rs_file_map_record){true, 0x10000000, 0x500000, NULL, 2};
+
     /* A reset between mmap() and the moment when Linux links the VMA: no zap could find a page, and there is none. */
     insertions = 0; zaps = 0;
     nv_rs_rmapi_io_track(&big, &vma, &record);
