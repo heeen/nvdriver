@@ -159,6 +159,23 @@ fn post_gsp_timeouts<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     }
 }
 
+/// `NV2080_NOTIFIERS_GPU_RECOVERY_ACTION` (`cl2080_notification.h`).
+const NV2080_NOTIFIERS_GPU_RECOVERY_ACTION: u32 = 192;
+
+/// The event of `_gpuRefreshRecoveryActionInLock` when the action changed: `info16` is the new action. Its Xid 154 is
+/// queued for the caller's next print pass.
+fn post_recovery_action<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+    lost: bool,
+) {
+    if let Some(action) = g.refresh_recovery_action(lost) {
+        let (d, mut ring_full) = (Delivery::list(0, action as u16), false);
+        let _ = notify_subdevices(g, gpu, classes, NV2080_NOTIFIERS_GPU_RECOVERY_ACTION, &d, &mut ring_full, u64::MAX);
+    }
+}
+
 /// The CPU-RM half of `_kgspRpcRCTriggered` for each queued RC, oldest first ([`objs::rc_triggered`]): the channel's
 /// error notifier (615.71.09+), its clients (`krcErrorNotifyClients`), then the subdevices. Each record is completed
 /// in one go, as stock handles it when it arrives, and a stop is traced (the record names no channel nvidia_rs holds,
@@ -2792,6 +2809,10 @@ pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>
             classes.map_or(0, |c| notify_channel_error_events(g, gpu, c, client, channel))
         },
     );
+    if lost && let Some(c) = classes {
+        // `gpuSetDisconnectedProperties`
+        post_recovery_action(g, gpu, c, true);
+    }
     if told != 0 {
         crate::ga10x_gsp::note(
             g.pci,
@@ -15743,6 +15764,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
             let gpu = g.gpu_id;
             write_rc_notifiers(g, gpu, classes);
             post_gsp_timeouts(g, gpu, classes);
+            post_recovery_action(g, gpu, classes, false);
             g.log_gsp_xids(gpu);
         });
     }
@@ -20183,6 +20205,8 @@ mod tests {
     fn an_unanswered_request_tells_the_subdevices_of_its_gpu() {
         use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
         let asked = crate::ga10x_gsp::test_event_passes_asked;
+        // the third marks the GPU for reset
+        let _regs = RegsFixture::on();
         /// No profile and no action of the two GPUs outlives the test, also when an assertion fails.
         struct Tidy(u32, u32);
         impl Drop for Tidy {
@@ -20202,10 +20226,11 @@ mod tests {
         let all = std::vec![of(repeat), of(single), of(repeat), of(repeat)];
         let r615 = nv_rs_core::profile::PROFILES.iter().position(|p| p.version == "615.71.09");
         assert!(r615.is_some());
-        // per pass: the timeouts counted before it, the passes they ask for, what it posts
-        let one_by_one_580 = [(1, 1, &first), (1, 1, &again), (1, 1, &again), (1, 0, &none)];
-        let one_by_one_615 = [(1, 0, &none), (1, 0, &none), (1, 1, &first), (1, 0, &none)];
-        let batched_580 = [(3, 3, &all), (0, 0, &none)];
+        // per pass: the timeouts counted before it, the passes they ask for (the third one also for the recovery action),
+        // what it posts
+        let one_by_one_580 = [(1, 1, &first), (1, 1, &again), (1, 2, &again), (1, 0, &none)];
+        let one_by_one_615 = [(1, 0, &none), (1, 0, &none), (1, 2, &first), (1, 0, &none)];
+        let batched_580 = [(3, 4, &all), (0, 0, &none)];
         for (profile, passes) in [(None, &one_by_one_580[..]), (r615, &one_by_one_615[..]), (None, &batched_580[..])] {
             let _tidy = Tidy(gpu, other_gpu);
             let mut node = Node::new();
@@ -20255,25 +20280,25 @@ mod tests {
         let (gpu, user, display) = (0xd1d1, 0xc1d1_0001u32, 0xc1d1_0002u32);
         let (sub, file) = (0xceef_00d1u32, 0xbbbb_00d1u64);
         let mut node = Node::new();
-        // the program listens for the loss of its GPU on its subdevice
+        // the program listens for the loss of its GPU and for a new recovery action on its subdevice
         insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
         let mut esc = [0u8; 16];
         (wr(&mut esc, 0, user), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, 20));
         node.classes.events.alloc_os_event(file, &mut esc).unwrap();
-        let mut p = [0u8; 24];
-        for (at, v) in [(0, user), (4, sub), (8, CLASS_OS_EVENT), (12, NV2080_NOTIFIERS_GPU_UNAVAILABLE), (16, 20)] {
-            wr(&mut p, at, v);
+        for (handle, index) in [
+            (0x6001_00d1, NV2080_NOTIFIERS_GPU_UNAVAILABLE),
+            (0x6001_00d2, NV2080_NOTIFIERS_GPU_RECOVERY_ACTION),
+        ] {
+            let mut p = [0u8; 24];
+            for (at, v) in [(0, user), (4, sub), (8, CLASS_OS_EVENT), (12, index), (16, 20)] {
+                wr(&mut p, at, v);
+            }
+            let params = &mut p;
+            let class = CLASS_OS_EVENT;
+            let mut req = Request { client: user, handle, class, kernel: false, kernel_cb_ex: None, params };
+            assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, gpu))).0, 0);
+            assert_eq!(record_notify_action(gpu, user, sub, index, 2, true), 0);
         }
-        let mut req = Request {
-            client: user,
-            handle: 0x6001_00d1,
-            class: CLASS_OS_EVENT,
-            kernel: false,
-            kernel_cb_ex: None,
-            params: &mut p,
-        };
-        assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, gpu))).0, 0);
-        assert_eq!(record_notify_action(gpu, user, sub, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 2, true), 0);
         let _ = take_posted_event_data();
         crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -20311,7 +20336,10 @@ mod tests {
                 assert_eq!(got, [of(0x51), of(0x52)].concat());
                 assert_eq!(
                     take_posted_event_data(),
-                    [(file, 0x6001_00d1, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 79, 0)]
+                    [
+                        (file, 0x6001_00d1, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 79, 0),
+                        (file, 0x6001_00d2, NV2080_NOTIFIERS_GPU_RECOVERY_ACTION, 0, 1),
+                    ]
                 );
                 clear_nonstall_actions(|a| a.gpu == gpu);
                 g.mem.regs = crate::ga10x_gsp::Regs(core::ptr::null_mut());
@@ -35683,7 +35711,7 @@ mod tests {
         let owner = 0x7713u64;
         let client = 0xc1e0_0013u32;
         let subdev = 0x2080_0013u32;
-        let run = |flags: nv_rs_core::gpu::gsp_event::RecoveryFlags| {
+        let run = |action: u32| {
             let mut node = Node::new();
             let mut top = [0u8; 32];
             wr(&mut top, 0, client);
@@ -35693,7 +35721,7 @@ mod tests {
             wr(&mut top, 28, ST_BUSY_RETRY);
             let mut params = [0xa5u8; 4];
             let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-                gsp.recovery.flags = flags;
+                gsp.recovery.action = action;
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     assert!(add(Mirror {
                         gpu,
@@ -35728,12 +35756,8 @@ mod tests {
             });
             (res, rd(&top, 28), rd(&params, 0))
         };
-        assert_eq!(run(Default::default()), (Some(0), 0, 0));
-        let reboot = nv_rs_core::gpu::gsp_event::RecoveryFlags {
-            gpu_reboot: true,
-            ..Default::default()
-        };
-        assert_eq!(run(reboot), (Some(0), 0, 2));
+        assert_eq!(run(0), (Some(0), 0, 0));
+        assert_eq!(run(2), (Some(0), 0, 2));
     }
 
     #[test]

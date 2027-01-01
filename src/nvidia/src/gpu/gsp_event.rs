@@ -340,19 +340,24 @@ pub struct RecoveryFlags {
 }
 
 impl RecoveryFlags {
-    /// The `NV2080_CTRL_GPU_RECOVERY_ACTION` the kernel side's `_gpuRefreshRecoveryActionInLock` picks from these
-    /// flags (580.178.04 `gpu.c:6976-7050`, 620.85.02 `gpu.c:7501-7610`), which `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION`
+    /// The `NV2080_CTRL_GPU_RECOVERY_ACTION` the kernel side's `_gpuRefreshRecoveryActionInLock` picks (580.178.04
+    /// `gpu.c:6976-7050`, 620.85.02 `gpu.c:7501-7610`), which `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION`
     /// (`gpuGetRecoveryAction_IMPL`, 620.85.02 `gpu.c:7478-7490`) reports: SYSTEM_REBOOT (7), then OS_REBOOT /
     /// NODE_REBOOT (2, the same value) for a system reboot flag or 580's GPU reboot flag, then BUS_RESET (6), then
-    /// DRAIN_P2P (3), else NONE (0). The branches between BUS_RESET and DRAIN_P2P read state these flags do not
-    /// carry (stock divergence SD-195).
-    pub const fn action(self) -> u32 {
+    /// GPU_PF_FLR / GPU_RESET (1, the same value) for a GPU that is marked for reset or gone (`reset`), then
+    /// DRAIN_AND_RESET (4), then DRAIN_P2P (3), else NONE (0). RECOVER_IMEX_DOMAIN (5) is never picked (stock
+    /// divergence SD-195).
+    pub const fn action(self, reset: bool, drain_and_reset: bool) -> u32 {
         if self.system_reboot {
             7
         } else if self.os_reboot || self.gpu_reboot {
             2
         } else if self.bus_reset {
             6
+        } else if reset {
+            1
+        } else if drain_and_reset {
+            4
         } else if self.drain_p2p {
             3
         } else {

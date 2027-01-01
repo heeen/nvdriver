@@ -4502,6 +4502,8 @@ pub struct StaticInfo {
     /// `bIsMigSupported` of the static config: what `gpuValidateMIGSupport_KERNEL` (580.178.04 and 620.73.04 `gpu.c`)
     /// returns for a chip that has MIG ([`crate::gpu::chip_arch::BootId::may_have_mig`]).
     pub mig_supported: bool,
+    /// `bBusResetRequired` of the static config (615.71.09+, `gpuIsBusResetRequired_FWCLIENT`); false on 580.
+    pub bus_reset_required: bool,
 }
 
 /// `PDB_PROP_GPU_RTD3_GC6_SUPPORTED`, `_RTD3_GCOFF_SUPPORTED` and `_LEGACY_GCOFF_SUPPORTED`, as GSP-RM reports them
@@ -4600,6 +4602,7 @@ pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<
             gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
         },
         mig_supported: rd8(b, MIG_SUPPORTED)? != 0,
+        bus_reset_required: false,
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,

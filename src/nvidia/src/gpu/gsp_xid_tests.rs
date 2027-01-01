@@ -359,6 +359,31 @@ fn fast_path_rc_ends_the_wait_of_a_texted_log_for_its_rc() {
     }
 }
 
+/// The kernel side's own Xid 154 between an error log and its RC: the RC still adds no second line.
+#[test]
+fn a_recovery_action_report_does_not_split_a_log_from_its_rc() {
+    let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let mut text = [0u8; 96];
+    let n = recovery_action_text(&mut text, 0, 1, true);
+    assert_eq!(
+        &text[..n],
+        b"GPU recovery action changed from 0x0 (None) to 0x1 (PF FLR)"
+    );
+    let own = OsErrorLog {
+        xid: XID_RECOVERY_ACTION_CHANGED,
+        prev_xid: 0,
+        runlist: 0,
+        chid: u32::MAX,
+        text: &text[..n],
+    };
+    let mut q = XidQueue::new();
+    q.push_os_error_log(&OsErrorLog::parse(&log).unwrap());
+    assert_eq!(q.push_os_error_log(&own), LogPush::Queued);
+    assert!(!q.push_rc_triggered(&rc));
+    assert_eq!(lines(&mut q, None).len(), 2);
+}
+
 #[test]
 fn rc_first_pair_leaves_no_latch_for_the_next_rc() {
     let log = log_payload(31, 0, 8, STOCK_MMU_TEXT);
