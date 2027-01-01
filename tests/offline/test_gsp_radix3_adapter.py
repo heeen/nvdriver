@@ -205,6 +205,9 @@ static void save_area(size_t len) {
     for (size_t i = 0; i < r->num_data * (PAGE_SIZE / 4096); ++i)
         assert(nv_rs_gsp_radix3_page(r, i) == r->data_dmas[i*4096/PAGE_SIZE] + i*4096%PAGE_SIZE);
     assert(nv_rs_gsp_radix3_page(r, r->num_data * (PAGE_SIZE / 4096)) == 0);
+    /* index << 12 wraps to a small offset here: must still be out of range. */
+    assert(nv_rs_gsp_radix3_page(r, 1UL << 52) == 0);
+    assert(nv_rs_gsp_radix3_page(r, (1UL << 52) + 1) == 0);
     nv_rs_gsp_radix3_free(r);
     assert(leases == 0 && allocations == 0 && mappings == 0);
 }
