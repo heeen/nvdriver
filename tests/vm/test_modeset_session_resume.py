@@ -73,7 +73,7 @@ struct nv_rs_kms_head_state { u8 active; u32 dpy_id, flip_seq; int mode; int vbl
     bool hw_win_off, hw_win_off_unconfirmed, crc_stop_pending, vblank_irq_armed, lut_pending, ilut_custom, olut_custom, csc_custom;
     u8 lut_slot, lut_used, lut_next; u32 hw_sor; u32 hw_dpy_id, hw_audio_cleanup_mask, crc_notifier_ctxdma; u64 hw_cursor_handle_id;
     struct nv_rs_modeset_dma_buf crc_notifier_buf; };
-struct nv_rs_kms_device { struct list_head link; u32 refcount, gpu_id, h_client, num_heads; bool rm_open, removing;
+struct nv_rs_kms_device { struct list_head link; u32 refcount, gpu_id, h_client, num_heads; u64 dma_session_id; bool rm_open, removing;
     bool rm_client_ready, rm_disp_ready, hw_channels_ready, core_ch_ready, session_down, session_had_core, notify_ready, dp_manual_enabled;
     struct { u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class, sf_user_class, max_heads;
              u8 display_present; } caps;
