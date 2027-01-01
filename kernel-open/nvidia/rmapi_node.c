@@ -1026,8 +1026,6 @@ struct nv_rs_rmapi_file {
 #define NV_RS_LAPTOP_TGP_STATUS_PENDING 8
 #define NV_RS_LAPTOP_TGP_STATUS_RESTORE_PENDING 9
 struct nv_rs_rmapi_gpu_node {
-    struct miscdevice misc;
-    char name[32];
     char bdf[32];
     bool live;
     bool gsp_rm_gpu;
@@ -12434,16 +12432,6 @@ fail:
     return result;
 }
 
-static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
-{
-    struct nv_rs_rmapi_gpu_node *node;
-    if (imajor(inode) == NV_RS_COMPAT_MAJOR)
-        return nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
-    /* misc_open left the miscdevice in private_data. */
-    node = container_of(file->private_data, struct nv_rs_rmapi_gpu_node, misc);
-    return nv_rs_rmapi_gpu_open_index((int)(node - nv_rs_rmapi_gpu_nodes), inode, file);
-}
-
 static int nv_rs_rmapi_gpu_cdev_open(struct inode *inode, struct file *file)
 {
     if (!smp_load_acquire(&nv_rs_std_major_ready))
@@ -12607,7 +12595,7 @@ static int nv_rs_rmapi_match_gpu(const void *cookie, struct file *file, unsigned
     (void)fd;
     if (nv_rs_is_gpu_file(file)) {
         struct nv_rs_rmapi_file *context = file->private_data;
-        /* private_data still holds the miscdevice while the open is in progress. */
+        /* private_data is NULL while the open is in progress. */
         if (context && context->owner == (u64)(unsigned long)context &&
             !(access->seen & (1u << context->gpu))) {
             access->seen |= 1u << context->gpu;
@@ -16889,16 +16877,14 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
  * outside: events remain readable while it is closed. .mmap runs under mmap_lock, where nobody may sleep here. The
  * control node's .open sets up host memory only and stays outside too: misc_open() calls it with misc_mtx held, and a
  * sleeper there would block every open, registration and removal of a misc device. The per-GPU node's .open starts the
- * GPU and must enter. As a misc device it has the same problem, so it gets -EAGAIN instead of sleeping. Sleep closes the
- * gate with user tasks frozen; they run while it is closed only when a saved GPU did not come back at the resume
- * and is restarted (nv_rs_pm_restart_one() and nv_rs_pm_quiesce() in pci_driver.c). The open through the node's own major holds no such lock and waits. */
+ * GPU and must enter; it has major numbers of its own, so no lock of the kernel is held while it waits. */
 static int nv_rs_rmapi_gpu_open_file_entry(struct inode *inode, struct file *file)
 {
-    int result = nv_rs_gate_try_enter();
+    int result = nv_rs_gate_enter();
 
     if (result)
         return result;
-    result = nv_rs_rmapi_gpu_open_file(inode, file);
+    result = nv_rs_rmapi_gpu_open_index((int)iminor(inode), inode, file);
     nv_rs_gate_exit();
     return result;
 }
@@ -16952,6 +16938,32 @@ static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
     .fops = &nv_rs_rmapi_operations,
 };
+
+/* The per-GPU nodes /dev/nvidia-rs-rmapi-gpu<minor>. */
+static dev_t nv_rs_rmapi_own_gpu_devno;
+static struct cdev nv_rs_rmapi_own_gpu_cdev;
+
+static int nv_rs_rmapi_own_gpu_nodes_init(void)
+{
+    if (!nv_rs_devnode_class())
+        return -ENOMEM;
+    return nv_rs_chrdev_add(&nv_rs_rmapi_own_gpu_cdev, &nv_rs_rmapi_gpu_operations, &nv_rs_rmapi_own_gpu_devno,
+                            NV_RS_RMAPI_MAX_GPUS, NV_RS_RMAPI_MAX_GPUS, "nvidia-rs-gpu");
+}
+
+static void nv_rs_rmapi_own_gpu_nodes_exit(void)
+{
+    cdev_del(&nv_rs_rmapi_own_gpu_cdev);
+    unregister_chrdev_region(nv_rs_rmapi_own_gpu_devno, NV_RS_RMAPI_MAX_GPUS);
+}
+
+static void nv_rs_devnode_class_destroy(void)
+{
+    if (nv_rs_compat_class) {
+        class_destroy(nv_rs_compat_class);
+        nv_rs_compat_class = NULL;
+    }
+}
 
 /* NV_IS_CONSOLE_MAPPED (nv.h): a console at the start of the FB BAR (OS BAR 1) or at IMEM BAR (OS BAR 3) + 16 MiB. */
 static bool nv_rs_rmapi_console_mapped(struct pci_dev *pdev, u64 addr)
@@ -17031,6 +17043,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
 {
     struct nv_rs_rmapi_gpu gpu;
     struct nv_rs_rmapi_gpu_node *node;
+    struct device *chardev;
     u32 gpu_id;
     int minor, result;
     if (!nv_rs_rmapi_state)
@@ -17067,12 +17080,6 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         return minor;
     /* Registered outside the lock: an open may arrive at once and takes the lock. */
     node = &nv_rs_rmapi_gpu_nodes[minor];
-    memset(&node->misc, 0, sizeof(node->misc));
-    snprintf(node->name, sizeof(node->name), "nvidia-rs-rmapi-gpu%d", minor);
-    node->misc.minor = MISC_DYNAMIC_MINOR;
-    node->misc.name = node->name;
-    node->misc.fops = &nv_rs_rmapi_gpu_operations;
-    node->misc.mode = nv_rs_device_file_initial_mode();
     nv_rs_rmapi_lock_acquire();
     node->read32 = desc->read32;
     node->release = desc->release;
@@ -17154,7 +17161,9 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
          * GPU on a mixed host serializes with pool locks and trims auto retention. */
         nv_rs_wb_ho_note_gpu_change(added_gsp_gpu, 1);
     }
-    result = misc_register(&node->misc);
+    chardev = device_create(nv_rs_compat_class, desc->dev, nv_rs_rmapi_own_gpu_devno + (unsigned int)minor, NULL,
+                            "nvidia-rs-rmapi-gpu%d", minor);
+    result = IS_ERR(chardev) ? (int)PTR_ERR(chardev) : 0;
     if (result) {
         unsigned long flags;
         bool dropped_wb_ho = false;
@@ -17188,7 +17197,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         nv_rs_rmapi_reserved_minors |= 1u << (unsigned int)minor;
         nv_rs_rmapi_gpu_rollback_add_locked(&gpu, gpu_id, desc->owner);
         nv_rs_rmapi_node_unlock();
-        /* A compat open could already have reserved a start. Drain it before
+        /* An open by number could already have reserved a start. Drain it before
          * releasing the minor or returning from probe, so no start or concurrent
          * probe can overlap this slot. */
         nv_rs_rmapi_drain_starts(minor);
@@ -17631,7 +17640,7 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
 #endif
         if (nv_rs_compat_gpu_registered && nv_rs_compat_class)
             device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)minor));
-        misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
+        device_destroy(nv_rs_compat_class, nv_rs_rmapi_own_gpu_devno + (unsigned int)minor);
         nv_rs_rmapi_release_minor(minor);
     }
     if (release)
@@ -18936,9 +18945,16 @@ int nv_rs_rmapi_node_init(void)
     /* before the first node or procfs file that enters it exists; the UVM node registers later */
     result = nv_rs_gate_init();
     if (!result) {
-        result = misc_register(&nv_rs_rmapi_device);
-        if (result)
+        result = nv_rs_rmapi_own_gpu_nodes_init();
+        if (!result) {
+            result = misc_register(&nv_rs_rmapi_device);
+            if (result)
+                nv_rs_rmapi_own_gpu_nodes_exit();
+        }
+        if (result) {
+            nv_rs_devnode_class_destroy();
             nv_rs_gate_destroy();
+        }
     }
     if (result) {
         nv_rs_ho_pool_exit(&nv_rs_wb_ho_pool);
@@ -19117,7 +19133,7 @@ void nv_rs_rmapi_node_exit(void)
                 nv_rs_rmapi_gpu_nodes[gpu].generation++;
                 if (nv_rs_compat_gpu_registered && nv_rs_compat_class)
                     device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)gpu));
-                misc_deregister(&nv_rs_rmapi_gpu_nodes[gpu].misc);
+                device_destroy(nv_rs_compat_class, nv_rs_rmapi_own_gpu_devno + (unsigned int)gpu);
                 if (nv_rs_rmapi_gpu_nodes[gpu].release)
                     nv_rs_rmapi_gpu_nodes[gpu].release(nv_rs_rmapi_gpu_nodes[gpu].cookie);
                 nv_rs_rmapi_gpu_nodes[gpu].read32 = NULL;
@@ -19153,10 +19169,8 @@ void nv_rs_rmapi_node_exit(void)
         unregister_chrdev_region(MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR), 1);
         nv_rs_compat_ctl_registered = false;
     }
-    if (nv_rs_compat_class) {
-        class_destroy(nv_rs_compat_class);
-        nv_rs_compat_class = NULL;
-    }
+    nv_rs_rmapi_own_gpu_nodes_exit();
+    nv_rs_devnode_class_destroy();
     misc_deregister(&nv_rs_rmapi_device);
     nv_rs_gate_destroy(); /* no file, procfs entry or PCI device that uses it is left */
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
