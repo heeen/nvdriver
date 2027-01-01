@@ -1885,6 +1885,8 @@ typedef uint64_t u64;
 
 struct drm_device { int dummy; };
 struct drm_format_info { u32 format; };
+#define DRM_FORMAT_ABGR16161616F 0x48344241U
+#define DRM_FORMAT_XBGR16161616F 0x48344258U
 struct drm_framebuffer { const struct drm_format_info *format; u32 width, height, offsets[4]; };
 struct drm_plane_state { struct drm_framebuffer *fb; };
 struct scatterlist { u64 dma; };
@@ -2181,6 +2183,23 @@ int main(void) {
     st.needs_modeset = false;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
     assert(mock_validate_calls == 0U);
+
+    /* An FP16 framebuffer takes no input LUT; a gamma ramp is fine. */
+    {
+        struct drm_format_info fmt_fp16 = { .format = DRM_FORMAT_ABGR16161616F };
+        struct drm_framebuffer fb_fp16 = { .format = &fmt_fp16 };
+        struct drm_plane_state ps_fp16 = { .fb = &fb_fp16 };
+        struct drm_property_blob lut = { .entries = 1024 };
+
+        st.degamma_lut = &lut;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        mock_new_ps = &ps_fp16;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+        st.degamma_lut = NULL;
+        st.gamma_lut = &lut;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        st.gamma_lut = NULL;
+    }
 
     /* 8bpc -> 10bpc without needs_modeset keeps the programmed link depth (SD-1964c). */
     mock_new_ps = &ps10;
@@ -4888,6 +4907,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 }}
 
     static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
+    static bool nvdisp_fourcc_is_fp16(u32 f) {{ (void)f; return false; }}
     static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)put;
@@ -5032,8 +5052,8 @@ static void kms_push_head_olut(struct nv_rs_kms_device *d, u32 hbase, struct nv_
     (void)d; (void)hbase; hs->olut_dirty = false;
 }}
 /* As many methods as the driver sends at most: the reservation has to cover them. */
-static void kms_push_window_color(struct nv_rs_kms_device *d, u32 head, const struct nv_rs_kms_head_state *hs) {{
-    (void)hs;
+static void kms_push_window_color(struct nv_rs_kms_device *d, u32 head, const struct nv_rs_kms_head_state *hs, bool fp16) {{
+    (void)hs; (void)fp16;
     for (u32 i = 0; i < 16U; i++)
         nvdisp_pb_push1(&d->win_pb[head], &d->win_put[head], 0U, 0U);
 }}
@@ -8132,7 +8152,7 @@ static bool ca_multi, ca_rgb8;
 #define KMS_LUT_C37 0
 #define kms_lut_family(d) ((void)(d), 1)
 #define kms_windows_compose(d) ((void)(d), false)
-#define kms_push_window_color(d, head, hs) ((void)0)
+#define kms_push_window_color(d, head, hs, fp16) ((void)0)
 #define kms_push_head_olut(d, hbase, hs) ((void)0)
 #define kms_prepare_head_color(d, head, hs, c, interlock) ((void)(interlock), 0)
 {extract_function(source, "static void nvdisp_core_update(")}

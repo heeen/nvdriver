@@ -978,7 +978,7 @@ struct ca_boot_state { u32 sor, window, display, cursor; };
 #define KMS_LUT_C37 0
 #define kms_lut_family(d) ((void)(d), 1)
 #define kms_windows_compose(d) ((void)(d), false)
-#define kms_push_window_color(d, head, hs) ((void)0)
+#define kms_push_window_color(d, head, hs, fp16) ((void)0)
 #define kms_push_head_olut(d, hbase, hs) ((void)0)
 #define kms_prepare_head_color(d, head, hs, c, interlock) ((void)(interlock), 0)
 #define kms_publish_head_lut(hs) ((void)0)
