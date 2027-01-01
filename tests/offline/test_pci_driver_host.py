@@ -794,6 +794,8 @@ int nv_rs_pci_set_enabled(struct nv_rs_pci *pci, bool enable, bool failed) {
 /* turing_bar1.c: the option is off */
 int nv_rs_turing_bar1_straps(struct pci_dev *pdev) { (void)pdev; return 0; }
 int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev) { (void)pdev; return 0; }
+void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id) { (void)pdev; (void)gpu_id; }
+void nv_rs_gsp_log_unregister(struct pci_dev *pdev) { (void)pdev; }
 int nv_rs_hwmon_register(struct pci_dev *p) { (void)p; mock_hwmon_reg_calls++; return 0; }
 void nv_rs_hwmon_unregister(struct pci_dev *p) { (void)p; mock_hwmon_unreg_calls++; }
 
