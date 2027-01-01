@@ -16211,13 +16211,23 @@ static const struct vm_operations_struct nv_rs_rmapi_io_vm_operations = {
 };
 
 /* Lets a pause find the mapping. Its pages come with the faults. The page offsets are far above those of system memory
- * and dynamic BAR1. */
-static void nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_area_struct *vma,
-                                 const struct nv_rs_file_map_record *mapping)
+ * and dynamic BAR1. Fails when a reset expired the record after mmap() read it: nv_rs_rmapi_expire_video_mappings()
+ * marks only files that are in the list by then. */
+static int nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_area_struct *vma,
+                                const struct nv_rs_file_map_record *mapping)
 {
     static unsigned long next_pgoff = 1UL << 44;
+    struct nv_rs_file_map_record now;
+    bool found;
 
     mutex_lock(&nv_rs_rmapi_io_lock);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    found = nv_rs_file_map_get(context->owner, &now);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!found || !now.io_bytes) {
+        mutex_unlock(&nv_rs_rmapi_io_lock);
+        return -ERANGE; /* as for an mmap() after the reset */
+    }
     if (!context->io_pgoff) {
         context->io_pgoff = next_pgoff;
         context->io_bytes = mapping->io_bytes;
@@ -16235,6 +16245,7 @@ static void nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_are
     vma->vm_pgoff = context->io_pgoff;
     vma->vm_ops = &nv_rs_rmapi_io_vm_operations;
     mutex_unlock(&nv_rs_rmapi_io_lock);
+    return 0;
 }
 
 static int nv_rs_rmapi_minor_of(u32 gpu_id)
@@ -16443,7 +16454,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         sc = mapping.alloc_ptr;
         rc = sc && (!sc->count || sc->segs[sc->count - 1].end_off < size) ? -ERANGE : 0;
         if (!rc)
-            nv_rs_rmapi_io_track(context, vma, &mapping);
+            rc = nv_rs_rmapi_io_track(context, vma, &mapping);
         if (pci)
             nv_rs_pci_put(pci);
         if (pdev)

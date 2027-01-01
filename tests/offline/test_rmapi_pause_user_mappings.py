@@ -70,7 +70,7 @@ static u64 inserted, first_address, fail_address; static int insertions, zaps, r
 static const struct vm_operations_struct nv_rs_rmapi_io_vm_operations;
 static int arch_io_reserve_memtype_wc(u64 start, u64 size) { (void)start; (void)size; ++registered; return 0; }
 static void arch_io_free_memtype_wc(u64 start, u64 size) { (void)start; (void)size; --registered; }
-static loff_t zapped_at[4], zapped_len[4];
+static loff_t zapped_at[8], zapped_len[8];
 static bool nv_rs_file_map_get(u64 owner, struct nv_rs_file_map_record *out) { (void)owner; *out = record; return true; }
 static bool nv_rs_gpu_slot_is_live_gen(u32 gpu, u32 generation) { (void)gpu; return generation == 7; }
 static bool nv_rs_rmapi_dyn_bar1_faultable(int gpu, unsigned generation) { (void)gpu; return generation == 7; }
@@ -85,7 +85,7 @@ static vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *v, unsigned long a,
     return VM_FAULT_NOPAGE;
 }
 static void unmap_mapping_range(struct address_space *m, loff_t start, loff_t len, int even_cows)
-{ assert(m && len && even_cows); zapped_at[zaps] = start; zapped_len[zaps++] = len; }
+{ assert(m && len && even_cows && zaps < 8); zapped_at[zaps] = start; zapped_len[zaps++] = len; }
 static struct file *nv_rs_plat_io_try_get_file(struct file *f) { ++f->refs; return f; }
 static void fput(struct file *f) { --f->refs; }
 static int sleeps;
@@ -102,6 +102,7 @@ static void __free_page(struct page *page) { assert(page); ++frees; }
 #define jiffies 0UL
 #define time_after(a, b) ((a) > (b))
 #define EBUSY 16
+#define ERANGE 34
 static bool nv_rs_mutex_lock_until(int *l, unsigned long d) { (void)d; mutex_lock(l); return true; }
 static int nv_rs_rmapi_zap_file_bounded(struct file *f, loff_t s, loff_t l, unsigned long d)
 { (void)f; (void)s; (void)l; (void)d; return 0; }
@@ -219,7 +220,13 @@ int main(void) {
     big.file = &big_file; nv_rs_rmapi_io_files = &big; nv_rs_dyn_bar1_maps = NULL; nv_rs_rmapi_io_paused[0] = 0;
     record = (struct nv_rs_file_map_record){true, 0x10000000, 0x500000, NULL, 2};
     insertions = 0;
-    nv_rs_rmapi_io_track(&big, &vma, &record);
+    /* a reset expires the record after mmap() read it and before the file is in the list: mmap() fails */
+    struct nv_rs_file_map_record read_before = record;
+    record.io_bytes = 0;
+    assert(nv_rs_rmapi_io_track(&big, &vma, &read_before) == -ERANGE);
+    assert(!vma.vm_ops && !big.io_pgoff && !registered && !nv_rs_rmapi_io_lock);
+    record = read_before;
+    assert(nv_rs_rmapi_io_track(&big, &vma, &record) == 0);
     assert(insertions == 0 && vma.vm_ops && vma.vm_pgoff == big.io_pgoff && big.io_wc && registered == 1);
     nv_rs_rmapi_io_track(&big, &vma, &record); /* a second mmap() of the file */
     assert(registered == 1);
