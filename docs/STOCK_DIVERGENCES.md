@@ -3417,11 +3417,12 @@ Existing entries keep their original numbers.
   (`NV_RS_KMS_ALLOC_STATIC_BAR1`), and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when that allocation
   returns `-ENOMEM` (no static window, or it is full) or unscannable system memory. With window channel class `C57E`
   (Turing) video memory behind a dynamic BAR1 window (`bar1_cookie != 0`) comes before system memory, as in stock. A
-  suspend or runtime teardown revokes a dynamic window for good: every later draw of a console behind one fails, the
-  first with a kernel warning (`drm_WARN_ONCE`, which taints the kernel), and what the video memory holds after a
-  resume is not known. The window (about 33 MiB at 3840x2160) stays taken as long as the buffer exists, also under a
-  compositor; stock keeps its mapping as long. When no video memory with a window can be had, and for other in-kernel
-  clients, system memory is still the fallback.
+  suspend that takes the GPU down (not one with `s2idle_keep_gpu` that leaves it on) or a runtime teardown revokes a
+  dynamic window for good: every later draw of a console behind one fails, the first with a kernel warning
+  (`drm_WARN_ONCE`, which taints the kernel), and what the video memory holds after a resume is not known. The window
+  (about 33 MiB at 3840x2160) stays taken until then, or as long as the buffer exists, also under a compositor; stock
+  keeps its mapping as long. When no video memory with a window can be had, and for other in-kernel clients, system
+  memory is still the fallback.
   Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
   with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
   system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a

@@ -3237,9 +3237,10 @@ TEST_HARNESS_C = textwrap.dedent(
         put_page(uvmf.page);
 
         /* Trigger GPU removal while sys_obj & vid_obj are live: vid_obj freed now, sys_obj disowned */
+        int freed = M.free_mem_calls;
         M.captured_cbs->gpu_remove(0x202u);
         assert(M.disown_mem_calls == 1);
-        assert(M.free_mem_calls >= 2); /* vid_obj + fb_obj freed immediately on detach */
+        assert(M.free_mem_calls >= freed + 2); /* vid_obj + fb_obj freed immediately on detach */
 
         /* Subsequent BAR1 fault sees no kms_dev -> SIGBUS */
         assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
