@@ -16,6 +16,9 @@ not decompiled.
 | `0x49770fc` | "MINION runs" | low byte of the status at base + `0x6830` is 1, and bit 4 of the word at base + `0x6008` is clear. nvidia_rs resets whenever the low byte of the status is not 0 |
 | `0x4df9ba8` | NVLink properties | sets those flags for chip index 10 and up (GA100 and later), never for Turing |
 | `0x49945c8` | MINION boot | if MINION already runs, it only fills the image descriptor (`0x4993fc4`) and never fetches the image |
+| `0x4978000` | links out of reset | bits 8 and 9 of the word at base + `0x140`; `0x497806c` sets them, `0x497b540` clears them |
+| `0x4986590` | link state | low byte of the DLPL's first word, no check for an error word |
+| `0x4986c8c` | caller of both | reads the state only of links that are out of reset |
 | `0x4f5f620` | GSP-RM init | frees the record of the boot's firmware files at its end (`0x4f60494`); the fetch callback stays registered |
 | `0x4f47410` | fetch callback | checks offset and length against the freed record: status 0x5b, which the MINION boot turns into 0x75 |
 
@@ -32,10 +35,13 @@ That is the bit the device tables of the P100 and the RTX 2080 name for the IOCT
 - Real 30 s suspend to RAM, one per release, with an earlier test build that always reset the unit (same register writes
   and delays, no check of MINION's status): GSP-RM 620.73.04 and 620.85.02 come back. Without the reset 620.73.04 failed
   twice; with a function level reset of the GPU before the load it came back too. 620.85.02 was not tried without it.
+- The same with the reset only when MINION runs, still without the check for a link that is up: both releases come back,
+  also with a CUDA program that computes across the sleep. All these sleeps had the change that makes `sleep_save_vram`
+  work on Turing; the reset alone does not make a sleep work. The check itself was only loaded, with both releases.
 - GSP-RM 580.178.04 comes back without the reset.
 - The unit's own table (from `0xa00000`) names two links, with their DLPL at `0xa10000` and `0xa18000` (type 11), as on
-  GV100. Without a bridge their states read `0xbadf5602` and `0xbadf5601`, so the check for an active link must not take
-  the low byte of an error word.
+  GV100. Without a bridge their states read `0xbadf5602` and `0xbadf5601`. The unit's reset register (`0xa00140`) then
+  reads 0, with both 620 releases running: both links are held in reset (read-only probe).
 
 GSP-RM's two flags also mean that NVIDIA does not use this unit reset on Turing. We found no reason for it. The runs above
 show that it works on a TU104 without a bridge, not more.
