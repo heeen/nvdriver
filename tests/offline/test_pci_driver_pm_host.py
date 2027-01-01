@@ -654,6 +654,7 @@ struct mock_state {
     int pause_user_mappings_calls;
     bool user_mappings_paused;
     int expire_video_mappings_calls;
+    bool user_mappings_reset;
 
     /* RMAPI / modeset mocks */
     int modeset_suspend_calls;
@@ -1095,6 +1096,12 @@ void nv_rs_rmapi_expire_video_mappings(u32 gpu_id) {
     (void)gpu_id;
     assert(M.user_mappings_paused || M.fail_user_mappings_calls); /* or a page comes back in between */
     M.expire_video_mappings_calls++;
+}
+void nv_rs_rmapi_reset_user_mappings(u32 gpu_id, bool under_way) {
+    (void)gpu_id;
+    /* before the mappings go; over only when the GPU runs or was given up */
+    assert(under_way ? M.suspend_cleanup_calls == 0 : !M.user_mappings_paused || M.fail_user_mappings_calls);
+    M.user_mappings_reset = under_way;
 }
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause) {
     (void)gpu_id;
@@ -1612,6 +1619,7 @@ static void test_chip_reset(void)
     h->reset_prepare(&pdev);
     assert(M.gate_close_calls == 1 && M.gate_open_calls == 0);
     assert(M.pause_user_mappings_calls == 2 && M.user_mappings_paused && M.expire_video_mappings_calls == 1);
+    assert(M.user_mappings_reset);
     assert(M.runtime_stop_calls == 1 && M.suspend_cleanup_calls == 1);
     assert(M.is_suspended && !M.runtime_active);
     assert(pdev.current_state == PCI_D0 && M.restore_state_calls == 1);
@@ -1620,7 +1628,7 @@ static void test_chip_reset(void)
     h->reset_done(&pdev);
     assert(straps_calls == 1); /* in the resume */
     assert(M.runtime_start_calls == 1 && M.runtime_active && !M.is_suspended);
-    assert(!M.user_mappings_paused && M.fail_user_mappings_calls == 0);
+    assert(!M.user_mappings_paused && !M.user_mappings_reset && M.fail_user_mappings_calls == 0);
     assert(M.gate_open_calls == 1);
 
     assert(M.pm_rt_get_sync_calls == 1 && M.pm_rt_put_calls == 1 && !M.access_closed);
@@ -1654,6 +1662,7 @@ static void test_chip_reset(void)
         assert(M.runtime_start_calls == (failure == 3));
         assert(M.access_closed && M.fail_user_mappings_calls == 1 && M.expire_video_mappings_calls >= 1);
         assert(M.gate_open_calls == 1 && M.pm_rt_get_sync_calls == 1 && M.pm_rt_put_calls == 1);
+        assert(!M.user_mappings_reset);
 
         /* Waking it, as an unbind and the next reset do, touches nothing and leaves no error behind. */
         int restores = M.restore_state_calls, starts = M.runtime_start_calls;
@@ -1668,6 +1677,15 @@ static void test_chip_reset(void)
         assert(M.fail_user_mappings_calls == 1 && M.runtime_start_calls == (failure == 3));
         assert(M.pm_rt_get_sync_calls == 2 && M.pm_rt_put_calls == 2);
     }
+
+    /* Without a running GSP-RM nobody tells the programs: their mappings keep answering with SIGBUS. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    M.gsp_alive = false;
+    h->reset_prepare(&pdev);
+    assert(M.expire_video_mappings_calls == 1 && !M.user_mappings_reset);
+    h->reset_done(&pdev);
 
     /* A GPU saved for a sleep belongs to the sleep code, its closed gate too. */
     reset_mock();

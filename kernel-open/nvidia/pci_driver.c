@@ -2273,6 +2273,7 @@ static void nv_rs_reset_give_up(struct pci_dev *pdev, u32 gpu_id, const char *wh
     dev_err(&pdev->dev, "%s: it stays off until nvidia_rs is bound to it again\n", why);
     nv_rs_rmapi_fail_user_mappings(gpu_id); /* first: a waiting access may hold what the next call waits for */
     nv_rs_rmapi_expire_video_mappings(gpu_id);
+    nv_rs_rmapi_reset_user_mappings(gpu_id, false);
     (void)nv_rs_aer_error_detected(pdev, pci_channel_io_perm_failure);
 }
 
@@ -2304,6 +2305,8 @@ static void nv_rs_reset_prepare(struct pci_dev *pdev)
         return;
     }
     nv_rs_rmapi_pause_user_mappings(gpu_id, true);
+    if (nv_rs_ga10x_gsp_alive(gpu_id))
+        nv_rs_rmapi_reset_user_mappings(gpu_id, true);
     error = nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
     /* again: the end of a GSP-RM session can end the pause (Ga10xGpu::teardown) */
     nv_rs_rmapi_pause_user_mappings(gpu_id, true);
@@ -2337,6 +2340,7 @@ static void nv_rs_reset_done(struct pci_dev *pdev)
             dev_info(dev, "the GPU runs again after the reset\n");
         }
     }
+    nv_rs_rmapi_reset_user_mappings(gpu_id, false); /* whatever happened: nobody may wait for ever */
     nv_rs_gate_open(dev);
     pm_runtime_put_noidle(dev);
 }

@@ -6965,12 +6965,19 @@ Existing entries keep their original numbers.
   does not work until a new bind, at times a reboot.
 - **nvdriver:** before the reset it holds new calls back, waits up to 12 s for those inside, and takes the GPU down as for
   a system sleep without saved memory. Afterwards it starts the GPU again. GPU work and objects of the programs are
-  lost, as after such a sleep. Their mappings of video memory stay invalid, those of registers and doorbells come back.
+  lost, as after such a sleep. Their mappings of registers and doorbells come back. Those of video memory lead to one
+  zeroed page of system memory per mapping (`nv_rs_lost_memory_fault`), like Linux' `ttm_bo_vm_dummy_page()`: CUDA
+  writes its command queue there, and a SIGBUS would end the program before it reads the error of its channels. Nothing
+  changes where nobody tells the program: GPUs without GSP-RM, a sleep without saved memory, a PCI error, a GPU that
+  was given up. Its dynamic BAR1 mappings answer with SIGBUS there. A page that is in place stays, also when a later
+  reset fails.
   When a step fails the GPU stays off until nvidia_rs is bound to it again, as after a PCIe link that failed for good.
 - **Why:** a hung or misbehaving GPU can be reset without ending every program's process or unloading the driver.
 - **Stock's likely reason:** guess: it resets the GPU itself, from RM, and only when no client uses it
   (`nvidia-smi --gpu-reset`).
-- **Suspect it when:** programs get errors from every call after a line "resetting the GPU" in the log, or a GPU is gone
+- **Suspect it when:** programs get errors from every call after a line "resetting the GPU" in the log, or read zeros or
+  wrong data from mapped video memory after it, or wait for ever: an error notifier that the program keeps in video
+  memory is lost with it, and only a wake-up of its listeners tells it. Or a GPU is gone
   after one that ends in "stays off until nvidia_rs is bound to it again". Limits: a call that takes more than 12 s, or
   a wake-up that fails, costs the GPU until the next bind, also if it was healthy. A worker thread of the driver that
   never ends blocks the reset, as it blocks a system sleep. A GPU whose GSP-RM hangs stays off. With a display in use
@@ -6983,5 +6990,8 @@ Existing entries keep their original numbers.
   suspect it when a program is slow only on its first pass over mapped video memory.
 - **Code:** `nv_rs_reset_prepare`, `nv_rs_reset_done`, `nv_rs_reset_give_up` and, for a GPU that was given up,
   `nv_rs_pmops_runtime_resume` in `kernel-open/nvidia/pci_driver.c`,
-  `nv_rs_rmapi_expire_video_mappings` and `nv_rs_rmapi_io_fault` in `rmapi_node.c`.
-- **Status:** open. Host tests only, not yet run on a GPU.
+  `nv_rs_rmapi_expire_video_mappings`, `nv_rs_rmapi_reset_user_mappings`, `nv_rs_lost_memory_fault`,
+  `nv_rs_dyn_bar1_fault` and `nv_rs_rmapi_io_fault` in `rmapi_node.c`.
+- **Status:** open. RTX 2080, firmware 620.85.02, 2027-01-01: three resets, one idle and two under CUDA programs; the GPU
+  came back each time and new programs ran. The running programs ended with SIGBUS; the page in place of lost memory is
+  the answer to that and has run in host tests only. 580.178.04 not yet run.
