@@ -297,6 +297,13 @@ static struct {
 	int idx;
 } g_pbdma_poll_active_gpus[MAX_BRIDGE_GPUS];
 
+/* A failed BAR0 read returns U32_MAX or a PRI error word 0xbadXXXXX, whose bits
+ * can look like pending interrupts. Neither is register data. */
+static bool bridge_reg_ok(u32 v)
+{
+	return v != U32_MAX && (v >> 20) != 0xbad;
+}
+
 static void bridge_pbdma_poll_fn(struct work_struct *w)
 {
 	int count = 0;
@@ -324,18 +331,18 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 
 		if (pbdma_id == U32_MAX)
 			continue;
-		if (pbdma_id) {
+		if (pbdma_id && bridge_reg_ok(pbdma_id)) {
 			for (i = 0; i < 16; i++) {
 				if (pbdma_id & (1u << i)) {
 					u32 pi0 = readl(b + 0x40108 + i * 0x2000);
-					if (pi0 == U32_MAX)
+					if (!bridge_reg_ok(pi0))
 						continue;
 					if (pi0 & 0x00800000u) {
 						/* Acknowledge PBDMA SW_METHOD (e.g. GP100_UVM_SW 0xc076
 						 * SET_OBJECT on subchannel 5) by clearing METHOD0.VALID
 						 * and W1Cing NV_PPBDMA_INTR_0_DEVICE (bit 23). */
 						u32 pm0 = readl(b + 0x400c0 + i * 0x2000);
-						if (pm0 != U32_MAX) {
+						if (bridge_reg_ok(pm0)) {
 							writel(pm0 & ~0x80000000u, b + 0x400c0 + i * 0x2000);
 							writel(0x00800000u, b + 0x40108 + i * 0x2000);
 						}
@@ -360,7 +367,7 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 				u32 fget = readl(b + 0x100e40);
 				u32 fput = readl(b + 0x100e44);
 				u32 pmc_mmu = readl(b + 0x100a20);
-				if (fget != U32_MAX && fput != U32_MAX && pmc_mmu != U32_MAX &&
+				if (bridge_reg_ok(fget) && bridge_reg_ok(fput) && bridge_reg_ok(pmc_mmu) &&
 				    (fget != fput || (pmc_mmu & 0x08000000u))) {
 					g_uvm_ops.isrTopHalf(&g_pbdma_poll_active_gpus[k].uuid);
 				}
