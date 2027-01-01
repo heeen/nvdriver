@@ -1936,6 +1936,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_io(
 pub unsafe extern "C" fn nv_rs_file_map_insert_io_scatter(
     owner: u64,
     scatter_ptr: *mut c_void,
+    io_phys: u64,
     io_bytes: u64,
     protection: u32,
     caching: u32,
@@ -1945,11 +1946,27 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_io_scatter(
             slots,
             owner,
             scatter_ptr as usize,
+            io_phys,
             io_bytes,
             protection,
             caching,
         )
     })
+}
+
+/// [`FileMappingLedger::expire_video`] for the GPU at `minor`.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_alloc_lock`, and the GPU at `minor` cannot be removed meanwhile.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_file_map_expire_video(minor: u32) {
+    // SAFETY: the GPU's slot changes only when it is added or removed, which the caller rules out.
+    let Some((bar1, size)) = (unsafe { &*ptr::addr_of!(GPU_SLOTS) }).bar1(minor as usize) else {
+        return;
+    };
+    // SAFETY: `nv_rs_rmapi_alloc_lock` serializes the records.
+    let slots = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
+    FileMappingLedger::expire_video(slots.as_mut_slice(), bar1, size);
 }
 
 #[unsafe(no_mangle)]

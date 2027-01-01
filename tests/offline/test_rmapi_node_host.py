@@ -1148,6 +1148,8 @@ MOCK_HEADERS: dict[str, str] = {
             u64 mock_io_map_owner;
             u64 mock_io_map_phys;
             u64 mock_io_map_bytes;
+            u32 mock_io_map_caching;
+            u64 wc_start, wc_size; /* the one range registered as write-combined */
 
             /* Pages */
             struct page pages[MOCK_MAX_PAGES];
@@ -1484,6 +1486,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/workqueue.h": '#include "mock_rmapi_state.h"\n',
     "asm/cpufeature.h": '#include "mock_rmapi_state.h"\n',
     "asm/memtype.h": '#include "mock_rmapi_state.h"\n',
+    "linux/sizes.h": "#define SZ_2M 0x00200000\n",
     "asm/processor.h": '#include "mock_rmapi_state.h"\n',
     "asm/set_memory.h": '#include "mock_rmapi_state.h"\n',
     "asm/tsc.h": '#include "mock_rmapi_state.h"\n',
@@ -1792,10 +1795,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int set_memory_wc(unsigned long a, int n) { (void)a; (void)n; return 0; }
     int set_memory_wb(unsigned long a, int n) { (void)a; (void)n; return 0; }
     int arch_io_reserve_memtype_wc(resource_size_t start, resource_size_t size) {
-        (void)start; (void)size; return 0;
+        assert(!M.wc_size);
+        M.wc_start = start;
+        M.wc_size = size;
+        return 0;
     }
     void arch_io_free_memtype_wc(resource_size_t start, resource_size_t size) {
-        (void)start; (void)size;
+        assert(M.wc_start == start && M.wc_size == size); /* as the kernel: only an exact range */
+        M.wc_size = 0;
     }
     void __iomem *ioremap(phys_addr_t phys, size_t size) {
         (void)phys;
@@ -2937,7 +2944,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)o; (void)a; (void)pi; (void)p; (void)c; (void)sz; return 0;
     }
     int nv_rs_file_map_insert_io(u64 o, u64 ip, u64 ib, u32 p, u32 c) { (void)o; (void)ip; (void)ib; (void)p; (void)c; return 0; }
-    int nv_rs_file_map_insert_io_scatter(u64 o, void *sp, u64 ib, u32 p, u32 c) { (void)o; (void)sp; (void)ib; (void)p; (void)c; return 0; }
+    int nv_rs_file_map_insert_io_scatter(u64 o, void *sp, u64 ip, u64 ib, u32 p, u32 c) { (void)o; (void)sp; (void)ip; (void)ib; (void)p; (void)c; return 0; }
+    void nv_rs_file_map_expire_video(u32 m) { (void)m; }
     struct mock_file_map_record {
         u64 owner;
         void *alloc_ptr;
@@ -2958,6 +2966,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
             rec->io_phys = M.mock_io_map_phys;
             rec->io_bytes = M.mock_io_map_bytes;
             rec->is_io = true;
+            rec->caching = M.mock_io_map_caching;
         }
         return true;
     }
@@ -3384,14 +3393,9 @@ TEST_HARNESS_C = textwrap.dedent(
         vma.vm_flags = VM_SHARED;
         vma.vm_file = &gpu_file;
         assert(gpu_fops->mmap(&gpu_file, &vma) == 0);
-        assert(M.remap_pfn_range_calls == 1);
-        assert(M.last_remap_vma == &vma);
-        assert(M.last_remap_addr == 0x70000000UL);
-        assert(M.last_remap_pfn == (0xd0001000ULL >> PAGE_SHIFT));
-        assert(M.last_remap_size == 2 * PAGE_SIZE);
-        assert(pgprot_val(M.last_remap_prot) ==
-               pgprot_val(pgprot_noncached(vm_get_page_prot(VM_SHARED))));
-        assert(pgprot_val(M.last_remap_prot) == pgprot_val(vma.vm_page_prot));
+        /* Linux links the VMA after mmap(); a pause before that finds no page of it, so there must be none */
+        assert(M.remap_pfn_range_calls == 0 && M.vmf_insert_pfn_calls == 0);
+        assert(pgprot_val(vma.vm_page_prot) == pgprot_val(pgprot_noncached(vm_get_page_prot(VM_SHARED))));
         assert(vma.vm_ops != NULL && vma.vm_ops->fault != NULL);
 
         struct vm_fault vmf;
@@ -3400,10 +3404,10 @@ TEST_HARNESS_C = textwrap.dedent(
         vmf.address = vma.vm_start;
         vmf.pgoff = vma.vm_pgoff;
 
-        /* Normal fault inserts the BAR0 page PFN */
+        /* A fault inserts the BAR0 pages around it */
         assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
-        assert(M.vmf_insert_pfn_calls == 1);
-        assert(M.last_vmf_pfn == (0xd0001000ULL >> PAGE_SHIFT));
+        assert(M.vmf_insert_pfn_calls == 2);
+        assert(M.last_vmf_pfn == (0xd0002000ULL >> PAGE_SHIFT));
 
         /* Pause revokes active mapping range and suppresses PFN insertion while returning NOPAGE */
         int unmaps_before = M.unmap_mapping_range_calls;
@@ -3414,17 +3418,17 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.last_unmap_len == (loff_t)(2 * PAGE_SIZE));
         assert(M.last_unmap_even_cows == 1);
         assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
-        assert(M.vmf_insert_pfn_calls == 1);
+        assert(M.vmf_insert_pfn_calls == 2);
 
         /* Resume allows faulting the IO page back in */
         nv_rs_rmapi_pause_user_mappings(gpu_id, false);
         assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
-        assert(M.vmf_insert_pfn_calls == 2);
+        assert(M.vmf_insert_pfn_calls == 4);
 
         /* Permanent fail causes subsequent faults to return VM_FAULT_SIGBUS */
         nv_rs_rmapi_fail_user_mappings(gpu_id);
         assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
-        assert(M.vmf_insert_pfn_calls == 2);
+        assert(M.vmf_insert_pfn_calls == 4);
 
         /* Drop revoked dmabuf pins forwards the GPU's exact pci_dev */
         M.dmabuf_drop_pins_calls = 0;
@@ -3437,6 +3441,22 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(gpu_fops->release(&gpu_ino, &gpu_file) == 0);
         assert(M.pci_power_holds == 0);
         assert(!M.mock_io_map_valid);
+
+        /* Video memory is registered as write-combined with its first mmap() and freed with the file, expired or not. */
+        struct file video_file = { .f_inode = &gpu_ino, .f_op = gpu_fops, .f_mapping = &gpu_mapping, .refs = 1 };
+        assert(gpu_fops->open(&gpu_ino, &video_file) == 0);
+        M.mock_io_map_valid = true;
+        M.mock_io_map_owner = (u64)(uintptr_t)video_file.private_data;
+        M.mock_io_map_bytes = 2 * PAGE_SIZE;
+        M.mock_io_map_caching = 2;
+        struct vm_area_struct video = {
+            .vm_start = 0x70000000UL, .vm_end = 0x70000000UL + PAGE_SIZE, .vm_flags = VM_SHARED, .vm_file = &video_file,
+        };
+        assert(gpu_fops->mmap(&video_file, &video) == 0);
+        assert(M.wc_start == 0xd0001000ULL && M.wc_size == 2 * PAGE_SIZE);
+        M.mock_io_map_bytes = 0;
+        assert(gpu_fops->release(&gpu_ino, &video_file) == 0);
+        assert(!M.wc_size);
 
         /* PCI DMA retire / unmap against real registered sysmem DMA mappings & UVM hooks */
         u64 alloc_tok = 0, dma_addr = 0;

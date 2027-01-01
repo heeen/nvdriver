@@ -354,6 +354,7 @@ struct pci_error_handlers {
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
     void (*reset_done)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
+    void (*reset_prepare)(struct pci_dev *dev);
 };
 struct pci_driver {
     const char *name;
@@ -552,6 +553,9 @@ struct mock_state {
     int pm_rt_forbid_calls;
     int pm_rt_put_autosuspend_calls;
     int pm_rt_get_sync_calls;
+    int pm_rt_get_sync_ret;
+    int pm_rt_put_calls;
+    bool access_closed;
     int pm_rt_disable_calls;
     int pm_rt_enable_calls;
     int pm_rt_set_suspended_calls;
@@ -647,6 +651,10 @@ struct mock_state {
     bool ga10x_asleep;
     bool ga10x_saved_image;
     int fail_user_mappings_calls;
+    int pause_user_mappings_calls;
+    bool user_mappings_paused;
+    int expire_video_mappings_calls;
+    bool user_mappings_reset;
 
     /* RMAPI / modeset mocks */
     int modeset_suspend_calls;
@@ -743,9 +751,9 @@ int pm_runtime_get_sync(struct device *dev)
 {
     assert(!mock_reading_status);
     M.pm_rt_get_sync_calls++;
-    return 0;
+    return M.pm_rt_get_sync_ret;
 }
-void pm_runtime_put_noidle(struct device *dev) { (void)dev; }
+void pm_runtime_put_noidle(struct device *dev) { (void)dev; M.pm_rt_put_calls++; }
 void pm_runtime_disable(struct device *dev) { (void)dev; M.pm_rt_disable_calls++; }
 void pm_runtime_enable(struct device *dev) { (void)dev; M.pm_rt_enable_calls++; }
 int pm_runtime_set_suspended(struct device *dev) { (void)dev; M.pm_rt_set_suspended_calls++; return 0; }
@@ -851,8 +859,9 @@ int pci_save_state(struct pci_dev *pdev) {
     pdev->state_saved = true; /* matches Linux setting before potential failure */
     return M.save_state_ret;
 }
+static bool restore_always; /* Linux 7.4 restores what was saved last, however old */
 void pci_restore_state(struct pci_dev *pdev) {
-    if (!pdev->state_saved)
+    if (!pdev->state_saved && !restore_always)
         return;
     M.restore_state_calls++;
     pdev->state_saved = false;
@@ -897,7 +906,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out) {
 bool nv_rs_pci_get(struct nv_rs_pci *pci) { pci->refcount++; return true; }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
-void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; M.access_closed = true; }
 void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
 bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
 bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
@@ -907,7 +916,7 @@ bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigne
     (void)pci; (void)revoke_dma; (void)deadline;
     return true;
 }
-bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { (void)pci; return false; }
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { (void)pci; return M.access_closed; }
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value) {
     assert(!mock_reading_status);
     (void)pci;
@@ -1083,6 +1092,22 @@ void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) {
     M.userd_ready_calls++;
 }
 void nv_rs_rmapi_fail_user_mappings(u32 gpu_id) { (void)gpu_id; M.fail_user_mappings_calls++; }
+void nv_rs_rmapi_expire_video_mappings(u32 gpu_id) {
+    (void)gpu_id;
+    assert(M.user_mappings_paused || M.fail_user_mappings_calls); /* or a page comes back in between */
+    M.expire_video_mappings_calls++;
+}
+void nv_rs_rmapi_reset_user_mappings(u32 gpu_id, bool under_way) {
+    (void)gpu_id;
+    /* before the mappings go; over only when the GPU runs or was given up */
+    assert(under_way ? M.suspend_cleanup_calls == 0 : !M.user_mappings_paused || M.fail_user_mappings_calls);
+    M.user_mappings_reset = under_way;
+}
+void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause) {
+    (void)gpu_id;
+    M.pause_user_mappings_calls++;
+    M.user_mappings_paused = pause;
+}
 void nv_rs_rmapi_engine_events_later(void) { M.engine_events_later_calls++; }
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci) { (void)pci; return false; }
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci) { (void)pci; }
@@ -1571,6 +1596,110 @@ static void test_system_suspend_resume_and_errors(void)
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
 }
 
+/* The PCI core calls reset_prepare, resets the chip and calls reset_done. */
+static void test_chip_reset(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    const struct pci_error_handlers *h = M.registered_drv->err_handler;
+
+    /* Without an owner there is nothing to stop or to start. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    h->reset_prepare(&pdev);
+    straps_calls = 0;
+    h->reset_done(&pdev);
+    assert(straps_calls == 1); /* but BAR1 gets its size back */
+    assert(M.gate_close_calls == 0 && M.gate_open_calls == 0 && M.pause_user_mappings_calls == 0);
+
+    /* Programs are held back and the GPU is down, in D0 with its configuration back, when the chip is reset. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    h->reset_prepare(&pdev);
+    assert(M.gate_close_calls == 1 && M.gate_open_calls == 0);
+    assert(M.pause_user_mappings_calls == 2 && M.user_mappings_paused && M.expire_video_mappings_calls == 1);
+    assert(M.user_mappings_reset);
+    assert(M.runtime_stop_calls == 1 && M.suspend_cleanup_calls == 1);
+    assert(M.is_suspended && !M.runtime_active);
+    assert(pdev.current_state == PCI_D0 && M.restore_state_calls == 1);
+    assert(M.runtime_start_calls == 0);
+    straps_calls = 0;
+    h->reset_done(&pdev);
+    assert(straps_calls == 1); /* in the resume */
+    assert(M.runtime_start_calls == 1 && M.runtime_active && !M.is_suspended);
+    assert(!M.user_mappings_paused && !M.user_mappings_reset && M.fail_user_mappings_calls == 0);
+    assert(M.gate_open_calls == 1);
+
+    assert(M.pm_rt_get_sync_calls == 1 && M.pm_rt_put_calls == 1 && !M.access_closed);
+
+    /* Failures end alike: access closed for good, no wait and no work that can block, the programs' accesses fail. */
+    for (int failure = 0; failure < 6; failure++) {
+        reset_mock();
+        init_test_pdev(&pdev, &bus);
+        pci_set_drvdata(&pdev, &M.owner_obj);
+        if (failure == 0)
+            M.gate_close_ret = -EBUSY; /* a call hangs in the driver, perhaps with its locks */
+        else if (failure == 1)
+            M.pm_rt_get_sync_ret = -EIO; /* does not wake up */
+        else if (failure == 2)
+            M.diag_trylock_ok = false; /* cannot be stopped */
+        restore_always = true;
+        h->reset_prepare(&pdev);
+        restore_always = false;
+        /* a GPU that was not stopped keeps its configuration */
+        assert(pdev.current_state == PCI_D0 && M.restore_state_calls == (failure >= 3));
+        assert(M.access_closed == (failure < 3) && M.fail_user_mappings_calls == (failure < 3));
+        if (failure < 2)
+            assert(M.runtime_stop_calls == 0 && M.suspend_cleanup_calls == 0 && M.teardown_skipped_calls == 0);
+        if (failure == 3)
+            M.runtime_start_ret = -EIO; /* does not start */
+        else if (failure == 4)
+            M.resume_begin_decision = 0; /* stays suspended for an outer sleep: no error, but off */
+        straps_fail = failure == 5 ? -EIO : 0; /* BAR1 does not get its size back */
+        h->reset_done(&pdev);
+        straps_fail = 0;
+        assert(M.runtime_start_calls == (failure == 3));
+        assert(M.access_closed && M.fail_user_mappings_calls == 1 && M.expire_video_mappings_calls >= 1);
+        assert(M.gate_open_calls == 1 && M.pm_rt_get_sync_calls == 1 && M.pm_rt_put_calls == 1);
+        assert(!M.user_mappings_reset);
+
+        /* Waking it, as an unbind and the next reset do, touches nothing and leaves no error behind. */
+        int restores = M.restore_state_calls, starts = M.runtime_start_calls;
+
+        straps_calls = 0;
+        assert(M.registered_drv->driver.pm->runtime_resume(&pdev.dev) == 0);
+        assert(straps_calls == 0 && M.restore_state_calls == restores && M.runtime_start_calls == starts);
+
+        /* a second reset finds it off and leaves it so */
+        h->reset_prepare(&pdev);
+        h->reset_done(&pdev);
+        assert(M.fail_user_mappings_calls == 1 && M.runtime_start_calls == (failure == 3));
+        assert(M.pm_rt_get_sync_calls == 2 && M.pm_rt_put_calls == 2);
+    }
+
+    /* Without a running GSP-RM nobody tells the programs: their mappings keep answering with SIGBUS. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    M.gsp_alive = false;
+    h->reset_prepare(&pdev);
+    assert(M.expire_video_mappings_calls == 1 && !M.user_mappings_reset);
+    h->reset_done(&pdev);
+
+    /* A GPU saved for a sleep belongs to the sleep code, its closed gate too. */
+    reset_mock();
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    M.ga10x_asleep = true;
+    h->reset_prepare(&pdev);
+    straps_calls = 0;
+    h->reset_done(&pdev);
+    assert(straps_calls == 1);
+    assert(M.gate_close_calls == 0 && M.gate_open_calls == 0 && M.suspend_cleanup_calls == 0);
+    assert(M.pm_rt_get_sync_calls == 0 && M.pm_rt_put_calls == 0);
+}
+
 static void test_s2idle_keep_gpu(void)
 {
     struct pci_dev pdev;
@@ -1921,6 +2050,7 @@ int main(void)
     test_rtd3_probe_and_remove();
     test_pmops_prepare();
     test_system_suspend_resume_and_errors();
+    test_chip_reset();
     test_s2idle_keep_gpu();
     test_sleep_save_vram_param();
     test_sleep_save_vram_modes();

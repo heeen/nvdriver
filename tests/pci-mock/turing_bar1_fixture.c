@@ -1,5 +1,5 @@
-/* turing_bar1.c and the slot_reset and reset_done hooks against an ordinary-RAM RTX 2080: 8 GiB VRAM, BAR1 assigned 8 GiB,
- * straps that read stock again after a reset. Built by tools/test_pci_bridge.sh. */
+/* turing_bar1.c, the slot_reset hook and nv_rs_reset_restore_bar1() against an ordinary-RAM RTX 2080: 8 GiB VRAM,
+ * BAR1 assigned 8 GiB, straps that read stock again after a reset. Built by tools/test_pci_bridge.sh. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -387,16 +387,16 @@ int main(void)
         CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes() && errors);
     }
 
-    /* reset_done: a good restore keeps the device enabled; repeated failures disable it exactly once. */
+    /* A reset without a resume: a good restore keeps the device enabled; repeated failures disable it exactly once. */
     after_reset();
     lease.enable_held = true;
-    nv_rs_reset_done(&gpu);
+    nv_rs_reset_restore_bar1(&gpu);
     CHECK(gpu.enables == 1 && (config[PCI_COMMAND / 4] & PCI_COMMAND_MASTER));
     gpu.enables++;
     for (int i = 0; i < 2; i++) {
         after_reset();
         write_error_at = CTRL;
-        nv_rs_reset_done(&gpu);
+        nv_rs_reset_restore_bar1(&gpu);
         CHECK(lease.recovery_failed && !lease.enable_held);
         CHECK(gpu.enables == 1 && !decodes() && !(config[PCI_COMMAND / 4] & PCI_COMMAND_MASTER));
     }
@@ -414,7 +414,7 @@ int main(void)
         CHECK(nv_rs_pci_transition(&gpu, true, false) == 0 && gpu.enables == 1); /* PM resume */
         after_reset();
         write_error_at = CTRL;
-        nv_rs_reset_done(&gpu);
+        nv_rs_reset_restore_bar1(&gpu);
         CHECK(gpu.enables == 0);
         CHECK(nv_rs_pci_transition(&gpu, true, false) == -EIO && gpu.enables == 0);
     }

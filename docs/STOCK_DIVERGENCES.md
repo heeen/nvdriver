@@ -6958,3 +6958,41 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_idle_*`, `kms_drm_*`),
   `kernel-open/nvidia/rmapi_node.c` (`nv_rs_modeset_power_users`), `kernel-open/nvidia/acpi_power_adapter.c`.
 - **Status:** open.
+
+### SD-9997: the driver survives a PCI function reset of a GPU in use
+- **Stock:** has no `reset_prepare` or `reset_done` callback: 580.178.04 (open source) has no `pci_error_handlers`,
+  620.85.02 has them without these two (`nv_pci_error_handlers`, `nv-pci.c:2617`). `echo 1 > /sys/bus/pci/devices/<bdf>/reset` resets the chip under the running driver, and the GPU
+  does not work until a new bind, at times a reboot.
+- **nvdriver:** before the reset it holds new calls back, waits up to 12 s for those inside, and takes the GPU down as for
+  a system sleep without saved memory. Afterwards it starts the GPU again. GPU work and objects of the programs are
+  lost, as after such a sleep. Their mappings of registers and doorbells come back. Those of video memory lead to one
+  zeroed page of system memory per mapping (`nv_rs_lost_memory_fault`), like Linux' `ttm_bo_vm_dummy_page()`: CUDA
+  writes its command queue there, and a SIGBUS would end the program before it reads the error of its channels. Nothing
+  changes where nobody tells the program: GPUs without GSP-RM, a sleep without saved memory, a PCI error, a GPU that
+  was given up. Its dynamic BAR1 mappings answer with SIGBUS there. A page that is in place stays, also when a later
+  reset fails.
+  When a step fails the GPU stays off until nvidia_rs is bound to it again, as after a PCIe link that failed for good.
+- **Why:** a hung or misbehaving GPU can be reset without ending every program's process or unloading the driver.
+- **Stock's likely reason:** guess: it resets the GPU itself, from RM, and only when no client uses it
+  (`nvidia-smi --gpu-reset`).
+- **Suspect it when:** programs get errors from every call after a line "resetting the GPU" in the log, or read zeros or
+  wrong data from mapped video memory after it, or wait for ever: an error notifier that the program keeps in video
+  memory is lost with it, and only a wake-up of its listeners tells it. Or a GPU is gone
+  after one that ends in "stays off until nvidia_rs is bound to it again". Limits: a call that takes more than 12 s, or
+  a wake-up that fails, costs the GPU until the next bind, also if it was healthy. A worker thread of the driver that
+  never ends blocks the reset, as it blocks a system sleep. A GPU whose GSP-RM hangs stays off. With a display in use
+  the reset can wait without a limit for a DRM commit whose fence belongs to a program that is held back: not tested.
+  A GA100 that stopped, but whose memory clock setting could not be put back, counts as stopped: the next boot of
+  GSP-RM tries again, checks the result and refuses the GPU if it fails (`boot` in `ga10x.rs`).
+- **Mappings of PCI BARs:** stock inserts all pages in `mmap()`, or after a pause at the first fault (620.85.02
+  `nv-mmap.c:298-330`, `529-560`). Here only faults insert pages, 2 MiB at a time, because Linux links the VMA after
+  `mmap()` and a reset in between would miss pages that are there already. The first access to each 2 MiB costs a fault;
+  suspect it when a program is slow only on its first pass over mapped video memory.
+- **Code:** `nv_rs_reset_prepare`, `nv_rs_reset_done`, `nv_rs_reset_give_up` and, for a GPU that was given up,
+  `nv_rs_pmops_runtime_resume` in `kernel-open/nvidia/pci_driver.c`,
+  `nv_rs_rmapi_expire_video_mappings`, `nv_rs_rmapi_reset_user_mappings`, `nv_rs_lost_memory_fault`,
+  `nv_rs_dyn_bar1_fault` and `nv_rs_rmapi_io_fault` in `rmapi_node.c`.
+- **Status:** open. Run on an RTX 2080 on 2027-01-01 with firmware 620.85.02 and 580.178.04, three resets each, one idle
+  and two under two CUDA programs: the GPU is back after 1.8 to 1.9 s, the running programs get CUDA error 719
+  (`CUDA_ERROR_LAUNCH_FAILED`), new ones run, no IOMMU fault. Not run: a display in use, a hung GPU, OpenGL and Vulkan
+  programs, other GPUs.
