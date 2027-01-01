@@ -6998,3 +6998,13 @@ Existing entries keep their original numbers.
   and two under two CUDA programs: the GPU is back after 1.8 to 1.9 s, the running programs get CUDA error 719
   (`CUDA_ERROR_LAUNCH_FAILED`), new ones run, no IOMMU fault. Not run: a display in use, a hung GPU, OpenGL and Vulkan
   programs, other GPUs.
+
+### SD-9996: the GSP sequencer does not use a PRI error word as a register value
+- **Stock:** `REG_MODIFY` writes back whatever it read, and `REG_POLL` compares whatever it read (580.178.04 `_nv041260rm`).
+- **nvdriver:** a read that gives a PRI error word (`0xbad.....`) ends a `REG_MODIFY` with an error and matches no
+  `REG_POLL`, which goes on until its time is over. All ones is a value, as an open privilege mask reads like that.
+- **Why:** the word is no register content; written back, it sets and clears bits at random.
+- **Stock's likely reason:** guess: it takes the reads of its own firmware's command list for granted.
+- **Suspect it when:** a GSP boot or resume fails after `sequencer: read failed, register not modified`.
+- **Code:** `src/nvidia/src/gpu/gsp_sequencer.rs` (`execute_command`), `src/nvidia/kernel/ga10x_gsp.rs` (`run_sequencer`).
+- **Status:** open.

@@ -26,6 +26,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
+        bar0_poll::is_pri_fault_word,
         chip_arch::{ArchFamily, BootId},
         ga10x_gsp::{classify_booter_unload, BooterUnloadOutcome},
         gsp_boot::{
@@ -1003,10 +1004,10 @@ pub(crate) fn verify_gsp_sec2_stopped(
     }
     let sec2_dma_idle = io
         .read32(FalconRegs::GA102_SEC2.reg_base + flcn_off::DMATRFCMD)
-        .is_ok_and(|v| v != u32::MAX && (v & flcn_off::DMATRFCMD_IDLE) != 0);
+        .is_ok_and(|v| !is_pri_fault_word(v) && (v & flcn_off::DMATRFCMD_IDLE) != 0);
     let gsp_dma_idle = io
         .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::DMATRFCMD)
-        .is_ok_and(|v| v != u32::MAX && (v & flcn_off::DMATRFCMD_IDLE) != 0);
+        .is_ok_and(|v| !is_pri_fault_word(v) && (v & flcn_off::DMATRFCMD_IDLE) != 0);
     sec2_dma_idle && gsp_dma_idle
 }
 
@@ -1704,7 +1705,7 @@ fn release_fwsec_dma_after_exec(
     .is_ok();
     let dma_idle = regs
         .read32(FalconRegs::GA102_GSP.reg_base + flcn_off::DMATRFCMD)
-        .is_ok_and(|v| v != u32::MAX && (v & flcn_off::DMATRFCMD_IDLE) != 0);
+        .is_ok_and(|v| !is_pri_fault_word(v) && (v & flcn_off::DMATRFCMD_IDLE) != 0);
     if reset_ok && dma_idle {
         fwsec_dma.release(dma);
         true

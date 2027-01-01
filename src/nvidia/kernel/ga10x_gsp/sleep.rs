@@ -231,7 +231,7 @@ impl Ga10xGsp {
 
     fn core_halted(&self) -> bool {
         let v = self.frd(GSP, RV + 0x388);
-        v != u32::MAX && v & 0x10 != 0
+        !is_pri_fault_word(v) && v & 0x10 != 0
     }
 
     /// After a resume that failed: whether the teardown has to ask GSP-RM to stop. Before FSP the teardown resets the
