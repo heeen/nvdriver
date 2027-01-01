@@ -995,8 +995,10 @@ struct nv_rs_rmapi_file {
     /* One reference per successful RM map, protected by the USERD lock. */
     u32 userd_map_refs;
     struct list_head userd_link;
-    /* A PCI BAR mapping of this file: the page offset of its VMAs, 0 before the first mmap (nv_rs_rmapi_io_lock). */
+    /* A PCI BAR mapping of this file: the page offset of its VMAs, 0 before the first mmap, and its length, which
+     * outlives an expiry of the record (nv_rs_rmapi_io_lock). */
     unsigned long io_pgoff;
+    u64 io_bytes;
     struct list_head io_link;
     /* Active dynamic BAR1 mapping attached to this GPU file (protected by nv_rs_dyn_bar1_lock). */
     struct nv_rs_dyn_bar1_map *dyn_bar1_map;
@@ -12445,7 +12447,7 @@ static int nv_rs_rmapi_gpu_cdev_open(struct inode *inode, struct file *file)
 static void nv_rs_rmapi_plat_io_release_file(struct file *file);
 
 /* The files with a PCI BAR mapping, and the GPUs whose user mappings wait (nv_rs_rmapi_pause_user_mappings).
- * Lock order: mmap_lock -> nv_rs_rmapi_io_lock -> (nv_rs_rmapi_alloc_lock | i_mmap_lock_write). */
+ * Lock order: mmap_lock -> nv_rs_rmapi_io_lock -> (nv_rs_rmapi_alloc_lock | i_mmap_rwsem). */
 static DEFINE_MUTEX(nv_rs_rmapi_io_lock);
 static LIST_HEAD(nv_rs_rmapi_io_files);
 static u8 nv_rs_rmapi_io_paused[NV_RS_RMAPI_MAX_GPUS];
@@ -16111,20 +16113,59 @@ static const struct vm_operations_struct nv_rs_rmapi_io_vm_operations = {
     .fault = nv_rs_rmapi_io_fault,
 };
 
-/* Lets a later pause find the VMA. The page offsets are far above those of system memory and dynamic BAR1. */
-static void nv_rs_rmapi_io_track(struct nv_rs_rmapi_file *context, struct vm_area_struct *vma, u64 io_bytes)
+/* Inserts the pages of a PCI BAR mapping and lets a later pause find the VMA. One critical section: a pause comes
+ * before it, and no page is inserted, or after it, and finds the file. The record is read again, because a whole GPU
+ * reset may have passed since the caller read it, and the reset expires mappings of video memory. Left open: Linux links
+ * the VMA right after mmap() returns here, and a zap in between misses it; so a reset pauses again after the GPU has
+ * stopped and after it has started. The page offsets are far above those of system memory and dynamic BAR1. */
+static int nv_rs_rmapi_io_insert(struct nv_rs_rmapi_file *context, struct vm_area_struct *vma, unsigned long size)
 {
     static unsigned long next_pgoff = 1UL << 44;
+    struct nv_rs_file_map_record mapping;
+    bool found;
+    int rc = 0;
 
     mutex_lock(&nv_rs_rmapi_io_lock);
-    if (!context->io_pgoff) {
-        context->io_pgoff = next_pgoff;
-        next_pgoff += io_bytes >> PAGE_SHIFT;
-        list_add_tail(&context->io_link, &nv_rs_rmapi_io_files);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    found = nv_rs_file_map_get(context->owner, &mapping);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!found || !mapping.is_io || size > mapping.io_bytes) {
+        rc = -ERANGE;
+    } else if (nv_rs_rmapi_io_paused[context->gpu]) {
+        /* the pages come with the faults after the pause */
+    } else if (mapping.alloc_ptr) {
+        const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
+        unsigned long cur_addr = vma->vm_start;
+        unsigned long rem = size;
+        u32 seg_i;
+
+        for (seg_i = 0; seg_i < sc->count && rem > 0; seg_i++) {
+            unsigned long take = (unsigned long)min_t(u64, rem, sc->segs[seg_i].io_bytes);
+            rc = remap_pfn_range(vma, cur_addr, sc->segs[seg_i].io_phys >> PAGE_SHIFT,
+                                 take, vma->vm_page_prot);
+            if (rc)
+                break;
+            cur_addr += take;
+            rem -= take;
+        }
+        if (!rc && rem != 0)
+            rc = -ERANGE;
+    } else {
+        rc = remap_pfn_range(vma, vma->vm_start, mapping.io_phys >> PAGE_SHIFT,
+                             size, vma->vm_page_prot);
     }
-    vma->vm_pgoff = context->io_pgoff;
-    vma->vm_ops = &nv_rs_rmapi_io_vm_operations;
+    if (!rc) {
+        if (!context->io_pgoff) {
+            context->io_pgoff = next_pgoff;
+            context->io_bytes = mapping.io_bytes;
+            next_pgoff += mapping.io_bytes >> PAGE_SHIFT;
+            list_add_tail(&context->io_link, &nv_rs_rmapi_io_files);
+        }
+        vma->vm_pgoff = context->io_pgoff;
+        vma->vm_ops = &nv_rs_rmapi_io_vm_operations;
+    }
     mutex_unlock(&nv_rs_rmapi_io_lock);
+    return rc;
 }
 
 static int nv_rs_rmapi_minor_of(u32 gpu_id)
@@ -16146,17 +16187,9 @@ static void nv_rs_rmapi_zap_io_locked(int minor)
     struct nv_rs_rmapi_file *context;
 
     list_for_each_entry(context, &nv_rs_rmapi_io_files, io_link) {
-        struct nv_rs_file_map_record mapping;
-        bool found;
-
-        if (context->gpu != minor)
-            continue;
-        mutex_lock(&nv_rs_rmapi_alloc_lock);
-        found = nv_rs_file_map_get(context->owner, &mapping);
-        mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (found && mapping.io_bytes) /* 0: expired; as a length it means up to the end of the file */
+        if (context->gpu == minor)
             unmap_mapping_range(context->file->f_mapping, (loff_t)context->io_pgoff << PAGE_SHIFT,
-                                mapping.io_bytes, 1);
+                                context->io_bytes, 1);
     }
 }
 
@@ -16190,7 +16223,7 @@ void nv_rs_rmapi_expire_video_mappings(u32 gpu_id)
 /* Takes the programs' mappings of a GPU's BARs away, or lets them fault back in, as stock's
  * nv_revoke_gpu_mappings_locked() and nv_set_safe_to_mmap_locked() do around a system sleep. Until then an access
  * waits: a doorbell rung while the channels are disabled would be lost, and its work never run. An mmap() that is under
- * way at the pause is not covered; a system sleep pauses again when the programs are frozen. */
+ * way at the pause may be missed (nv_rs_rmapi_io_insert()); a system sleep pauses again when the programs are frozen. */
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause)
 {
     struct nv_rs_dyn_bar1_map *map;
@@ -16310,31 +16343,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             put_device(plat_dev);
             return rc;
         }
-        if (READ_ONCE(nv_rs_rmapi_io_paused[context->gpu])) {
-            rc = 0; /* the pages come with the faults after the pause */
-        } else if (mapping.alloc_ptr) {
-            const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
-            unsigned long cur_addr = vma->vm_start;
-            unsigned long rem = size;
-            u32 seg_i;
-            rc = 0;
-            for (seg_i = 0; seg_i < sc->count && rem > 0; seg_i++) {
-                unsigned long take = (unsigned long)min_t(u64, rem, sc->segs[seg_i].io_bytes);
-                rc = remap_pfn_range(vma, cur_addr, sc->segs[seg_i].io_phys >> PAGE_SHIFT,
-                                     take, vma->vm_page_prot);
-                if (rc)
-                    break;
-                cur_addr += take;
-                rem -= take;
-            }
-            if (!rc && rem != 0)
-                rc = -ERANGE;
-        } else {
-            rc = remap_pfn_range(vma, vma->vm_start, mapping.io_phys >> PAGE_SHIFT,
-                                 size, vma->vm_page_prot);
-        }
-        if (!rc)
-            nv_rs_rmapi_io_track(context, vma, mapping.io_bytes);
+        rc = nv_rs_rmapi_io_insert(context, vma, size);
         if (pci)
             nv_rs_pci_put(pci);
         if (pdev)

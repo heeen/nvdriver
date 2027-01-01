@@ -1148,6 +1148,8 @@ MOCK_HEADERS: dict[str, str] = {
             u64 mock_io_map_owner;
             u64 mock_io_map_phys;
             u64 mock_io_map_bytes;
+            bool mock_io_map_expires_after_get;
+            struct vm_area_struct *untracked_vma;
 
             /* Pages */
             struct page pages[MOCK_MAX_PAGES];
@@ -1669,7 +1671,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (m->locked) return false;
         m->locked = 1; M.active_mutex_locks++; return true;
     }
-    void mutex_unlock(struct mutex *m) { assert(m->locked == 1); m->locked = 0; M.active_mutex_locks--; drain_pending_works(); }
+    void mutex_unlock(struct mutex *m) {
+        if (M.untracked_vma) { /* no pause between the insertion and the tracking */
+            assert(!strcmp(m->name, "nv_rs_rmapi_io_lock") && M.untracked_vma->vm_ops);
+            M.untracked_vma = NULL;
+        }
+        assert(m->locked == 1); m->locked = 0; M.active_mutex_locks--; drain_pending_works(); }
     bool mutex_is_locked(struct mutex *m) { return m->locked != 0; }
     void spin_lock(spinlock_t *l) { assert(l->locked == 0); l->locked = 1; M.active_spinlocks++; }
     void spin_unlock(spinlock_t *l) { assert(l->locked == 1); l->locked = 0; M.active_spinlocks--; drain_pending_works(); }
@@ -2261,6 +2268,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     int remap_pfn_range(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn,
                         unsigned long size, pgprot_t prot) {
+        assert(M.active_mutex_locks == 1); /* nv_rs_rmapi_io_lock, see mutex_unlock() */
+        M.untracked_vma = vma;
         M.remap_pfn_range_calls++;
         M.last_remap_vma = vma;
         M.last_remap_addr = addr;
@@ -2959,6 +2968,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
             rec->io_phys = M.mock_io_map_phys;
             rec->io_bytes = M.mock_io_map_bytes;
             rec->is_io = true;
+            if (M.mock_io_map_expires_after_get) { /* a whole GPU reset in another task, once */
+                M.mock_io_map_expires_after_get = false;
+                M.mock_io_map_bytes = 0;
+            }
         }
         return true;
     }
@@ -3394,6 +3407,21 @@ TEST_HARNESS_C = textwrap.dedent(
                pgprot_val(pgprot_noncached(vm_get_page_prot(VM_SHARED))));
         assert(pgprot_val(M.last_remap_prot) == pgprot_val(vma.vm_page_prot));
         assert(vma.vm_ops != NULL && vma.vm_ops->fault != NULL);
+
+        /* an mmap() that read the record before a GPU reset and goes on after it inserts nothing */
+        struct vm_area_struct late = vma;
+        late.vm_pgoff = 0;
+        late.vm_flags = VM_SHARED;
+        late.vm_ops = NULL;
+        M.mock_io_map_expires_after_get = true;
+        assert(gpu_fops->mmap(&gpu_file, &late) == -ERANGE);
+        assert(!M.mock_io_map_expires_after_get && M.remap_pfn_range_calls == 1 && late.vm_ops == NULL);
+        M.mock_io_map_bytes = 2 * PAGE_SIZE;
+        /* during a pause nothing is inserted either, but the fault handler takes over */
+        nv_rs_rmapi_pause_user_mappings(gpu_id, true);
+        assert(gpu_fops->mmap(&gpu_file, &late) == 0);
+        assert(M.remap_pfn_range_calls == 1 && late.vm_ops == vma.vm_ops && late.vm_pgoff == vma.vm_pgoff);
+        nv_rs_rmapi_pause_user_mappings(gpu_id, false);
 
         struct vm_fault vmf;
         memset(&vmf, 0, sizeof(vmf));

@@ -34,7 +34,7 @@ struct vm_fault { struct vm_area_struct *vma; unsigned long pgoff, address; };
 struct nv_rs_io_scatter { u32 count; struct { u64 io_phys, io_bytes, end_off; } segs[2]; };
 struct nv_rs_file_map_record { bool is_io; u64 io_phys, io_bytes; void *alloc_ptr; };
 struct nv_rs_rmapi_file { struct nv_rs_rmapi_file *next; u64 owner; int gpu; unsigned generation;
-    unsigned long io_pgoff; struct file *file; };
+    unsigned long io_pgoff; u64 io_bytes; struct file *file; };
 struct nv_rs_dyn_bar1_map { struct nv_rs_dyn_bar1_map *next; struct file *file; int minor; unsigned generation;
     unsigned long pgoff; u64 total_bytes; bool revoked; struct nv_rs_io_scatter *sc; };
 static int nv_rs_rmapi_io_lock, nv_rs_rmapi_alloc_lock, nv_rs_rmapi_gpu_dev_lock, nv_rs_dyn_bar1_lock,
@@ -64,7 +64,7 @@ MAIN = r"""
 int main(void) {
     struct address_space inode = {1};
     struct nv_rs_io_scatter sc = {2, {{0x10000, 0x1000, 0x1000}, {0x90000, 0x2000, 0x3000}}};
-    struct nv_rs_rmapi_file context = {NULL, 1, 0, 7, 1000, NULL}, other = {NULL, 2, 1, 7, 2000, NULL};
+    struct nv_rs_rmapi_file context = {NULL, 1, 0, 7, 1000, 0x1000, NULL}, other = {NULL, 2, 1, 7, 2000, 0x1000, NULL};
     struct file file = {&context, &inode, 0}, other_file = {&other, &inode, 0};
     struct nv_rs_dyn_bar1_map map = {NULL, &file, 0, 7, 5000, 0x3000, false, &sc};
     struct vm_area_struct io = {&file, NULL, 0}, dyn = {&file, &map, 0}, second = {&other_file, NULL, 0};
@@ -101,13 +101,13 @@ int main(void) {
     doorbell.pgoff = 1000; record.io_bytes = 0;
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS && inserted == 0); /* expired by a reset */
     nv_rs_rmapi_fail_user_mappings(0x100); nv_rs_rmapi_pause_user_mappings(0x100, false);
-    assert(zaps == 3); /* nothing left to take away */
+    assert(zaps == 4 && zapped_len[3] == 0x1000); /* still taken away: an mmap() may have been missed before */
     record.io_bytes = 0x3000; context.generation = 6;
     assert(nv_rs_rmapi_io_fault(&doorbell) == VM_FAULT_SIGBUS); /* the GPU is gone */
     map.revoked = true; nv_rs_rmapi_io_paused[0] = true;
     assert(nv_rs_dyn_bar1_fault(&memory) == VM_FAULT_SIGBUS && inserted == 0);
     nv_rs_rmapi_pause_user_mappings(0x999, true); /* no such GPU */
-    assert(zaps == 3 && sleeps == 2); /* only a pause makes an access sleep */
+    assert(zaps == 4 && sleeps == 2); /* only a pause makes an access sleep */
     return 0;
 }
 """
