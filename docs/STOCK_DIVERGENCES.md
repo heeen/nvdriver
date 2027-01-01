@@ -6992,6 +6992,7 @@ Existing entries keep their original numbers.
   `nv_rs_pmops_runtime_resume` in `kernel-open/nvidia/pci_driver.c`,
   `nv_rs_rmapi_expire_video_mappings`, `nv_rs_rmapi_reset_user_mappings`, `nv_rs_lost_memory_fault`,
   `nv_rs_dyn_bar1_fault` and `nv_rs_rmapi_io_fault` in `rmapi_node.c`.
-- **Status:** open. RTX 2080, firmware 620.85.02, 2027-01-01: three resets, one idle and two under CUDA programs; the GPU
-  came back each time and new programs ran. The running programs ended with SIGBUS; the page in place of lost memory is
-  the answer to that and has run in host tests only. 580.178.04 not yet run.
+- **Status:** open. Run on an RTX 2080 on 2027-01-01 with firmware 620.85.02 and 580.178.04, three resets each, one idle
+  and two under two CUDA programs: the GPU is back after 1.8 to 1.9 s, the running programs get CUDA error 719
+  (`CUDA_ERROR_LAUNCH_FAILED`), new ones run, no IOMMU fault. Not run: a display in use, a hung GPU, OpenGL and Vulkan
+  programs, other GPUs.
