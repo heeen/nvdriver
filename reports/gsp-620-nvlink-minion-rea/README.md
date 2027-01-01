@@ -28,6 +28,10 @@ The open 620.85.02 source agrees with the flags: `PDB_PROP_KNVLINK_LANE_SHUTDOWN
 580.178.04 [A]: `_nv043583rm` sets `0x0200_0000` in the PMC mask for NVLINK on GV100 (`src/nvidia/src/gpu/mc_reset.rs`).
 That is the bit the device tables of the P100 and the RTX 2080 name for the IOCTRL (type 0x12, base `0xa00000`).
 
+580.178.04 [A]: the link reset bits are the same. `_nv038059rm` is GSP-RM's `0x4978000` (word at base + `0x140`, shifted
+right by 8, masked with 3), `_nv038407rm` is `0x497806c` and sets the bit. The HAL init `_nv005898rm` (`0xc5d4dc`) gives
+both to the chips of mask `0x60`, TU102 and TU104 (named so in the open `g_kernel_nvlink_nvoc.c`).
+
 ## RTX 2080 (TU104, no NVLink bridge), replacement driver
 
 - Before the reset MINION's status (`0xa06830`) is 1, both right after stock 620.85.02 and right after nvidia_rs. After the

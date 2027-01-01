@@ -23,7 +23,7 @@ const IOCTRL: u32 = 0x12;
 /// Time the unit stays off, and time it gets afterwards. GSP-RM waits 8 us at both places in its own reset.
 const SETTLE_US: u32 = 20;
 /// The links of the unit on Turing, and the bit of the first one in the unit's reset register. It is set when the link is
-/// out of reset (GSP-RM 620.73.04 `0x4978000`).
+/// out of reset (580.178.04 `_nv038059rm`, GSP-RM 620.73.04 `0x4978000`).
 const LINKS: u8 = 2;
 const LINK0_OUT_OF_RESET: u32 = 1 << 8;
 
@@ -271,6 +271,12 @@ mod tests {
 
     #[test]
     fn a_unit_with_a_link_that_is_up_is_left_alone() {
+        let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
+        (io.resets, io.links[0]) = (0x100, 3);
+        assert_eq!(
+            reset_running_minion(&mut io, |_| ()),
+            Ok(Outcome::LinkActive(UNIT))
+        );
         // (reset register, state of link 1)
         let run = |resets, state, failing_read| {
             let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
