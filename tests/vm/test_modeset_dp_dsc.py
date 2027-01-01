@@ -2184,8 +2184,9 @@ int main(void) {
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
     assert(mock_validate_calls == 0U);
 
-    /* An FP16 framebuffer takes no input LUT; a gamma ramp is fine. */
+    /* From Turing on an FP16 framebuffer takes no input LUT; a gamma ramp is fine. */
     {
+        u32 win_class = mock_nv_dev.caps.window_channel_class;
         struct drm_format_info fmt_fp16 = { .format = DRM_FORMAT_ABGR16161616F };
         struct drm_framebuffer fb_fp16 = { .format = &fmt_fp16 };
         struct drm_plane_state ps_fp16 = { .fb = &fb_fp16 };
@@ -2194,11 +2195,15 @@ int main(void) {
         st.degamma_lut = &lut;
         assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
         mock_new_ps = &ps_fp16;
+        mock_nv_dev.caps.window_channel_class = 0xc57eU;
         assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+        mock_nv_dev.caps.window_channel_class = 0xc37eU; /* Volta takes one */
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
         st.degamma_lut = NULL;
         st.gamma_lut = &lut;
         assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
         st.gamma_lut = NULL;
+        mock_nv_dev.caps.window_channel_class = win_class;
     }
 
     /* 8bpc -> 10bpc without needs_modeset keeps the programmed link depth (SD-1964c). */

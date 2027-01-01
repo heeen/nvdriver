@@ -6310,8 +6310,9 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 			      nv_dev->caps.window_channel_class >= 0xc97eU)) &&
 			    !nv_rs_flip_fb_programmable(nv_dev, ps))
 				return -EINVAL;
-			/* stock ValidateLayerLutHwState: an FP16 surface takes no input LUT */
+			/* stock ValidateLayerLutHwState: from Turing on an FP16 surface takes no input LUT */
 			if (crtc_state->degamma_lut && ps && ps->fb &&
+			    nv_dev->caps.window_channel_class >= 0xc57eU &&
 			    (ps->fb->format->format == DRM_FORMAT_ABGR16161616F ||
 			     ps->fb->format->format == DRM_FORMAT_XBGR16161616F))
 				return -EINVAL;
