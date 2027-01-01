@@ -508,6 +508,22 @@ fn in_gpu_section<S: Services, T>(
     Ok(done)
 }
 
+/// Maps `descriptor` for `work` and unmaps it after an error too. The error of `work` comes first. `false`: no mapping.
+fn with_mapping<S: Services>(
+    io: &mut S,
+    descriptor: S::Descriptor,
+    work: impl FnOnce(&mut S) -> Result<(), NvStatus>,
+) -> Result<bool, Error> {
+    if !io.map(descriptor, 0)? {
+        return Ok(false);
+    }
+    let done = work(io);
+    let unmapped = io.unmap(descriptor, UNMAP_RELEASE);
+    done?;
+    unmapped?;
+    Ok(true)
+}
+
 /// The image writer _nv043215rm for the image `wpr_blob::compose_gv100`
 /// produced with `used`: per client the 24-byte header, the 240-byte LSB
 /// header, the lookup reads, the boot descriptor and the image, then the
@@ -752,18 +768,10 @@ fn gather<S: Services>(
             }
             let buffer = buffer.get_mut(..bytes as usize).ok_or(Error::Buffer)?;
             let mapped = in_gpu_section(io, |io| {
-                for (index, descriptor) in [primary, shadow].into_iter().enumerate() {
-                    if !io.map(descriptor, 0)? {
-                        return Ok(false);
-                    }
-                    if index == 0 {
-                        io.copy_from(descriptor, 0, buffer)?;
-                    } else {
-                        io.copy_to(descriptor, 0, buffer)?;
-                    }
-                    io.unmap(descriptor, UNMAP_RELEASE)?;
-                }
-                Ok(true)
+                Ok(
+                    with_mapping(io, primary, |io| io.copy_from(primary, 0, buffer))?
+                        && with_mapping(io, shadow, |io| io.copy_to(shadow, 0, buffer))?,
+                )
             })?;
             if !mapped {
                 return Ok(NO_MEMORY);
@@ -1239,12 +1247,7 @@ pub fn run_hs<S: Services>(
     };
     if status == NvStatus::OK {
         let mapped = in_gpu_section(io, |io| {
-            let mapped = io.map(image, 0)?;
-            if mapped {
-                io.copy_to(image, 0, source)?;
-                io.unmap(image, UNMAP_RELEASE)?;
-            }
-            Ok(mapped)
+            with_mapping(io, image, |io| io.copy_to(image, 0, source))
         })?;
         io.bus_flush()?;
         if !mapped {

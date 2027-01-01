@@ -346,6 +346,10 @@ impl Services for Model {
             bytes.len(),
             &sha256(bytes)[..16]
         ));
+        let status = self.failing("copy");
+        if status != 0 {
+            return Err(NvStatus(status));
+        }
         let start = offset as usize;
         self.allocations[descriptor].data[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
@@ -732,6 +736,18 @@ fn acr_dmem_uses_extended_boundary_and_checks_every_protected_word() {
             "r:871c0:0",
         ]
     );
+}
+
+#[test]
+fn a_failed_copy_is_unmapped_and_leaves_the_section() {
+    let mut model = model("fail=copy:1:1a", "", "", &[]);
+    let descriptor = model.add(4, Some(0x1000));
+    let done = in_gpu_section(&mut model, |io| {
+        with_mapping(io, descriptor, |io| io.copy_to(descriptor, 0, &[0; 4]))
+    });
+    assert_eq!(done, Err(Error::Provider(NvStatus(0x1a))));
+    let trace: Vec<_> = model.trace.iter().map(|entry| &entry[..2]).collect();
+    assert_eq!(trace, ["gs", "m:", "c:", "u:", "gs"]);
 }
 
 #[test]
