@@ -7050,8 +7050,8 @@ Existing entries keep their original numbers.
 - **Status:** open. Shown to work on a TU104 without an NVLink bridge: loads with this code, and suspends to RAM with
   builds from before the check for a link that is up. Those also had the change that makes `sleep_save_vram` work on
   Turing, which a sleep needs besides the reset. Not tested with a bridge, or with 615.71.09 and 621.73.03, which get
-  the reset too, or with a unit that stays off. That a link that is up is seen is only unit tested: with a bridge its
-  state could read as an error word at that time, which counts as no link.
+  the reset too, or with a unit that stays off. That a link that is up is seen is only unit tested. The check follows
+  GSP-RM 620.73.04 (`0x4986c8c`): only a link out of reset has a state; if that cannot be read, nothing is reset.
   Evidence: `reports/gsp-620-nvlink-minion-rea/`.
 
 ## NVDEC, SEC2, and Falcon

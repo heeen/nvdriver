@@ -11,7 +11,7 @@ use crate::gpu::intr_routing::for_each_ptop_chain;
 use crate::gpu::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE;
 use crate::gpu::mc_reset::PMC_ENABLE;
 use crate::gpu::nvlink_gv100::{
-    dlpl_base, DLPL_LINK_STATE, GV100_MAX_LINKS, IOCTRL_BASE, LINK_STATE_HWCFG, LINK_STATE_INIT,
+    dlpl_base, DLPL_LINK_STATE, IOCTRL_BASE, IOCTRL_RESET, LINK_STATE_HWCFG, LINK_STATE_INIT,
     LINK_STATE_SWCFG, MINION_STATUS,
 };
 use crate::gpu::registers::RegisterIo;
@@ -22,6 +22,10 @@ use nv_rs_abi::NvStatus;
 const IOCTRL: u32 = 0x12;
 /// Time the unit stays off, and time it gets afterwards. GSP-RM waits 8 us at both places in its own reset.
 const SETTLE_US: u32 = 20;
+/// The links of the unit on Turing, and the bit of the first one in the unit's reset register. It is set when the link is
+/// out of reset (GSP-RM 620.73.04 `0x4978000`).
+const LINKS: u8 = 2;
+const LINK0_OUT_OF_RESET: u32 = 1 << 8;
 
 /// Where the device table places the NVLink unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,14 +108,12 @@ pub fn reset_running_minion<R: RegisterIo>(
     if before & 0xff == 0 {
         return Ok(Outcome::NotRunning);
     }
-    for link in 0..GV100_MAX_LINKS as u8 {
-        let state = io.read32(dlpl_base(link) + DLPL_LINK_STATE)?;
-        if state == u32::MAX {
-            return Err(INVALID_STATE);
-        }
-        // A TU104 has the links of the GV100 addresses 0 and 1. Without a bridge their states read 0xbadf5602 and
-        // 0xbadf5601, and those of the links it does not have 0xbadf5040: an error word is no link.
-        if !is_pri_fault_word(state) && !is_down(state as u8) {
+    // As GSP-RM 620.73.04 at 0x4986c8c: only links out of reset have a state. Without a bridge a TU104 holds both in
+    // reset, and their registers read 0xbadf5602 and 0xbadf5601.
+    let resets = read32_checked(io, unit.base + (IOCTRL_RESET - IOCTRL_BASE))?;
+    for link in (0..LINKS).filter(|link| resets & (LINK0_OUT_OF_RESET << link) != 0) {
+        let state = read32_checked(io, dlpl_base(link) + DLPL_LINK_STATE)?;
+        if !is_down(state as u8) {
             return Ok(Outcome::LinkActive(unit));
         }
     }
@@ -164,8 +166,9 @@ mod tests {
         minion: u32,
         /// `NV_PMC_ENABLE` ignores the write that turns the unit on again.
         stuck_off: bool,
-        /// The DLPL states of the links.
-        links: [u32; GV100_MAX_LINKS],
+        /// The unit's reset register, and the DLPL states of the links.
+        resets: u32,
+        links: [u32; LINKS as usize],
         /// MINION's status after the reset.
         after: u32,
         /// This write (from 0) and the later ones fail.
@@ -190,10 +193,9 @@ mod tests {
                 PMC_ENABLE => self.enabled,
                 MINION_STATUS if self.enabled & BIT == 0 => 0xbadf_1100,
                 MINION_STATUS => self.minion,
-                _ => match (0..GV100_MAX_LINKS)
-                    .find(|&link| dlpl_base(link as u8) + DLPL_LINK_STATE == offset)
-                {
-                    Some(link) => self.links[link],
+                IOCTRL_RESET => self.resets,
+                _ => match (0..LINKS).find(|&link| dlpl_base(link) + DLPL_LINK_STATE == offset) {
+                    Some(link) => self.links[usize::from(link)],
                     None => self.table[((offset - NV_PTOP_DEVICE_INFO_BASE) / 4) as usize],
                 },
             })
@@ -223,14 +225,8 @@ mod tests {
             enabled,
             minion,
             // an RTX 2080 without a bridge
-            links: [
-                0xbadf_5602,
-                0xbadf_5601,
-                0xbadf_5040,
-                0xbadf_5040,
-                0xbadf_5040,
-                0xbadf_5040,
-            ],
+            resets: 0,
+            links: [0xbadf_5602, 0xbadf_5601],
             stuck_off: false,
             after: 0,
             failing_write: usize::MAX,
@@ -275,29 +271,46 @@ mod tests {
 
     #[test]
     fn a_unit_with_a_link_that_is_up_is_left_alone() {
-        // active, asleep, in recovery, in training; the last read gives nothing at all
-        for (state, outcome) in [
-            (0x3, Ok(Outcome::LinkActive(UNIT))),
-            (0x5, Ok(Outcome::LinkActive(UNIT))),
-            (0x8, Ok(Outcome::LinkActive(UNIT))),
-            (0xb, Ok(Outcome::LinkActive(UNIT))),
-            (u32::MAX, Err(INVALID_STATE)),
-        ] {
+        // (reset register, state of link 1)
+        let run = |resets, state, failing_read| {
             let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
-            io.links[1] = state;
-            assert_eq!(reset_running_minion(&mut io, |_| ()), outcome, "{state:#x}");
-            assert!(io.writes.is_empty(), "{state:#x}");
-        }
-        let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
-        io.failing_read = dlpl_base(1) + DLPL_LINK_STATE;
-        assert_eq!(reset_running_minion(&mut io, |_| ()), Err(INVALID_STATE));
-        assert!(io.writes.is_empty());
-        // down, in fault, and an error word that ends like ACTIVE
-        for state in [0, 1, 2, 4, 0xbadf_5603] {
-            let mut io = card(&IOCTRL_RECORD, 0x4200_1101, 1);
-            io.links[1] = state;
+            (io.resets, io.links[1], io.failing_read) = (resets, state, failing_read);
             let outcome = reset_running_minion(&mut io, |_| ());
-            assert!(matches!(outcome, Ok(Outcome::Reset { .. })), "{state:#x}");
+            let reset = matches!(outcome, Ok(Outcome::Reset { .. }));
+            assert_eq!(io.writes.is_empty(), !reset, "{resets:#x} {state:#x}");
+            outcome
+        };
+        const NONE: u32 = u32::MAX;
+        // active, asleep, in recovery, in training
+        for state in [3, 5, 8, 0xb] {
+            assert_eq!(run(0x200, state, NONE), Ok(Outcome::LinkActive(UNIT)));
+        }
+        // out of reset without a readable state, and an unreadable reset register
+        for (resets, state) in [
+            (0x200, 0xbadf_5602),
+            (0x200, NONE),
+            (0xbadf_1100, 0),
+            (NONE, 0),
+        ] {
+            assert_eq!(run(resets, state, NONE), Err(INVALID_STATE));
+        }
+        for register in [IOCTRL_RESET, dlpl_base(1) + DLPL_LINK_STATE] {
+            assert_eq!(run(0x200, 0, register), Err(INVALID_STATE));
+        }
+        // down or in fault; in reset, whatever the state reads
+        for (resets, state) in [
+            (0x200, 0),
+            (0x200, 1),
+            (0x200, 2),
+            (0x200, 4),
+            (0, 0xbadf_5603),
+            (0, NONE),
+        ] {
+            let outcome = run(resets, state, NONE);
+            assert!(
+                matches!(outcome, Ok(Outcome::Reset { .. })),
+                "{resets:#x} {state:#x}"
+            );
         }
     }
 
