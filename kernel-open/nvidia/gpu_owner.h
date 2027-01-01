@@ -57,6 +57,8 @@ int nv_rs_boot_input_sha256(const void *buffer, size_t bytes, u8 out[32]);
 /* Opt-in storm-guarded PGRAPH-only PCI IRQ arming (`live_pci_irq=1`). */
 bool nv_rs_live_pci_irq(void);
 bool nv_rs_uvm_pma_window_enabled(void);
+/* Opt-in GV100 clock gating: stock 580.178.04 OBJBUS Load clock-gating tables for the bus unit (#1803). */
+u32 nv_rs_gv100_cg(void);
 bool nv_rs_unlock_ada_tensor(void);
 bool nv_rs_gsp_sleep_selftest(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
@@ -104,6 +106,7 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
                                           bool force_rollback);
 void nv_rs_laptop_tgp_exit(void);
 u32 nv_rs_v100_hbm_ndiv(void);
+u32 nv_rs_v100_cilp(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
