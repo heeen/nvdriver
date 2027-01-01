@@ -102,11 +102,13 @@ void nv_rs_gsp_radix3_abandon_pci(void *handle)
 u64 nv_rs_gsp_radix3_page(const void *handle, size_t index)
 {
 	const struct nv_rs_gsp_radix3 *r = handle;
-	size_t offset = index << NV_GSP_PAGE_SHIFT;
+	/* Range-check by shifting right: index << NV_GSP_PAGE_SHIFT wraps for huge indices. */
+	size_t host_page = index >> (PAGE_SHIFT - NV_GSP_PAGE_SHIFT);
 
-	if (!r || (offset >> PAGE_SHIFT) >= r->num_data)
+	if (!r || host_page >= r->num_data)
 		return 0;
-	return (u64)r->data_dmas[offset >> PAGE_SHIFT] + (offset & (PAGE_SIZE - 1));
+	return (u64)r->data_dmas[host_page] +
+	       ((index << NV_GSP_PAGE_SHIFT) & (PAGE_SIZE - 1));
 }
 
 /* Without `fw_bytes` the pages are zeroed and the device may write them. */
