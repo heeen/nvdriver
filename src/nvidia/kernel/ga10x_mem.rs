@@ -2150,7 +2150,7 @@ impl Ga10xMem {
     /// (`nv_rs_pci_mmu_invalidate_lock`): CPU-RM serializes `kgmmuCommitTlbInvalidate` under its GPU lock, and
     /// nvidia_rs's HMM invalidation callback issues one without the RM API lock. The host lock is a mutex (not an
     /// IRQ-saving spinlock) so the up-to-200-ms busy poll does not keep local interrupts masked; every caller is in
-    /// process context.
+    /// process context. [`Self::stuck`] holds it for up to 4 s, and only when no invalidate ends any more.
     fn invalidate_locked<T>(&self, f: impl FnOnce() -> T) -> T {
         // SAFETY: `self.regs.0` is this GPU's PCI adapter (or null in a host fixture, where the stub takes nothing);
         // the lock sleeps if contended, which the callers' process context allows.
@@ -2192,19 +2192,29 @@ impl Ga10xMem {
     }
 
     /// `kgmmuCheckMemSubsysError_IMPL`: whether an invalidate that waits for the accesses in flight does not end within
-    /// stock's `GPU_TIMEOUT_DEFAULT` of graphics mode. A register that cannot be read says nothing about that. Stock's steps 1 and
-    /// 3 are this same command, and its step 2 is left out (stock divergence SD-40).
+    /// stock's `GPU_TIMEOUT_DEFAULT` of graphics mode. It is one command, sent once: one that ends late is not stuck. A
+    /// register that cannot be read says nothing about that. Stock's steps 1 and 3 are this same command, and its step 2
+    /// is left out (stock divergence SD-40).
     pub(crate) fn stuck(&self) -> bool {
         let end = crate::ga10x_gsp::now_ns() + 4_000_000_000;
-        while self.tlb_invalidate(0) == Err(ETIMEDOUT)
-            && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(self.regs.rd(fw::VF_MMU_INVALIDATE))
-        {
-            if crate::ga10x_gsp::now_ns() > end {
-                return true;
+        let wait = || {
+            let mut value = 0;
+            let over = crate::ga10x_gsp::poll_sleep_until(end, || {
+                value = self.regs.rd(fw::VF_MMU_INVALIDATE);
+                value >> 31 == 0 || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value)
+            });
+            if !over {
+                Err(ETIMEDOUT)
+            } else if value >> 31 != 0 {
+                Err(crate::ga10x_gsp::EIO)
+            } else {
+                Ok(())
             }
-            crate::ga10x_gsp::sleep_us(1_000);
-        }
-        false
+        };
+        let r = self.invalidate_locked(|| {
+            VfTlbInvalidate::AllPdbs(true).issue(wait, |reg, value| self.regs.wr(reg, value))
+        });
+        r == Err(ETIMEDOUT)
     }
 
     // ---- page-table entries ----
@@ -4859,6 +4869,28 @@ mod tests {
             // after a pure map: neither SYS_MEMBAR nor ACK_GLOBALLY
             mem.tlb_invalidate_with(pdb, InvalidateMembar::None).unwrap();
             assert_eq!(mem.regs.rd(fw::VF_MMU_INVALIDATE), command & 0x3f);
+        }
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
+    }
+
+    /// An invalidate that takes longer than an ordinary caller waits (200 ms) is waited for, not sent again.
+    #[test]
+    fn a_slow_invalidate_is_no_stuck_memory() {
+        unsafe extern "C" {
+            fn fixture_tlb_invalidate_slow(reads: u32) -> u32;
+        }
+        // SAFETY: an all-zero Ga10xMem is valid.
+        let mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        // a read every 20 us: 1 s, and longer than the 4 s of the check
+        for (reads, stuck) in [(50_000, false), (1_000_000, true)] {
+            // SAFETY: fixture switches; the kernel-unit tests run on one thread.
+            unsafe { (fixture_gsp_regs(true), fixture_tlb_invalidate_slow(reads)) };
+            let start = crate::ga10x_gsp::now_ns();
+            assert_eq!(mem.stuck(), stuck);
+            assert!(crate::ga10x_gsp::now_ns() - start > 200_000_000);
+            // SAFETY: as above.
+            assert_eq!(unsafe { fixture_tlb_invalidate_slow(0) }, 1);
         }
         // SAFETY: as above.
         unsafe { fixture_gsp_regs(false) };

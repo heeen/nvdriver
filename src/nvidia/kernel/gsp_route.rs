@@ -20320,7 +20320,6 @@ mod tests {
                 gsp.rpc_timed_out();
                 // SAFETY: as above.
                 unsafe { fixture_tlb_invalidate_stuck(stuck) };
-                let _clock = crate::ga10x_gsp::TestClockGuard::set(1);
                 crate::ga10x_gsp::Regs(core::ptr::null_mut()).wr(fw::VF_MMU_INVALIDATE, register);
                 // 580 reports each timeout (119)
                 let first = if gives_up { Some(175) } else { profile.is_none().then_some(119) };
