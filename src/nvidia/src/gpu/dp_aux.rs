@@ -4,6 +4,7 @@
 //! transactions (`NV_PMGR_DP_AUXCTL`/`AUXSTAT`/`AUXDATA`), DPCD capability parsing,
 //! and DisplayPort Clock Recovery (CR) + Channel Equalization (EQ) link training.
 
+use crate::gpu::bar0_poll::read32_checked;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -45,8 +46,9 @@ impl DpcdCaps {
 
 fn dp_aux_wait_complete(io: &mut impl RegisterIo, base: u32) -> Result<(), NvStatus> {
     for _ in 0..256 {
-        if (io.read32(base + DP_AUX_CTRL)? & DP_AUX_CTRL_TRANSACTREQ) == 0 {
-            let stat = io.read32(base + DP_AUX_STAT)?;
+        // A PRI error or all-ones read (GPU gone) must fail, not read as an ACK.
+        if (read32_checked(io, base + DP_AUX_CTRL)? & DP_AUX_CTRL_TRANSACTREQ) == 0 {
+            let stat = read32_checked(io, base + DP_AUX_STAT)?;
             if (stat & DP_AUX_STAT_TIMEOUT) != 0 {
                 return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
             }
@@ -81,6 +83,8 @@ pub fn dp_aux_read(
         crate::le::idx::put_u32(&mut b, 0, w);
         crate::le::idx::copy(chunk, &b);
     }
+    // Any word can be data, so the control register tells whether the GPU still answers.
+    read32_checked(io, base + DP_AUX_CTRL)?;
     Ok(out.len())
 }
 
@@ -167,6 +171,47 @@ mod tests {
     }
 
     #[test]
+    fn dp_aux_fails_closed_on_all_ones_control_read() {
+        // GPU gone from the bus: every read is all ones, including AUX_CTRL.
+        struct GoneRegs;
+        impl RegisterIo for GoneRegs {
+            fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
+                Ok(u32::MAX)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        let mut raw = [0u8; 4];
+        assert_eq!(
+            dp_aux_read(&mut GoneRegs, 0, 0x00000, &mut raw),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+    }
+
+    #[test]
+    fn dp_aux_read_fails_when_the_gpu_goes_away_before_the_data() {
+        struct GoneAfterAck(bool);
+        impl RegisterIo for GoneAfterAck {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0 |= offset == NV_PMGR_DP_AUX_BASE + DP_AUX_DATA_IN_0;
+                Ok(match offset {
+                    _ if self.0 => u32::MAX,
+                    x if x == NV_PMGR_DP_AUX_BASE + DP_AUX_STAT => DP_AUX_STAT_REPLY_ACK,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            dp_aux_read(&mut GoneAfterAck(false), 0, 0x202, &mut [0u8; 4]),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+    }
+
+    #[test]
     fn dp_aux_ignores_stale_stat_until_transactreq_clears_and_supports_write() {
         struct SequencedDpAuxRegs {
             busy_polls_left: u32,
@@ -249,6 +294,14 @@ mod tests {
             regs.data_out[1],
             u32::from_le_bytes([0x05, 0x00, 0x00, 0x00])
         );
+
+        // A PRI error word in STAT (0xbadf1100 has reply bits 0) must not read as ACK.
+        regs.final_stat = 0xbadf_1100;
+        assert_eq!(
+            dp_aux_write(&mut regs, 1, 0x00100, &payload),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        regs.final_stat = DP_AUX_STAT_REPLY_ACK;
 
         // NACK reply returns NV_ERR_INVALID_DATA (0x25); invalid args return 0x1f.
         regs.final_stat = 0x1;
