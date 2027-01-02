@@ -337,11 +337,22 @@ impl Ga10xGsp {
     fn resume_done_gmc(&mut self, end: u64) -> Result<bool, i32> {
         let mut out = DrainOut::default();
         self.drain_gmc(u32::MAX, 0, end, &mut out)?;
+        self.check_crash();
         if self.rpc_refused() {
             return Err(ENODEV);
         }
         // taken, as stock resets `bResumeDoneEventReceived` here for the next resume
         Ok(out.empty && core::mem::take(&mut self.resume_done))
+    }
+
+    /// Before GSP-RM is started again: a closed crash reader looks for a new ring. The wayfinder that closed it goes, or
+    /// the reader would meet it again. An open reader goes on with its ring, as stock's, which lives as long as
+    /// `KernelGsp`.
+    fn reopen_crash_reader(&mut self) {
+        if matches!(self.crash, crashcat::Reader::Closed) {
+            self.fwr(GSP, crashcat::WAYFINDER, 0);
+            self.crash = crashcat::Reader::Waiting;
+        }
     }
 
     /// Boots GSP-RM from the save area. It restores its queues and objects itself: no init RPC is sent
@@ -353,6 +364,7 @@ impl Ga10xGsp {
         self.sleep_resume_args()?;
         // of a resume that failed after its event
         self.resume_done = false;
+        self.reopen_crash_reader();
         let booted = if self.sleeps_through_booter() {
             // no FWSEC-FRTS, no reset into RISC-V and no LibOS address: Booter restores WPR2 and starts the core. AD10x
             // runs the scrubber first when the GPU lost power (`KGSP_BOOT_MODE_SR_RESUME`)
@@ -487,6 +499,47 @@ mod tests {
             assert_eq!(gsp.wait_resume_done_gmc(), Err(ETIMEDOUT));
             gsp.fatal = true;
             assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV));
+        });
+    }
+
+    /// A crash ends the wait for a resume and the one for a suspend at once, not at their time limits.
+    #[test]
+    fn a_crash_ends_the_waits_of_a_615_sleep() {
+        let waits: [fn(&mut Ga10xGsp) -> bool; 2] =
+            [|gsp| gsp.wait_resume_done_gmc() == Err(ENODEV), |gsp| !gsp.suspend_gmc(0)];
+        for wait in waits {
+            with_test_gmc_pci(&[], |gsp| {
+                gsp.test_crash_ring();
+                gsp.test_put_crash(0, 0x4c49_424f_5333_2e31, 4); // "LIBOS3.1", all of GSP-RM
+                let start = now_ns();
+                assert!(wait(gsp));
+                assert!(gsp.given_up() && gsp.take_crashed());
+                assert!(now_ns() - start < 1_000_000_000);
+                gsp.crash_report.free(&mut gsp.dma);
+            });
+        }
+    }
+
+    /// What closed the crash reader before a sleep does not close it again after: the next report is found.
+    #[test]
+    fn a_closed_crash_reader_opens_again_after_a_sleep() {
+        use crashcat::Reader;
+        with_test_gmc_pci(&[], |gsp| {
+            // the wayfinder of a group of two registers, as it is left behind: group 0
+            gsp.fwr(GSP, crashcat::WAYFINDER, 0xdead | 1 << 16);
+            gsp.check_crash();
+            assert!(matches!(gsp.crash, Reader::Closed));
+            gsp.reopen_crash_reader();
+            gsp.check_crash();
+            assert!(matches!(gsp.crash, Reader::Waiting));
+            gsp.test_crash_ring();
+            gsp.check_crash();
+            gsp.reopen_crash_reader();
+            assert!(matches!(gsp.crash, Reader::Open(_)), "an open one stays");
+            gsp.test_put_crash(0, 0x4c49_424f_5333_2e31, 4);
+            gsp.check_crash();
+            assert!(gsp.given_up());
+            gsp.crash_report.free(&mut gsp.dma);
         });
     }
 

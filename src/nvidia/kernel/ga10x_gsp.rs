@@ -31,7 +31,7 @@ use nv_rs_core::gpu::gsp_hs_falcon::flcn_off;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::timer::init as timer_init;
-use nv_rs_core::gpu::{gsp_gmc, gsp_xid, kchan, msgq_gmc};
+use nv_rs_core::gpu::{crashcat, gsp_gmc, gsp_xid, kchan, msgq_gmc};
 
 // `gsp_boot_dump=1` lines; a child module for the private state of `Ga10xGsp`
 #[path = "gsp_boot_dump.rs"]
@@ -1389,6 +1389,58 @@ fn retain_untaken<T: Copy>(
     *head = 0;
 }
 
+/// The GSP's registers and its memories for [`crashcat::Reader`] (`kcrashcatEngine*_TU102`).
+struct CrashIo<'a>(&'a mut Ga10xGsp);
+
+impl CrashIo<'_> {
+    /// Eight bytes through a port of a falcon memory; `control` has its auto-increment-on-read bit.
+    fn port(&self, control: u32, data: u32) -> u64 {
+        const AINCR: u32 = 1 << 25;
+        self.0.fwr(GSP, data - 4, control | AINCR);
+        let low = self.0.frd(GSP, data);
+        u64::from(self.0.frd(GSP, data)) << 32 | u64::from(low)
+    }
+}
+
+impl crashcat::Io for CrashIo<'_> {
+    fn rd(&mut self, reg: u32) -> u32 {
+        self.0.frd(GSP, reg)
+    }
+
+    fn wr(&mut self, reg: u32, value: u32) {
+        self.0.fwr(GSP, reg, value);
+    }
+
+    fn word(&mut self, aperture: u32, at: u64) -> Option<u64> {
+        let gsp = &mut *self.0;
+        match aperture {
+            // only the queue the WPR metadata gave to GSP-RM (`kcrashcatEngineRegisterCrashBuffer`)
+            crashcat::aperture::SYSMEM if gsp.crash_report.live => {
+                let off = at.checked_sub(gsp.crash_report.addr()).filter(|&o| o <= GSP_PAGE - 8)?;
+                let mut b = [0u8; 8];
+                gsp.crash_report.read(&mut gsp.dma, off, &mut b).ok()?;
+                Some(nv_rs_core::le::idx::u64(&b, 0))
+            }
+            // `kflcnMaskDmemAddr_TU102` / `_GA100`, DMEMC(0) and DMEMD(0)
+            crashcat::aperture::DMEM => {
+                let turing = gsp.boot_id.arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+                Some(self.port(at as u32 & if turing { 0xfffc } else { 0xff_fffc }, 0x1c4))
+            }
+            // `kgspReadEmem_TU102`, EMEMC and EMEMD of the chip's `ememPort`
+            crashcat::aperture::EMEM if at <= 0xfff8 => {
+                use nv_rs_core::gpu::chip_arch::ArchFamily::{Ada, Ampere, Turing};
+                let port = match gsp.boot_id.arch_family() {
+                    Some(Turing) => 0,
+                    Some(Ampere | Ada) => 2,
+                    _ => 6,
+                };
+                Some(self.port(at as u32, 0xac4 + 8 * port))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// `NV_PBUS_SW_SCRATCH(30)`, which keeps its value until the GPU is reset. `gpuWritePBusScratch_TU102` and, from GB10x
 /// on, `_GB100` (`NV_PBUS0_PRI_BASE` 0x1000 + `NV_PBUS_ZB_SW_SCRATCH(30)`) reach the same address.
 const PBUS_SW_SCRATCH30: u32 = 0x1400 + 30 * 4;
@@ -1621,6 +1673,10 @@ pub(crate) struct Ga10xGsp {
     /// gives the type: GPU_DRAIN_P2P, then GPU_REBOOT (580.178.04) / GPU_BUS_RESET (615.71.09+), SYS_REBOOT
     /// (580.178.04) / SYS_OS_REBOOT, SYS_SYSTEM_REBOOT (615.71.09+); and the number of REFRESH requests.
     pub recovery: RecoveryState,
+    /// The crash reports of GSP-RM's core ([`Self::check_crash`]).
+    crash: crashcat::Reader,
+    /// A crash took GSP-RM down and the channels are not told yet ([`Self::take_crashed`]).
+    crashed: bool,
     /// Events whose subsystem nvidia_rs does not construct, by `NV_VGPU_MSG_EVENT_*` - 0x1000: logged once each.
     absent_seen: u64,
     /// `RC_TRIGGERED` records whose channel's error notifier CPU-RM writes, oldest at `rc_notify_head` (the records
@@ -3529,6 +3585,7 @@ impl Ga10xGsp {
             if self.ada_tpc_ovr.is_active() {
                 self.step_ada_tpc_ovr();
             }
+            self.check_crash();
             // `_kgspRpcRecvPoll` looks whether GSP-RM can still answer before it looks at the timeout: such a wait ends
             // with ENODEV and counts no timeout, once the queue is read to its end without sleeping
             let refused = self.rpc_refused();
@@ -4248,10 +4305,87 @@ impl Ga10xGsp {
         }
     }
 
+    /// `kgspHealthCheck_TU102`: takes the crash reports of GSP-RM's core. Each gets its Xid 120. One that took GSP-RM
+    /// down ([`crashcat::Report::impacts_firmware`]) ends the RPCs, marks the GPU for reset and owes the channels
+    /// their error, all once.
+    fn check_crash(&mut self) {
+        if !self.pci.is_null() && !self.gpu_gone() {
+            self.take_crash_reports();
+        }
+    }
+
+    fn take_crash_reports(&mut self) {
+        // a page of the smallest packets holds fewer reports than this; registers that do not take the get pointer must
+        // not keep the caller here
+        for _ in 0..64 {
+            let mut reader = self.crash;
+            let found = reader.next(&mut CrashIo(self));
+            self.crash = reader;
+            let Some(found) = found else {
+                return;
+            };
+            self.crash_found(&found);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn crash_found(&mut self, found: &crashcat::Found) {
+        let r = match *found {
+            crashcat::Found::Report(r) => r,
+            crashcat::Found::Skipped(word) => {
+                self.error(b"GSP-RM crash queue skipped, no report at its front (word)\0", word, 0, 0, 0);
+                return;
+            }
+            crashcat::Found::NoRing(l0, l1) => {
+                self.error(b"GSP-RM crash queue cannot be read (wayfinders)\0", u64::from(l0), l1, 0, 0);
+                return;
+            }
+        };
+        if r.is_watchdog() {
+            self.note(b"GSP-RM task ran for too long (pc, source)\0", r.pc, r.source_id, 0, 0);
+            return;
+        }
+        let what = b"GSP-RM crash report (implementer, source, cause, data)\0";
+        self.error(what, r.implementer, r.source_id, r.source_cause, r.data);
+        let mut text = core::mem::MaybeUninit::<[u8; crashcat::TEXT_BYTES]>::uninit();
+        for i in 0..crashcat::TEXT_BYTES {
+            // volatile: no `memset` call
+            // SAFETY: `i` is inside the buffer, which this function owns.
+            unsafe { text.as_mut_ptr().cast::<u8>().add(i).write_volatile(0) };
+        }
+        // SAFETY: every byte was written above.
+        let text = unsafe { text.assume_init_mut() };
+        let len = r.text(text, gmc_active());
+        self.os_error_log(&gsp_xid::OsErrorLog {
+            xid: crashcat::XID_GSP_ERROR,
+            prev_xid: 0,
+            runlist: 0,
+            chid: u32::MAX,
+            text: &text[..len],
+        });
+        // stock's `bFirstFatal`: a GSP-RM that was given up before gets the Xid alone
+        if r.impacts_firmware() && !self.fatal {
+            self.error(b"GSP-RM crashed: no further RPC is sent, GPU marked for reset\0", 0, 0, 0, 0);
+            self.crashed = true;
+            self.fatal_for_reset();
+        }
+    }
+
+    /// `bFatalError`: no RPC any more until the GPU is reset.
+    pub(crate) fn given_up(&self) -> bool {
+        self.fatal
+    }
+
+    /// Whether a crash of GSP-RM owes the channels an error; true once per crash.
+    pub(crate) fn take_crashed(&mut self) -> bool {
+        core::mem::take(&mut self.crashed)
+    }
+
     /// Asks for an event pass while a timeout owes its event or the recovery action is to be recomputed: a GSP-RM that
-    /// stopped answering raises no interrupt.
+    /// stopped answering raises no interrupt. Or while the channels are to hear of a crash.
     pub(crate) fn ask_event_pass(&self) {
-        if self.timeout_events[0] != 0 || self.recovery.refresh {
+        if self.timeout_events[0] != 0 || self.recovery.refresh || self.crashed {
             // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
             // event work (`schedule_delayed_work`, rmapi_node.c); it takes no RM API mutex.
             unsafe { nv_rs_rmapi_engine_events_later() };
@@ -4376,6 +4510,7 @@ impl Ga10xGsp {
             if no_wait || now_ns() > end {
                 return false;
             }
+            self.check_crash();
             sleep_us(10);
         }
         true
@@ -4792,6 +4927,7 @@ impl Ga10xGsp {
             return 0;
         }
         self.drain_logs();
+        self.check_crash();
         if self.gmc {
             return self.drain_events_gmc();
         }
@@ -5277,6 +5413,7 @@ impl Ga10xGsp {
         if let Some(res) = self.take_owed_done(ticket, consume) {
             return (Some(res), OwedStop::Other);
         }
+        self.check_crash();
         let mut stop = OwedStop::Other;
         let mut refused = !self.running;
         let mut batches = 0usize;
@@ -5510,6 +5647,7 @@ impl Ga10xGsp {
     /// `collect` the look is the collection's, under the lock for as long as it takes.
     fn park_read(&mut self, ticket: u32, collect: bool) -> (bool, ParkStop, bool) {
         let late = !self.parked.pending(ticket, now_ns());
+        self.check_crash();
         let ended = late || self.rpc_refused();
         for _ in 0..64 {
             if !self.parked.is_sent(ticket) {
@@ -8500,6 +8638,9 @@ impl Ga10xGsp {
     /// `ENODEV` ends the wait if GSP-RM cannot answer any more ([`Self::lost`]).
     fn poll_gmc(&mut self, expected: u32, seq: u32, end: u64) -> Result<bool, i32> {
         let got = self.drain_gmc(expected, seq, end, &mut DrainOut::default())?;
+        if !got {
+            self.check_crash();
+        }
         if !got && self.rpc_refused() {
             return Err(ENODEV);
         }
@@ -9253,6 +9394,7 @@ impl Ga10xGsp {
                     return false;
                 }
             };
+            self.check_crash();
             // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone, also after the mailbox
             // was read: no reply-dependent wait, and no suspend that a save can follow. Stock's `_kgspRpcDrainEvents`
             // takes the condition before `_kgspRpcSanityCheck` looks (stock divergence SD-311)
@@ -9348,11 +9490,12 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
         return None;
     }
     // SAFETY: `p` is a zeroed allocation of the state's size. All-zero is valid for its fields (integers, bools, raw
-    // pointers, `LinuxDma` = no context, an empty `AutoKernelVec`) but these three, written before any reference exists.
+    // pointers, `LinuxDma` = no context, an empty `AutoKernelVec`) but these four, written before any reference exists.
     unsafe {
         ptr::addr_of_mut!((*p).parked).write(fw::Parked::Free);
         ptr::addr_of_mut!((*p).park_buf).write(None);
         ptr::addr_of_mut!((*p).owed_ctrl).write(OwedReply::None);
+        ptr::addr_of_mut!((*p).crash).write(crashcat::Reader::Waiting);
         Heap::from_raw(p)
     }
 }
@@ -10802,7 +10945,8 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
     with_test_pci(|pci| {
         // the reply is not in the queue whole: the last read does not wait for the rest
         with_test_rm_replies(&[(function::FREE, &[0; 0x1800])], |gsp| {
-            gsp.pci = pci;
+            // no crash check: its register read would abort as well
+            (gsp.pci, gsp.crash) = (pci, crashcat::Reader::Closed);
             let write_ptr = gsp.queues.msgq_write_ptr();
             gsp.shm_wr32(write_ptr, 1).unwrap();
             let lost = TestDmaRevoked::now();
@@ -10816,7 +10960,7 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
             gsp.pci = ptr::null_mut();
         });
         with_test_running_no_send_transport(|gsp| {
-            gsp.pci = pci;
+            (gsp.pci, gsp.crash) = (pci, crashcat::Reader::Closed);
             ends(gsp, "580 reply", &|gsp| gsp.wait(function::FREE, 1, &mut [], RPC_TIMEOUT_MS).map(|_| ()));
             test_pci_remove(pci);
             // its time is over too: no timeout is reported or counted
@@ -12867,7 +13011,8 @@ mod tests {
         //    observes refusal and drains Batch 2 to recover Ok(0) at position 65.
         with_test_gmc_pci(&records, |gsp| {
             let t = start_drained_owed_ctrl(gsp);
-            let _revoked = TestDmaRevoked::after_checks(1);
+            // the look for a crash report makes the first check
+            let _revoked = TestDmaRevoked::after_checks(2);
             assert_eq!(gsp.poll_owed_ctrl(t), None);
             assert!(gsp.rpc_refused(), "revocation flipped right after Batch 1 probe");
             assert!(gsp.has_pending_msgq());
@@ -12883,7 +13028,8 @@ mod tests {
         //    ENODEV; iteration 2 drains Batch 2 and recovers Ok(0) in Done for the caller.
         with_test_gmc_pci(&records, |gsp| {
             let t = start_drained_owed_ctrl(gsp);
-            let _revoked = TestDmaRevoked::after_checks(1);
+            // the look for a crash report makes the first check
+            let _revoked = TestDmaRevoked::after_checks(2);
             assert_eq!(gsp.wait_owed_ctrl_ready(t), Ok(0));
             assert!(gsp.rpc_refused());
             assert_eq!(gsp.test_owed_done(), Some((t, 0, Ok(0))));
@@ -12908,7 +13054,7 @@ mod tests {
         //    ETIMEDOUT with 0 timeouts, never re-probing to shortcut BatchLimit to ENODEV.
         with_test_gmc_pci(&records, |gsp| {
             let t = start_drained_owed_ctrl(gsp);
-            let _revoked = TestDmaRevoked::after_checks(1);
+            let _revoked = TestDmaRevoked::after_checks(2);
             assert_eq!(gsp.timeout_owed_ctrl(t), Err(ETIMEDOUT));
             assert!(gsp.rpc_refused(), "revocation flipped right after Batch 1 probe");
             assert!(gsp.has_pending_msgq());
@@ -13302,4 +13448,126 @@ fn a_changed_recovery_action_is_reported_once() {
         // SAFETY: as above.
         unsafe { fixture_gsp_regs(false) };
     });
+}
+
+/// A LibOS 3 report of a crash that reached the whole core, found while the status queue is drained: Xid 120, no further
+/// RPC, the GPU marked for reset and the channels owed their error, once. One that stayed in its task only gets its Xid,
+/// and so does every LibOS 2 report.
+#[cfg(test)]
+#[test]
+fn a_crash_report_of_the_whole_core_gives_gsp_rm_up() {
+    use crashcat::{aperture, Io};
+    unsafe extern "C" {
+        fn fixture_gsp_regs_of(pci: *mut c_void);
+    }
+    let (libos2, libos3) = (0x4c49_424f_5332_2e30u64, 0x4c49_424f_5333_2e31u64);
+    // each place that looks for a report while nothing else runs
+    let looks: [fn(&mut Ga10xGsp); 3] = [
+        |gsp| {
+            gsp.drain_events();
+        },
+        |gsp| {
+            gsp.owed_ctrl = OwedReply::Waiting { ticket: 1, function: 1, seq: 1, deadline_ns: u64::MAX };
+            let _ = gsp.poll_owed_ctrl(1);
+            gsp.owed_ctrl = OwedReply::None;
+        },
+        |gsp| {
+            gsp.parked = fw::Parked::Sent { ticket: 1, function: 1, seq: 1, deadline_ns: u64::MAX };
+            let _ = gsp.park_read(1, false);
+            gsp.parked = fw::Parked::Free;
+        },
+    ];
+    for (implementer, containment, fatal, look) in [
+        (libos3, 4, true, looks[0]),
+        (libos3, 4, true, looks[1]),
+        (libos3, 4, true, looks[2]),
+        (libos3, 3, false, looks[0]),
+        (libos2, 4, false, looks[0]),
+    ] {
+        with_test_pci(|pci| {
+            with_test_rm_replies(&[], |gsp| {
+                // SAFETY: switches of the single-threaded test adapter; `pci` is its live handle and outlives `dma`,
+                // which is closed below.
+                unsafe {
+                    (fixture_gsp_regs(true), fixture_gsp_regs_of(pci));
+                    gsp.dma = LinuxDma::from_owned_pci(pci, 47).ok().unwrap();
+                }
+                gsp.pci = pci;
+                let queue = gsp.test_crash_ring();
+                let io = &mut CrashIo(gsp);
+                assert_eq!(io.word(aperture::FB, queue), None);
+                assert_eq!(io.word(aperture::SYSMEM, queue + GSP_PAGE), None);
+                look(gsp);
+                assert!(!gsp.fatal && !gsp.crashed && gsp.xid.front().is_none());
+                for (n, first) in [(0, true), (1, false)] {
+                    let end = gsp.test_put_crash(n, implementer, containment);
+                    look(gsp);
+                    assert_eq!(gsp.frd(GSP, 0x30c), end, "the report is consumed");
+                    assert_eq!(gsp.xid.front().map(|r| r.xid), Some(crashcat::XID_GSP_ERROR));
+                    gsp.log_xids(0x0000_0100, true, |_| None);
+                    assert_eq!(gsp.given_up(), fatal);
+                    assert_eq!(gsp.rd(PBUS_SW_SCRATCH30), u32::from(fatal));
+                    assert_eq!(gsp.take_crashed(), fatal && first);
+                }
+                // the ports of the falcon memories, by the address each got
+                const AINCR: u32 = 1 << 25;
+                for (boot42, dmem, emem) in [
+                    (0x1640_00a1, 0x2400, 0x11_0ac0), // TU104
+                    (0x1720_00a1, 0x1_2400, 0x11_0ad0), // GA102
+                    (0x1b20_00a1, 0x1_2400, 0x11_0af0), // GB202
+                ] {
+                    gsp.set_test_boot42(boot42);
+                    let io = &mut CrashIo(gsp);
+                    assert!(io.word(aperture::DMEM, 0x1_2400).is_some());
+                    assert!(io.word(aperture::EMEM, 0x1008).is_some());
+                    assert_eq!(gsp.rd(0x11_01c0), dmem | AINCR);
+                    assert_eq!(gsp.rd(emem), 0x1008 | AINCR, "{boot42:#x}");
+                }
+                gsp.crash_report.free(&mut gsp.dma);
+                assert!(gsp.dma.close_in_place().is_ok());
+                gsp.pci = ptr::null_mut();
+                // SAFETY: as above.
+                unsafe { fixture_gsp_regs(false) };
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+impl Ga10xGsp {
+    /// An empty crash report queue of 1 KiB in the buffer for it, named by scratch group 2; returns its address.
+    fn test_crash_ring(&mut self) -> u64 {
+        self.crash_report.alloc_into(&mut self.dma, GSP_PAGE).unwrap();
+        let queue = self.crash_report.addr();
+        let io = &mut CrashIo(self);
+        use crashcat::Io;
+        io.wr(crashcat::WAYFINDER, 0xdead | 1 << 16 | 2 << 20);
+        io.wr(0x300, queue as u32 | 1 << 3 | crashcat::aperture::SYSMEM);
+        io.wr(0x304, (queue >> 32) as u32);
+        (io.wr(0x308, 0), io.wr(0x30c, 0));
+        queue
+    }
+
+    /// Report `n` in the queue of [`Self::test_crash_ring`]; returns the put pointer behind it.
+    fn test_put_crash(&mut self, n: u32, implementer: u64, containment: u64) -> u32 {
+        let report = [0xdead | 1 << 16 | 6 << 22, implementer, 0, 0, 0x0503_0000, containment << 4, 0x1234, 5];
+        for (i, word) in report.iter().enumerate() {
+            let at = u64::from(n) * 64 + i as u64 * 8;
+            self.crash_report.write(&mut self.dma, at, &word.to_le_bytes()).unwrap();
+        }
+        let end = (n + 1) * 64;
+        self.fwr(GSP, 0x308, end);
+        end
+    }
+
+    /// A crash report that takes GSP-RM down.
+    pub(crate) fn test_crash(&mut self) {
+        self.crash_found(&crashcat::Found::Report(crashcat::Report {
+            implementer: 0x4c49_424f_5333_2e31, // "LIBOS3.1"
+            source_id: 0,
+            source_cause: 4 << 4,
+            pc: 0,
+            data: 0,
+        }));
+    }
 }

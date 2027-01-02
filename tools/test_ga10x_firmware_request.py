@@ -686,12 +686,14 @@ mod attach {
         pub fn boots_through_cot(_: super::GspFirmwareChipFamily) -> bool { false }
         pub fn program_sysmem_flush(_: &mut super::PciRegIo<'_>, _: u64) -> Result<(), ()> { unreachable!() }
     }
+    // the firmware's crash reports are outside this fixture
+    mod crashcat { pub enum Reader { Waiting } }
     pub(crate) struct Ga10xGsp {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, boot_dump: bool, launch_reached: bool, suspend_gen: u64,
         parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
-        answered: Option<u32>,
+        crash: crashcat::Reader, answered: Option<u32>,
     }
     @OWED_REPLY@
     fn alloc_zeroed(bytes: usize) -> *mut u8 {
@@ -750,6 +752,7 @@ mod attach {
         assert_eq!(allocation.get().parked, fw::Parked::Free);
         assert!(allocation.get().park_buf.is_none());
         assert!(matches!(allocation.get().owed_ctrl, OwedReply::None));
+        assert!(matches!(allocation.get().crash, crashcat::Reader::Waiting));
         drop(allocation);
         super::STATE.with(|cell| assert_eq!(cell.borrow().live_heaps, 0));
     }
