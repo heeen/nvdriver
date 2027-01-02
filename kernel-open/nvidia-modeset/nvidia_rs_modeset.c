@@ -281,6 +281,7 @@ extern int nv_rs_nvkms_validate_vrr_semaphore_request(u64 address, u32 size, u32
 extern int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 edid_len, u32 mode_index,
 				      void *out_timing);
 extern int nv_rs_nvkms_output_bpc(const u8 *edid, u32 edid_len, bool dp, const u8 color[16]);
+extern int nv_rs_nvkms_max_rgb_bpc(const u8 *edid, u32 edid_len, bool dp);
 extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h,
 				     u32 max_pclk_khz);
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
@@ -6975,12 +6976,13 @@ static bool kms_set_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 /* Validates the current (non-pending) HDMI sink snapshot against `tmds_hz` and
  * publishes SET_HDMI_SINK_CAPS to GSP-RM while holding `kms_dp_aux_mutex`.
  * Returns 0 on success, -EBUSY when a newer hotplug/connector observation is
- * pending or arrives during publication, -EINVAL when sink caps disallow
+ * pending or arrives during publication, or when another sink than the one the depth
+ * was chosen for does not take `is_10bpc`, -EINVAL when sink caps disallow
  * `tmds_hz`, and -EIO when RM refuses SET_HDMI_SINK_CAPS for a mode requiring
  * >340 MHz scrambling or FRL. */
 static int kms_hdmi_validate_and_publish_locked(struct nv_rs_kms_device *dev,
 						u32 dpy_id, u64 tmds_hz,
-						u32 *out_gen)
+						bool is_10bpc, u32 *out_gen)
 {
 	struct nv_rs_kms_hdmi_sink hdmi_sink;
 	u32 obs_gen = 0U;
@@ -6989,6 +6991,10 @@ static int kms_hdmi_validate_and_publish_locked(struct nv_rs_kms_device *dev,
 	if (!kms_hdmi_sink_load_current(dev, dpy_id, &hdmi_sink, &obs_gen)) {
 		kms_fail(0, "HDMI display 0x%x: sink observation pending, retry commit",
 			 dpy_id);
+		return -EBUSY;
+	}
+	if (is_10bpc && hdmi_sink.probed && hdmi_sink.max_rgb_bpc < 10U) {
+		kms_fail(0, "HDMI display 0x%x: now without 30-bit color, retry commit", dpy_id);
 		return -EBUSY;
 	}
 	if (tmds_hz != 0ULL &&
@@ -7023,7 +7029,7 @@ static int kms_hdmi_validate_and_publish_locked(struct nv_rs_kms_device *dev,
  * a pending hotplug observation (-EBUSY), downgraded sink (-EINVAL), or RM
  * refusal of required >340 MHz caps (-EIO) never mutes active outgoing audio. */
 static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-				 u64 tmds_hz)
+				 u64 tmds_hz, bool is_10bpc)
 {
 	int rc;
 
@@ -7031,7 +7037,7 @@ static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	    !is_power_of_2(dpy_id))
 		return 0;
 	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
-	rc = kms_hdmi_validate_and_publish_locked(dev, dpy_id, tmds_hz, NULL);
+	rc = kms_hdmi_validate_and_publish_locked(dev, dpy_id, tmds_hz, is_10bpc, NULL);
 	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 	return rc;
 }
@@ -7094,7 +7100,7 @@ static void kms_hdmi_rollback_disable_locked(struct nv_rs_kms_device *dev,
  * itself fails), -EINVAL when sink caps disallow `tmds_hz`, or -EIO on RM
  * refusal. */
 static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-			       bool enable, u64 tmds_hz, bool *out_aux_held)
+			       bool enable, u64 tmds_hz, bool is_10bpc, bool *out_aux_held)
 {
 	int rc;
 
@@ -7108,7 +7114,7 @@ static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 		mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
 		rc = kms_hdmi_validate_and_publish_locked(dev, dpy_id, tmds_hz,
-							  &obs_gen);
+							  is_10bpc, &obs_gen);
 		if (rc != 0) {
 			mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 			return rc;
@@ -7169,7 +7175,7 @@ static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *dev,
 		if (!(pending & dpy))
 			continue;
 		pending &= ~dpy;
-		if (kms_enable_hdmi_gsp(dev, dpy, false, 0ULL, NULL) != 0)
+		if (kms_enable_hdmi_gsp(dev, dpy, false, 0ULL, false, NULL) != 0)
 			all_ok = false;
 	}
 	return all_ok;
@@ -8136,10 +8142,13 @@ static void kms_hdmi_refresh_sink_caps_locked(struct nv_rs_kms_device *dev,
 					    NV0073_CMD_SPECIFIC_GET_EDID_V2,
 					    edid, sizeof(*edid));
 			if (st == 0U && edid->buffer_size >= 128U &&
-			    edid->buffer_size <= NV_RS_KMS_EDID_MAX_BYTES)
+			    edid->buffer_size <= NV_RS_KMS_EDID_MAX_BYTES) {
 				kms_parse_hdmi_sink_caps_from_edid(edid->edid_buffer,
 								   edid->buffer_size,
 								   &slot);
+				slot.max_rgb_bpc = (u8)nv_rs_nvkms_max_rgb_bpc(edid->edid_buffer,
+										       edid->buffer_size, false);
+			}
 			kfree(edid);
 		}
 	}
@@ -8192,8 +8201,10 @@ static void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return;
 	memset(&slot, 0, sizeof(slot));
 	slot.probed = true;
-	if (edid_buf && edid_len >= 128U)
+	if (edid_buf && edid_len >= 128U) {
 		kms_parse_hdmi_sink_caps_from_edid(edid_buf, edid_len, &slot);
+		slot.max_rgb_bpc = (u8)nv_rs_nvkms_max_rgb_bpc(edid_buf, edid_len, false);
+	}
 	if (kms_hdmi_sink_store(dev, dpy_id, &slot, gen))
 		(void)kms_set_hdmi_sink_caps_gsp(dev, dpy_id, &slot);
 }
@@ -10807,7 +10818,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 }
 
 /* The output starts at the framebuffer's depth and, as stock nvDowngradeColorBpc after a failed
- * DP IsModePossible, drops from 10 to 8 bpc when the link cannot carry 10.
+ * DP IsModePossible, drops from 10 to 8 bpc when the link cannot carry 10, or an HDMI sink does not take 30-bit deep color.
  * shortcut: stock goes on to 6 bpc for RGB; nothing here programs a 6 bpc PIXEL_DEPTH yet. */
 static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 					  u32 connector_type, u32 sor_index,
@@ -10818,6 +10829,16 @@ static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *dev, u32 dpy_
 			!ca_use_rgb8(dev, dpy_id, connector_type);
 	struct nv_rs_kms_dp_sink sink;
 	int rc;
+
+	/* shortcut: non-GSP GPUs never cache EDID caps, so their HDMI sinks stay unprobed and keep 10 bpc;
+	 * cache the EDID on the non-GSP path too to make them fall back like GSP ones. */
+	if (is_10bpc && connector_type == NV_RS_KMS_CONN_HDMI) {
+		struct nv_rs_kms_hdmi_sink hdmi_sink;
+
+		kms_hdmi_sink_load(dev, dpy_id, &hdmi_sink);
+		if (hdmi_sink.probed && hdmi_sink.max_rgb_bpc < 10)
+			is_10bpc = false;
+	}
 
 	kms_dp_sink_load(dev, dpy_id, &sink);
 	rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode,
@@ -11215,7 +11236,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (ca_check_route(dev, commit->dpy_id, head))
 			return -EINVAL;
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
-			int pre_rc = kms_hdmi_precheck_gsp(dev, commit->dpy_id, tmds_hz);
+			int pre_rc = kms_hdmi_precheck_gsp(dev, commit->dpy_id, tmds_hz, is_10bpc);
 
 			if (pre_rc != 0)
 				return pre_rc;
@@ -11310,7 +11331,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		dp_was_link_down = kms_dp_link_down_test(dev, commit->dpy_id);
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
-			link_rc = kms_enable_hdmi_gsp(dev, commit->dpy_id, true, tmds_hz,
+			link_rc = kms_enable_hdmi_gsp(dev, commit->dpy_id, true, tmds_hz, is_10bpc,
 						      &hdmi_aux_held);
 			if (link_rc == 0) {
 				hdmi_enabled_by_commit = true;
@@ -11342,7 +11363,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					kms_hdmi_rollback_disable_locked(dev, commit->dpy_id,
 									 "commit rollback",
 									 link_rc);
-				} else if (kms_enable_hdmi_gsp(dev, commit->dpy_id, false, 0ULL,
+				} else if (kms_enable_hdmi_gsp(dev, commit->dpy_id, false, 0ULL, false,
 							       NULL) != 0) {
 					dev->hdmi_pending_disable_mask |= commit->dpy_id;
 					kms_fail(0, "HDMI display 0x%x: rollback disable failed (rc=%d)",

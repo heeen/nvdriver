@@ -3517,6 +3517,18 @@ pub unsafe extern "C" fn nv_rs_nvkms_output_bpc(
         .map_or_else(|errno| errno, |bpc| bpc.unwrap_or(0) as i32)
 }
 
+/// The deepest RGB depth (8 or 10, or 6 for DP) that the display takes: [`nv_rs_nvkms_output_bpc`]'s EDID rule
+/// without a requested depth. Unreadable EDID gives 8.
+///
+/// # Safety
+/// `edid` is null or readable for `edid_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_max_rgb_bpc(edid: *const u8, edid_len: u32, dp: bool) -> i32 {
+    // SAFETY: the caller's contract; bytes need no alignment.
+    let edid = unsafe { edid_bytes(edid, edid_len) };
+    nv_rs_core::nvkms::modes::max_rgb_bpc(edid, dp) as i32
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     edid: *const u8,
