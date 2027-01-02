@@ -60,6 +60,7 @@ fn spec_d2h_has_disjoint_handles_and_shared_geometry() {
         kernel_client::GR_SCRUBBER,
         kernel_client::KERNEL_SPILL,
         kernel_client::STOP,
+        kernel_client::WATCHDOG,
         // Golden context / GR scrubber (ga10x_objects)
         0xcaf0_0000u32,
         0xcaf0_0001u32,
@@ -70,6 +71,9 @@ fn spec_d2h_has_disjoint_handles_and_shared_geometry() {
         0xdada_0042u32,
         0xdada_0045u32,
         0xdada_0046u32,
+        0x3141_5900u32,
+        0x3141_590cu32,
+        0x3141_590fu32,
         // Scrubber spec (kchan_tests) and kernel scrubber (ga10x_scrub)
         0xcaf0_0010u32,
         0xcaf0_0011u32,

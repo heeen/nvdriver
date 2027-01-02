@@ -540,6 +540,17 @@ impl GpuTable {
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .and_then(|gpu| gpu.facts.as_mut())
     }
+    /// No GPU's RC watchdog has its channel.
+    pub fn clear_watchdog_channels(&mut self) {
+        for facts in self
+            .gpus
+            .iter_mut()
+            .flatten()
+            .filter_map(|gpu| gpu.facts.as_mut())
+        {
+            facts.props.watchdog.flags &= !super::providers::kernel_rc::FLAG_INITIALIZED;
+        }
+    }
     /// Records the InfoROM `PBL` retired-page entries that are now in force for `gpu_id`, or why
     /// there are none; this replaces what was recorded. The entries are copied field by field so
     /// the kernel object gets no `memcpy` call.

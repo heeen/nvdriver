@@ -3469,8 +3469,7 @@ pub struct GpuProps {
     pub preempt: crate::gpu::cilp_preempt::PreemptController,
     pub fan: crate::gpu::fan_cooler::FanCoolerState,
     pub pcie_bif: crate::gpu::pcie_bif::PcieBifState,
-    /// Per-GPU RC watchdog (`rc_watchdog`) and eDP panel power sequencer (`edp_power`).
-    pub rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog,
+    /// eDP panel power sequencer (`edp_power`).
     pub edp_power: crate::gpu::edp_power::EdpPowerSequencer,
 }
 
@@ -3514,7 +3513,6 @@ impl GpuProps {
             pcie_bif: crate::gpu::pcie_bif::PcieBifState::new(
                 crate::gpu::pcie_bif::PcieSpeed::Gen3,
             ),
-            rc_watchdog: crate::gpu::rc_watchdog::RcWatchdog::new(),
             edp_power: crate::gpu::edp_power::EdpPowerSequencer::new(),
         }
     }
@@ -22187,8 +22185,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PCIE_GPU_ATOMICS => bif::supported_gpu_atomics(&gpu.props.atomics, params),
             // `_nv058615rm` (`NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO`, 4 bytes; `subdeviceCtrlCmdRcGetWatchdogInfo_IMPL`,
             // 620.85.02 `kernel_watchdog_ctrl.c:30-75`): KernelRc +0x148 bit 0 (initialized) -> INITIALIZED (4), bit 1
-            // -> DISABLED (1), RUNNING (2) when initialized and not disabled. nvdriver runs no watchdog channel and
-            // never sets bit 0, so it reports neither INITIALIZED nor RUNNING (stock divergence SD-196).
+            // -> DISABLED (1), RUNNING (2) when initialized and not disabled. Bit 0 follows the watchdog's channel,
+            // which comes with the first use and only on some GPUs (stock divergence SD-196).
             CMD_RC_GET_WATCHDOG_INFO => {
                 let out =
                     crate::gpu::rc_recovery::rc_watchdog_status(gpu.props.watchdog.flags, true);

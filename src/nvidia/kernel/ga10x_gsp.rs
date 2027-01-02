@@ -1638,6 +1638,9 @@ pub(crate) struct Ga10xGsp {
     /// for this id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
     pub scrub_watch_chid: u32,
     pub scrub_rc: bool,
+    /// The same for the hang detector's channel (`ga10x_objects::watchdog`).
+    pub watchdog_chid: u32,
+    pub watchdog_rc: bool,
     /// `ECC_NOTIFIER_WRITE_ACK`s due, one per request (`_kgspRpcEccPossibleErrFastPath`; 580.178.04:
     /// `_kgspRpcRCTriggered` on `ROBUST_CHANNEL_FAST_PATH_ERROR`); sent by [`Self::flush_async`] once the message
     /// being read is done. A request behind queued RCs waits with the last of them first ([`Self::owe_ecc_ack`]).
@@ -3325,7 +3328,7 @@ impl Ga10xGsp {
     /// `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c:281`): GSP-RM is marked fatal or the GPU is gone. Nothing is
     /// sent then. A wait for GSP-RM ends too, but only after a read of the status queue that did not find what it waits
     /// for (`_kgspRpcRecvPoll`, `:2458`): a reply that is already there is taken.
-    fn lost(&self) -> bool {
+    pub(crate) fn lost(&self) -> bool {
         self.fatal || self.gpu_gone()
     }
 
@@ -3812,9 +3815,7 @@ impl Ga10xGsp {
                     self.xid.fast_path_rc();
                     // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's);
                     // a VF's ChIDs are its own (`gfid` != 0), never the scrubber's
-                    if rc.gfid == 0 && rc.chid != 0 && rc.chid == self.scrub_watch_chid {
-                        self.scrub_rc = true;
-                    }
+                    self.own_channel_rc(rc.gfid, rc.chid);
                     return Ok(());
                 }
                 let report = rc.xid_report();
@@ -3828,10 +3829,7 @@ impl Ga10xGsp {
                 if self.xid.push_rc_triggered(&report) {
                     self.xids_later();
                 }
-                // the scrubber's channel is a PF channel: a VF record with the same ChID is another channel
-                if rc.gfid == 0 && report.chid != 0 && report.chid == self.scrub_watch_chid {
-                    self.scrub_rc = true;
-                }
+                self.own_channel_rc(rc.gfid, report.chid);
                 // the CPU-RM half of `_kgspRpcRCTriggered` needs the GPU's channels: queued for the event pass. Which
                 // handler applies follows the release's record (`rcChannelInfoType` from 615.71.09)
                 self.push_rc_notify(RcNotify {
@@ -4326,6 +4324,15 @@ impl Ga10xGsp {
             self.error(b"GSP-RM crashed: no further RPC is sent, GPU marked for reset\0", 0, 0, 0, 0);
             self.crashed = true;
             self.fatal_for_reset();
+        }
+    }
+
+    /// Notes an RC of the kernel side's channels that are watched. They are PF channels: a VF record (`gfid` != 0) with
+    /// the same ChID is another channel.
+    fn own_channel_rc(&mut self, gfid: u32, chid: u32) {
+        if gfid == 0 && chid != 0 {
+            self.scrub_rc |= chid == self.scrub_watch_chid;
+            self.watchdog_rc |= chid == self.watchdog_chid;
         }
     }
 

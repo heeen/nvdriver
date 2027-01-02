@@ -1285,6 +1285,8 @@ pub(crate) struct Ga10xGpu {
     pub golden_held: GoldenTemps,
     /// The TU10x GR scrubber channel (`ga10x_objects::gr_scrubber_start`); `held` while GSP-RM has it.
     pub gr_scrubber: GoldenTemps,
+    /// The hang detector.
+    pub watchdog: crate::ga10x_objects::watchdog::Watchdog,
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
@@ -2495,6 +2497,27 @@ impl Ga10xGpu {
         }
     }
 
+    /// Watches `chid` as the hang detector's channel, 0 for none, and forgets an RC of the one before.
+    pub(crate) fn watch_watchdog(&mut self, chid: u32) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+            let gsp = unsafe { &mut *self.gsp };
+            (gsp.watchdog_chid, gsp.watchdog_rc) = (chid, false);
+        }
+    }
+
+    /// Whether the hang detector's channel had an RC.
+    pub(crate) fn watchdog_rc(&self) -> bool {
+        // SAFETY: as in `peek_rc_notify`.
+        !self.gsp.is_null() && unsafe { (*self.gsp).watchdog_rc }
+    }
+
+    /// Whether GSP-RM takes no requests any more, or the GPU is gone.
+    pub(crate) fn gsp_lost(&self) -> bool {
+        // SAFETY: as in `peek_rc_notify`.
+        self.gsp.is_null() || unsafe { (*self.gsp).lost() }
+    }
+
     pub(crate) fn clear_scrub_watch(&mut self) {
         if !self.gsp.is_null() {
             unsafe { (*self.gsp).scrub_watch_chid = 0 };
@@ -2538,6 +2561,12 @@ impl Ga10xGpu {
         if !self.gsp.is_null() {
             unsafe { (*self.gsp).scrub_rc = false };
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_watchdog_rc_for_test(&mut self) {
+        // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+        unsafe { (*self.gsp).watchdog_rc = true };
     }
 
     #[cfg(test)]
@@ -6987,6 +7016,7 @@ impl Ga10xGpu {
         crate::uvm_r620::unlink(self);
         crate::uvm_kchan::tear_down(self);
         crate::ga10x_objects::gr_scrubber_stop(self);
+        crate::ga10x_objects::watchdog::stop(self);
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
         self.apply_scrub_release(down);
@@ -7014,6 +7044,7 @@ impl Ga10xGpu {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
                 crate::uvm_r620::after_gsp_stop(self);
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
+                crate::ga10x_objects::watchdog::after_gsp_stop(self);
                 crate::ga10x_scrub::sleep_copy::after_gsp_stop(self.gpu_id);
                 crate::uvm_kchan::free_after_gsp_stop(self);
                 for buf in &mut self.gr_global_dma {

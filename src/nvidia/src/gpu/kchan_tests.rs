@@ -248,6 +248,7 @@ fn specs_fit_and_have_disjoint_kernel_handles() {
         kernel_client::KERNEL_SPILL,
         kernel_client::STOP,
         kernel_client::UVM_D2H,
+        kernel_client::WATCHDOG,
     ];
     for (i, &c) in clients.iter().enumerate() {
         assert!(kernel_client::contains(c), "{c:#x}");

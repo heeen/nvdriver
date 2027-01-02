@@ -10728,7 +10728,7 @@ mod version_negotiation_tests {
             ),
             status::OK.0
         );
-        assert_eq!(word(&wd_info, 0), 0);
+        assert_eq!(word(&wd_info, 0), 1);
         assert!(node.server.resource_meta(client, dev).is_some());
         assert!(node.server.resource_meta(client, sub).is_some());
 

@@ -631,6 +631,28 @@ void nv_rs_channel_sample_schedule(void)
         queue_delayed_work(system_freezable_wq, &nv_rs_channel_sample_work, HZ);
 }
 
+/* The hang detector looks once a second from the first graphics context on. It rests during a system suspend. */
+extern bool nv_rs_rc_watchdog_tick(void *node);
+static void nv_rs_rc_watchdog_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_rc_watchdog_work, nv_rs_rc_watchdog_work_fn);
+
+void nv_rs_rc_watchdog_schedule(void);
+void nv_rs_rc_watchdog_schedule(void)
+{
+    queue_delayed_work(system_freezable_wq, &nv_rs_rc_watchdog_work, HZ);
+}
+
+static void nv_rs_rc_watchdog_work_fn(struct work_struct *work)
+{
+    bool any;
+
+    nv_rs_rmapi_lock_acquire();
+    any = nv_rs_rmapi_state && nv_rs_rc_watchdog_tick(nv_rs_rmapi_state);
+    nv_rs_rmapi_node_unlock();
+    if (any)
+        nv_rs_rc_watchdog_schedule();
+}
+
 static void nv_rs_channel_sample_work_fn(struct work_struct *work)
 {
     bool any;
@@ -19316,6 +19338,7 @@ void nv_rs_rmapi_node_exit(void)
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
     cancel_delayed_work_sync(&nv_rs_channel_sample_work);
+    cancel_delayed_work_sync(&nv_rs_rc_watchdog_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
 #ifndef NV_RS_PCI_TEST_EDU
