@@ -495,6 +495,35 @@ fn lookups(falcon_id: u32, nvdec_registered: bool) -> Option<u32> {
     })
 }
 
+/// Runs `work` with the GPU section on, and switches it off after an error too. The error of `work` comes first.
+fn in_gpu_section<S: Services, T>(
+    io: &mut S,
+    work: impl FnOnce(&mut S) -> Result<T, Error>,
+) -> Result<T, Error> {
+    io.gpu_section(true)?;
+    let done = work(io);
+    let off = io.gpu_section(false);
+    let done = done?;
+    off?;
+    Ok(done)
+}
+
+/// Maps `descriptor` for `work` and unmaps it after an error too. The error of `work` comes first. `false`: no mapping.
+fn with_mapping<S: Services>(
+    io: &mut S,
+    descriptor: S::Descriptor,
+    work: impl FnOnce(&mut S) -> Result<(), NvStatus>,
+) -> Result<bool, Error> {
+    if !io.map(descriptor, 0)? {
+        return Ok(false);
+    }
+    let done = work(io);
+    let unmapped = io.unmap(descriptor, UNMAP_RELEASE);
+    done?;
+    unmapped?;
+    Ok(true)
+}
+
 /// The image writer _nv043215rm for the image `wpr_blob::compose_gv100`
 /// produced with `used`: per client the 24-byte header, the 240-byte LSB
 /// header, the lookup reads, the boot descriptor and the image, then the
@@ -506,15 +535,30 @@ pub fn write_region_image<S: Services>(
     composed: &Composed,
     used: &Gv100Inputs,
 ) -> Result<NvStatus, Error> {
+    if !io.transfer_begin(region, TRANSFER_FLAGS)? {
+        return Ok(NO_MEMORY);
+    }
+    let written = write_mapped_region(io, region, image, composed, used);
+    // Unmap after a failed write too; its error is the one to report.
+    let ended = io.transfer_end(region, TRANSFER_FLAGS);
+    written?;
+    ended?;
+    Ok(NvStatus::OK)
+}
+
+fn write_mapped_region<S: Services>(
+    io: &mut S,
+    region: S::Descriptor,
+    image: &[u8],
+    composed: &Composed,
+    used: &Gv100Inputs,
+) -> Result<(), Error> {
     let part = |offset: u32, bytes: u32| {
         image
             .get(offset as usize..)
             .and_then(|rest| rest.get(..bytes as usize))
             .ok_or(Error::Layout)
     };
-    if !io.transfer_begin(region, TRANSFER_FLAGS)? {
-        return Ok(NO_MEMORY);
-    }
     let mut count = 0u32;
     for placed in composed.clients.iter().take(composed.count) {
         let placed = placed.as_ref().ok_or(Error::Layout)?;
@@ -557,20 +601,17 @@ pub fn write_region_image<S: Services>(
                 part(offset, wpr_blob::BOOT_DESCRIPTOR_BYTES as u32)?,
             )?;
         }
-        io.gpu_section(true)?;
         let offset = placed.placement.image_offset;
-        io.store_words(
-            region,
-            u64::from(offset),
-            part(offset, placed.image_bytes & !3)?,
-        )?;
-        io.gpu_section(false)?;
+        let words = part(offset, placed.image_bytes & !3)?;
+        in_gpu_section(io, |io| {
+            io.store_words(region, u64::from(offset), words)?;
+            Ok(())
+        })?;
         count += 1;
     }
     let terminator = count * wpr_blob::WPR_HEADER_BYTES as u32;
     io.store_words(region, u64::from(terminator), part(terminator, 4)?)?;
-    io.transfer_end(region, TRANSFER_FLAGS)?;
-    Ok(NvStatus::OK)
+    Ok(())
 }
 
 /// SEC2 state bytes of the Falcon object beyond `nvdec_hs_run::Falcon`.
@@ -726,20 +767,15 @@ fn gather<S: Services>(
                 return Ok(NO_MEMORY);
             }
             let buffer = buffer.get_mut(..bytes as usize).ok_or(Error::Buffer)?;
-            io.gpu_section(true)?;
-            for (index, descriptor) in [primary, shadow].into_iter().enumerate() {
-                if !io.map(descriptor, 0)? {
-                    io.gpu_section(false)?;
-                    return Ok(NO_MEMORY);
-                }
-                if index == 0 {
-                    io.copy_from(descriptor, 0, buffer)?;
-                } else {
-                    io.copy_to(descriptor, 0, buffer)?;
-                }
-                io.unmap(descriptor, UNMAP_RELEASE)?;
+            let mapped = in_gpu_section(io, |io| {
+                Ok(
+                    with_mapping(io, primary, |io| io.copy_from(primary, 0, buffer))?
+                        && with_mapping(io, shadow, |io| io.copy_to(shadow, 0, buffer))?,
+                )
+            })?;
+            if !mapped {
+                return Ok(NO_MEMORY);
             }
-            io.gpu_section(false)?;
         }
     }
     // OBJACR+368 (_nv016963rm) is a constant zero; _nv016932rm then looks
@@ -1210,13 +1246,9 @@ pub fn run_hs<S: Services>(
         Err(status) => status,
     };
     if status == NvStatus::OK {
-        io.gpu_section(true)?;
-        let mapped = io.map(image, 0)?;
-        if mapped {
-            io.copy_to(image, 0, source)?;
-            io.unmap(image, UNMAP_RELEASE)?;
-        }
-        io.gpu_section(false)?;
+        let mapped = in_gpu_section(io, |io| {
+            with_mapping(io, image, |io| io.copy_to(image, 0, source))
+        })?;
         io.bus_flush()?;
         if !mapped {
             status = NO_MEMORY;

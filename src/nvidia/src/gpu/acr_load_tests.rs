@@ -346,6 +346,10 @@ impl Services for Model {
             bytes.len(),
             &sha256(bytes)[..16]
         ));
+        let status = self.failing("copy");
+        if status != 0 {
+            return Err(NvStatus(status));
+        }
         let start = offset as usize;
         self.allocations[descriptor].data[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
@@ -357,6 +361,10 @@ impl Services for Model {
         bytes: &[u8],
     ) -> Result<(), NvStatus> {
         assert_eq!(bytes.len() % 4, 0);
+        let status = self.failing("store");
+        if status != 0 {
+            return Err(NvStatus(status));
+        }
         self.trace.push(format!(
             "s:{:x}+{:x}",
             self.at(descriptor) + offset,
@@ -731,6 +739,21 @@ fn acr_dmem_uses_extended_boundary_and_checks_every_protected_word() {
 }
 
 #[test]
+fn a_failed_copy_is_unmapped_and_leaves_the_section() {
+    let mut model = model("fail=copy:1:1a", "", "", &[]);
+    let descriptor = model.add(4, Some(0x1000));
+    let done = in_gpu_section(&mut model, |io| {
+        with_mapping(io, descriptor, |io| io.copy_to(descriptor, 0, &[0; 4]))
+    });
+    assert_eq!(done, Err(Error::Provider(NvStatus(0x1a))));
+    assert_eq!(model.trace.len(), 5);
+    assert_eq!(model.trace[0], "gs:1");
+    assert!(model.trace[2].starts_with("c:1000+4:"));
+    assert_eq!(model.trace[3], "u:1000:10");
+    assert_eq!(model.trace[4], "gs:0");
+}
+
+#[test]
 fn store_guard() {
     let reads = "12006c=10 100cd4=7fde802,7fdf403,1ffffe04,5";
     let inputs = |store| AfterInputs {
@@ -872,6 +895,42 @@ fn gv100_region_writer_visits_only_registered_falcons() {
             "r:87108:20420100",
         ]
     );
+}
+
+#[test]
+#[ignore = "requires the GV100 firmware container"]
+fn gv100_region_writer_switches_section_off_after_failed_store() {
+    let firmware = firmware();
+    let pack = Pack::parse(&firmware.bytes).unwrap();
+    let used = Gv100Inputs {
+        nvdec_select_word: None,
+        ..TRACED
+    };
+    let mut workspace = Box::new(Workspace::new());
+    let (image, composed) = composed_image(&pack, &mut workspace, &used);
+    let mut io = Model {
+        reads: BTreeMap::from([
+            (flcn::REG_10AC08, vec![used.pmu_debug_word]),
+            (PMU_BASE + HWCFG, vec![used.pmu_hwcfg]),
+            (SEC2_BASE + HWCFG, vec![used.sec2_hwcfg]),
+        ]),
+        ..Model::default()
+    };
+    io.fail.insert("store".to_string(), (1, 0x1a));
+    let region = io.add(
+        composed.request.allocation_bytes.into(),
+        Some(used.region_base),
+    );
+    assert!(write_region_image(&mut io, region, &image, &composed, &used).is_err());
+    // The section that the failed store ran in must be switched off again.
+    let sections: Vec<_> = io
+        .trace
+        .iter()
+        .filter(|entry| entry.starts_with("gs:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(sections, ["gs:1", "gs:0"]);
+    assert!(io.trace.last().unwrap().starts_with("U:"), "still mapped");
 }
 
 #[test]
