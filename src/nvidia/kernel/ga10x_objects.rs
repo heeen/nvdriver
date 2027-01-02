@@ -2409,6 +2409,7 @@ const GR_SCRUBBER: GrHandles = GrHandles {
 /// A golden attempt's pool ranges (main, patch, instance and USERD) and separate system method buffer.
 /// `held` records possible firmware use. Only a failed client free leaves a held attempt in g.golden_held.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct GoldenTemps {
     held: bool,
     chid: u32,

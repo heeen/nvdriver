@@ -140,6 +140,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
+    fn nv_rs_rmapi_engine_events_in_a_second();
     fn nv_rs_rmapi_lock_is_contended() -> bool;
     fn nv_rs_pci_check_bar0_write32(pci: *mut c_void, offset: u64) -> i32;
 }
@@ -1446,8 +1447,7 @@ const PBUS_SW_SCRATCH30: u32 = 0x1400 + 30 * 4;
 const SCRATCH30_GPU_RESET_REQUIRED: u32 = 1 << 0;
 const SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED: u32 = 1 << 1;
 
-/// How many event passes in a row are asked for to read marks that cannot be read. Later passes read them again, but
-/// are not asked for.
+/// How many event passes in a row are asked for at once to read marks that cannot be read. After that it is one a second.
 const RECOVERY_READ_TRIES: u8 = 10;
 
 /// See [`Ga10xGsp::recovery`]. Plain fields: lives in zero-initialised memory.
@@ -1462,6 +1462,8 @@ pub(crate) struct RecoveryState {
     pub unknown: bool,
     /// Event passes in a row that could not read the marks, up to [`RECOVERY_READ_TRIES`].
     pub tries: u8,
+    /// The GPU needs a reset, but the mark that says so is not written yet: its register could not be read.
+    pub mark_owed: bool,
 }
 
 /// Single-slot reply capture for an input-only `GSP_RM_CONTROL` RPC whose caller yields
@@ -4030,7 +4032,7 @@ impl Ga10xGsp {
     /// What `_gpuRefreshRecoveryActionInLock` decides now. `lost`: the GPU does not answer any more and is not read.
     /// None when that depends on the marks and they cannot be read although the GPU is there.
     fn decide_recovery_action(&self, lost: bool) -> Option<u32> {
-        let marks = if lost || self.gpu_gone() {
+        let marks = if lost || self.recovery.mark_owed || self.gpu_gone() {
             SCRATCH30_GPU_RESET_REQUIRED
         } else if let Some(marks) = self.reset_marks() {
             marks
@@ -4072,14 +4074,22 @@ impl Ga10xGsp {
         if !lost && !self.recovery.refresh && !self.gpu_gone() {
             return None;
         }
-        let Some(new) = self.decide_recovery_action(lost) else {
-            if self.recovery.tries < RECOVERY_READ_TRIES {
-                self.recovery.tries += 1;
-                self.ask_event_pass();
-            }
-            return None;
-        };
-        (self.recovery.refresh, self.recovery.tries) = (false, 0);
+        let there = !lost && !self.gpu_gone();
+        if self.recovery.mark_owed && there {
+            self.mark_for_reset();
+        }
+        let new = self.decide_recovery_action(lost);
+        self.recovery.refresh = new.is_none() || (self.recovery.mark_owed && there);
+        if !self.recovery.refresh {
+            self.recovery.tries = 0;
+        } else if self.recovery.tries < RECOVERY_READ_TRIES {
+            self.recovery.tries += 1;
+            self.ask_event_pass();
+        } else {
+            // SAFETY: takes no arguments and only queues a delayed work item (rmapi_node.c).
+            unsafe { nv_rs_rmapi_engine_events_in_a_second() };
+        }
+        let new = new?;
         let old = core::mem::replace(&mut self.recovery.action, new);
         if core::mem::take(&mut self.recovery.unknown) || old == new {
             return None;
@@ -4242,11 +4252,18 @@ impl Ga10xGsp {
         *acks = acks.saturating_add(1);
     }
 
-    /// `gpuMarkDeviceForReset` (`gpuSetResetScratchBit_GP100`) and `bFatalError`.
-    fn fatal_for_reset(&mut self) {
-        if let Some(v) = self.reset_marks() {
+    /// `gpuSetResetScratchBit_GP100`. The mark stays owed while the register cannot be read.
+    fn mark_for_reset(&mut self) {
+        let marks = self.reset_marks();
+        self.recovery.mark_owed = marks.is_none();
+        if let Some(v) = marks {
             self.wr(PBUS_SW_SCRATCH30, v | SCRATCH30_GPU_RESET_REQUIRED);
         }
+    }
+
+    /// `gpuMarkDeviceForReset` and `bFatalError`.
+    fn fatal_for_reset(&mut self) {
+        self.mark_for_reset();
         self.fatal = true;
         self.ask_recovery_refresh();
     }
@@ -9414,6 +9431,7 @@ impl Ga10xGsp {
                     return false;
                 }
             };
+            self.check_crash();
             // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone, also after the mailbox
             // was read: no reply-dependent wait, and no suspend that a save can follow. Stock's `_kgspRpcDrainEvents`
             // takes the condition before `_kgspRpcSanityCheck` looks (stock divergence SD-311)
@@ -13391,13 +13409,16 @@ fn a_changed_recovery_action_is_reported_once() {
         gsp.wr(PBUS_SW_SCRATCH30, 0xbad0_0003);
         gsp.ask_recovery_refresh();
         step(gsp, None);
-        gsp.fatal_for_reset();
-        assert_eq!(gsp.rd(PBUS_SW_SCRATCH30), 0xbad0_0003);
         gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED);
         step(gsp, Some((4, "0x0 (None) to 0x4 (Drain and Reset)")));
+        // a mark that cannot be written yet counts already, and is written when the register can be read
+        gsp.wr(PBUS_SW_SCRATCH30, 0xbad0_0003);
         gsp.fatal_for_reset();
-        assert_eq!(gsp.rd(PBUS_SW_SCRATCH30), 3);
         step(gsp, Some((1, "0x4 (Drain and Reset) to 0x1 (GPU Reset Required)")));
+        assert_eq!((gsp.rd(PBUS_SW_SCRATCH30), gsp.recovery.refresh), (0xbad0_0003, true));
+        gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED);
+        step(gsp, None);
+        assert_eq!((gsp.rd(PBUS_SW_SCRATCH30), gsp.recovery.refresh), (3, false));
         gsp.recovery_action(&nv_rs_core::gpu::gsp_event::base::BASE, 2, true);
         step(gsp, Some((2, "0x1 (GPU Reset Required) to 0x2 (Node Reboot Required)")));
         // a reboot counts also when the marks cannot be read; a drain does not, a mark would come first
@@ -13407,12 +13428,21 @@ fn a_changed_recovery_action_is_reported_once() {
         gsp.recovery.action = 0;
         step(gsp, Some((2, "0x0 (None) to 0x2 (Node Reboot Required)")));
         gsp.recovery.flags = nv_rs_core::gpu::gsp_event::RecoveryFlags { drain_p2p: true, ..Default::default() };
-        // read again in a bounded number of passes, then only when something else asks for one
+        // read again at once a few times (each step is two passes), then once a second until it can be read
+        unsafe extern "C" {
+            fn fixture_events_in_a_second_take() -> u32;
+        }
+        // SAFETY: a counter of the single-threaded test adapter.
+        let slow = || unsafe { fixture_events_in_a_second_take() };
         gsp.ask_recovery_refresh();
-        let before = test_event_passes_asked();
+        let (before, _) = (test_event_passes_asked(), slow());
         (0..20).for_each(|_| step(gsp, None));
         assert_eq!(test_event_passes_asked() - before, u32::from(RECOVERY_READ_TRIES));
-        assert!(gsp.recovery.refresh);
+        assert_eq!(slow(), 40 - u32::from(RECOVERY_READ_TRIES));
+        gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_RESET_REQUIRED);
+        step(gsp, Some((1, "0x2 (Node Reboot Required) to 0x1 (GPU Reset Required)")));
+        assert_eq!((slow(), gsp.recovery.refresh, gsp.recovery.tries), (0, false, 0));
+        gsp.wr(PBUS_SW_SCRATCH30, 0xbad0_1100);
         // a boot that cannot read them reports them later, without an announcement
         gsp.recovery.flags = Default::default();
         gsp.first_recovery_action();
@@ -13491,35 +13521,14 @@ fn a_crash_report_of_the_whole_core_gives_gsp_rm_up() {
                     gsp.dma = LinuxDma::from_owned_pci(pci, 47).ok().unwrap();
                 }
                 gsp.pci = pci;
-                gsp.crash_report.alloc_into(&mut gsp.dma, GSP_PAGE).unwrap();
-                // a queue of 1 KiB in the buffer for it, named by scratch group 2
-                let queue = gsp.crash_report.addr();
+                let queue = gsp.test_crash_ring();
                 let io = &mut CrashIo(gsp);
-                io.wr(crashcat::WAYFINDER, 0xdead | 1 << 16 | 2 << 20);
-                io.wr(0x300, queue as u32 | 1 << 3 | aperture::SYSMEM);
-                io.wr(0x304, (queue >> 32) as u32);
-                (io.wr(0x308, 0), io.wr(0x30c, 0));
                 assert_eq!(io.word(aperture::FB, queue), None);
                 assert_eq!(io.word(aperture::SYSMEM, queue + GSP_PAGE), None);
                 look(gsp);
                 assert!(!gsp.fatal && !gsp.crashed && gsp.xid.front().is_none());
-                let report = [
-                    0xdead | 1 << 16 | 6 << 22,
-                    implementer,
-                    0,
-                    0,
-                    0x0503_0000,
-                    containment << 4,
-                    0x1234,
-                    5,
-                ];
-                for (n, first) in [true, false].into_iter().enumerate() {
-                    for (i, word) in report.iter().enumerate() {
-                        let at = (n * 64 + i * 8) as u64;
-                        gsp.crash_report.write(&mut gsp.dma, at, &word.to_le_bytes()).unwrap();
-                    }
-                    let end = (n as u32 + 1) * 64;
-                    gsp.fwr(GSP, 0x308, end);
+                for (n, first) in [(0, true), (1, false)] {
+                    let end = gsp.test_put_crash(n, implementer, containment);
                     look(gsp);
                     assert_eq!(gsp.frd(GSP, 0x30c), end, "the report is consumed");
                     assert_eq!(gsp.xid.front().map(|r| r.xid), Some(crashcat::XID_GSP_ERROR));
@@ -13554,6 +13563,31 @@ fn a_crash_report_of_the_whole_core_gives_gsp_rm_up() {
 
 #[cfg(test)]
 impl Ga10xGsp {
+    /// An empty crash report queue of 1 KiB in the buffer for it, named by scratch group 2; returns its address.
+    fn test_crash_ring(&mut self) -> u64 {
+        self.crash_report.alloc_into(&mut self.dma, GSP_PAGE).unwrap();
+        let queue = self.crash_report.addr();
+        let io = &mut CrashIo(self);
+        use crashcat::Io;
+        io.wr(crashcat::WAYFINDER, 0xdead | 1 << 16 | 2 << 20);
+        io.wr(0x300, queue as u32 | 1 << 3 | crashcat::aperture::SYSMEM);
+        io.wr(0x304, (queue >> 32) as u32);
+        (io.wr(0x308, 0), io.wr(0x30c, 0));
+        queue
+    }
+
+    /// Report `n` in the queue of [`Self::test_crash_ring`]; returns the put pointer behind it.
+    fn test_put_crash(&mut self, n: u32, implementer: u64, containment: u64) -> u32 {
+        let report = [0xdead | 1 << 16 | 6 << 22, implementer, 0, 0, 0x0503_0000, containment << 4, 0x1234, 5];
+        for (i, word) in report.iter().enumerate() {
+            let at = u64::from(n) * 64 + i as u64 * 8;
+            self.crash_report.write(&mut self.dma, at, &word.to_le_bytes()).unwrap();
+        }
+        let end = (n + 1) * 64;
+        self.fwr(GSP, 0x308, end);
+        end
+    }
+
     /// A crash report that takes GSP-RM down.
     pub(crate) fn test_crash(&mut self) {
         self.crash_found(&crashcat::Found::Report(crashcat::Report {
