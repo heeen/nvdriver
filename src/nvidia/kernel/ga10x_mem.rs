@@ -2191,6 +2191,20 @@ impl Ga10xMem {
         })
     }
 
+    /// `kgmmuCheckMemSubsysError_IMPL`: whether an invalidate that waits for the accesses in flight does not end within
+    /// stock's `GPU_TIMEOUT_DEFAULT` of graphics mode. A GPU that is gone from the bus is not stuck. Stock's steps 1 and
+    /// 3 are this same command, and its step 2 is left out (stock divergence SD-40).
+    pub(crate) fn stuck(&self) -> bool {
+        let end = crate::ga10x_gsp::now_ns() + 4_000_000_000;
+        while self.tlb_invalidate(0) == Err(ETIMEDOUT) && self.regs.rd(fw::VF_MMU_INVALIDATE) != u32::MAX {
+            if crate::ga10x_gsp::now_ns() > end {
+                return true;
+            }
+            crate::ga10x_gsp::sleep_us(1_000);
+        }
+        false
+    }
+
     // ---- page-table entries ----
 
     /// A directory entry to a table in video memory (or coherent sysmem on `ZERO_FB`).

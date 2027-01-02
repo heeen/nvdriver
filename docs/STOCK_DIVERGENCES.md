@@ -559,6 +559,22 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gsp_event.rs` (`RecoveryFlags::action`, comment `stock divergence SD-195`); `src/nvidia/kernel/ga10x_gsp.rs` (`refresh_recovery_action`); `src/nvidia/kernel/gsp_route.rs` (`post_recovery_action`, `0x2080_01b2`).
 - **Status**: Open.
 
+### SD-9995: an overflow of the replayable page fault buffer does not ask for a reset
+
+- **Stock:** the kernel side serves the interrupt "replayable fault buffer error" (`kgmmuServiceInterrupt_IMPL`,
+  620.85.02 `kern_gmmu.c:2423`): `kgmmuReportFaultBufferOverflow_GV100` (`kern_gmmu_gv100.c:404`) logs the pointers and
+  the size of the non-replayable buffer, clears that buffer's overflow bit and marks the GPU for reset. The overflow bit
+  of the replayable buffer is cleared by UVM. The non-replayable buffer itself is the firmware's in both drivers.
+- **nvdriver:** does not serve that interrupt. The integrated UVM clears the overflow with its next write of the GET
+  pointer, and the faults that were lost come again with the replay (`src/nvidia/src/uvm/r620_faults.rs`).
+- **Why:** the programs go on, where a reset would end them all.
+- **Stock's likely reason:** its buffer has room for every fault that can wait at once, so an overflow means that the
+  buffer's setup is broken.
+- **Suspect it when:** `nvidia-smi` on stock asks for a reset after page faults and nvdriver does not, or a program
+  with managed memory gets slow and its faults repeat.
+- **Code:** `src/nvidia/src/uvm/r620_faults.rs`, `src/nvidia/src/uvm/r620_irq.rs`.
+- **Status:** Open.
+
 ### SD-9996: a firmware crash is reported without halting the channels first, and always as Xid 120
 
 - **Stock:** `krcRcAndNotifyAllChannels_IMPL` (620.85.02 `kernel_rc.c:644-712`) halts every user channel on GA100 and
@@ -2318,9 +2334,16 @@ Existing entries keep their original numbers.
   still exist at the pass, through the events that exist then: a listener freed or disabled in between gets nothing, an
   event added in between to a subdevice that was armed gets it, a full event queue loses it, and a GPU torn down before
   the pass never posts it (one that slept through the pass posts it after the restore). The subdevice's bound notifier
-  memory is not written (stock's `gpuNotifySubDeviceEvent` writes it first). It is always 119: the hardware-error and
-  heartbeat checks that make stock skip it (580.178.04) or give another number (615.71.09+) are not there, nor is the
-  `UCODE_RESET` that replaces it where TDR is supported. The mark is written only on chips with
+  memory is not written (stock's `gpuNotifySubDeviceEvent` writes it first). It is 119, or 175 when the
+  memory check below fails; the poison, containment and heartbeat checks that make stock skip it (580.178.04) or give
+  another number (615.71.09+) are not there, nor is the `UCODE_RESET` that replaces it where TDR is supported.
+  From 615.71.09 on stock checks at each timeout whether the GPU's memory still answers
+  (`kgmmuCheckMemSubsysError_IMPL`, 620.85.02 `kern_gmmu.c:3375`), and a failure is Xid 175 and gives GSP-RM up at once.
+  nvdriver checks with one TLB invalidate that waits for the accesses in flight, for 4 s. Stock sends that same command
+  twice, and waits 30 s for it while a compute object exists; between the two it flushes on GH100, GB10B, GB10C and GB20x (type 2
+  of the error), which is left out here, so the type is always 1. `RmMemorySubsystemErrorDetection` does not switch the
+  check off. It runs in the event pass and not inside the wait, so a caller may send another request before it, and a GPU
+  that is torn down before the pass is not checked. When the third timeout has given GSP-RM up already, event 119 stands and only the Xid 175 is added. The mark is written only on chips with
   `gpuWritePBusScratch_TU102` (not GB10x and later). The count starts again when GSP-RM is booted again; stock keeps it
   as long as the `OBJRPC` lives.
   An ordinary reply is waited for 10 s (`RPC_TIMEOUT_MS`) and `GSP_INIT_DONE` for 15 s (`INIT_DONE_TIMEOUT_MS`),

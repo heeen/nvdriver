@@ -15767,6 +15767,11 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
             let gpu = g.gpu_id;
             write_rc_notifiers(g, gpu, classes);
             post_gsp_timeouts(g, gpu, classes);
+            if let Some(at) = g.check_memory() {
+                let (d, mut ring_full) = (Delivery::list(nv_rs_core::gpu::gsp_xid::XID_MEMORY_SUBSYSTEM, 0), false);
+                let _ =
+                    notify_subdevices(g, gpu, classes, NV2080_NOTIFIERS_GPU_UNAVAILABLE, &d, &mut ring_full, at);
+            }
             if g.take_gsp_crashed() {
                 fail_channels(g, Some(classes), ChannelsEnd::Crashed);
             }
@@ -20235,7 +20240,8 @@ mod tests {
         // per pass: the timeouts counted before it, the passes they ask for (the third one also for the recovery action),
         // what it posts
         let one_by_one_580 = [(1, 1, &first), (1, 1, &again), (1, 2, &again), (1, 0, &none)];
-        let one_by_one_615 = [(1, 0, &none), (1, 0, &none), (1, 2, &first), (1, 0, &none)];
+        // from 615.71.09 on each one also asks for the check of the memory
+        let one_by_one_615 = [(1, 1, &none), (1, 1, &none), (1, 2, &first), (1, 1, &none)];
         let batched_580 = [(3, 4, &all), (0, 0, &none)];
         for (profile, passes) in [(None, &one_by_one_580[..]), (r615, &one_by_one_615[..]), (None, &batched_580[..])] {
             let _tidy = Tidy(gpu, other_gpu);
@@ -20267,6 +20273,48 @@ mod tests {
                     ga10x::with_test_control_gpu(gpu, gsp, || later_pass(&mut node));
                     assert_eq!(&take_posted_event_data(), want, "profile {profile:?} pass {pass}");
                 }
+            });
+        }
+    }
+
+    /// A request went unanswered with GSP-RM of 615: one pass checks the memory, and gives GSP-RM up only when the
+    /// memory does not answer either. 580 has no such check.
+    #[test]
+    fn a_timeout_with_stuck_memory_gives_gsp_rm_up_at_once() {
+        unsafe extern "C" {
+            fn fixture_tlb_invalidate_stuck(on: bool);
+        }
+        let _regs = RegsFixture::on();
+        struct Tidy;
+        impl Drop for Tidy {
+            fn drop(&mut self) {
+                // SAFETY: a switch of the single-threaded test adapter.
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                nv_rs_core::profile::select(None);
+            }
+        }
+        let _tidy = Tidy;
+        let gpu = 0xd1d3;
+        let r615 = nv_rs_core::profile::PROFILES.iter().position(|p| p.version == "615.71.09");
+        let cases = [
+            (r615, false, true, false),
+            (None, true, true, false),
+            (r615, true, false, false), // all ones: gone from the bus, which is no memory error
+            (r615, true, true, true),
+        ];
+        for (profile, stuck, on_bus, gives_up) in cases {
+            nv_rs_core::profile::select(profile);
+            let mut node = Node::new();
+            crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                gsp.rpc_timed_out();
+                // SAFETY: as above.
+                unsafe { fixture_tlb_invalidate_stuck(stuck) };
+                let _clock = crate::ga10x_gsp::TestClockGuard::set(1);
+                let idle = if on_bus { 0 } else { u32::MAX };
+                crate::ga10x_gsp::Regs(core::ptr::null_mut()).wr(fw::VF_MMU_INVALIDATE, idle);
+                ga10x::with_test_control_gpu(gpu, gsp, || later_pass(&mut node));
+                assert_eq!(gsp.given_up(), gives_up, "{profile:?} {stuck} {on_bus}");
+                assert_eq!(gsp.take_memory_check(), None, "once per timeout");
             });
         }
     }
