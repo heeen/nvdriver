@@ -9394,6 +9394,7 @@ impl Ga10xGsp {
                     return false;
                 }
             };
+            self.check_crash();
             // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone, also after the mailbox
             // was read: no reply-dependent wait, and no suspend that a save can follow. Stock's `_kgspRpcDrainEvents`
             // takes the condition before `_kgspRpcSanityCheck` looks (stock divergence SD-311)
@@ -13483,35 +13484,14 @@ fn a_crash_report_of_the_whole_core_gives_gsp_rm_up() {
                     gsp.dma = LinuxDma::from_owned_pci(pci, 47).ok().unwrap();
                 }
                 gsp.pci = pci;
-                gsp.crash_report.alloc_into(&mut gsp.dma, GSP_PAGE).unwrap();
-                // a queue of 1 KiB in the buffer for it, named by scratch group 2
-                let queue = gsp.crash_report.addr();
+                let queue = gsp.test_crash_ring();
                 let io = &mut CrashIo(gsp);
-                io.wr(crashcat::WAYFINDER, 0xdead | 1 << 16 | 2 << 20);
-                io.wr(0x300, queue as u32 | 1 << 3 | aperture::SYSMEM);
-                io.wr(0x304, (queue >> 32) as u32);
-                (io.wr(0x308, 0), io.wr(0x30c, 0));
                 assert_eq!(io.word(aperture::FB, queue), None);
                 assert_eq!(io.word(aperture::SYSMEM, queue + GSP_PAGE), None);
                 look(gsp);
                 assert!(!gsp.fatal && !gsp.crashed && gsp.xid.front().is_none());
-                let report = [
-                    0xdead | 1 << 16 | 6 << 22,
-                    implementer,
-                    0,
-                    0,
-                    0x0503_0000,
-                    containment << 4,
-                    0x1234,
-                    5,
-                ];
-                for (n, first) in [true, false].into_iter().enumerate() {
-                    for (i, word) in report.iter().enumerate() {
-                        let at = (n * 64 + i * 8) as u64;
-                        gsp.crash_report.write(&mut gsp.dma, at, &word.to_le_bytes()).unwrap();
-                    }
-                    let end = (n as u32 + 1) * 64;
-                    gsp.fwr(GSP, 0x308, end);
+                for (n, first) in [(0, true), (1, false)] {
+                    let end = gsp.test_put_crash(n, implementer, containment);
                     look(gsp);
                     assert_eq!(gsp.frd(GSP, 0x30c), end, "the report is consumed");
                     assert_eq!(gsp.xid.front().map(|r| r.xid), Some(crashcat::XID_GSP_ERROR));
@@ -13546,6 +13526,31 @@ fn a_crash_report_of_the_whole_core_gives_gsp_rm_up() {
 
 #[cfg(test)]
 impl Ga10xGsp {
+    /// An empty crash report queue of 1 KiB in the buffer for it, named by scratch group 2; returns its address.
+    fn test_crash_ring(&mut self) -> u64 {
+        self.crash_report.alloc_into(&mut self.dma, GSP_PAGE).unwrap();
+        let queue = self.crash_report.addr();
+        let io = &mut CrashIo(self);
+        use crashcat::Io;
+        io.wr(crashcat::WAYFINDER, 0xdead | 1 << 16 | 2 << 20);
+        io.wr(0x300, queue as u32 | 1 << 3 | crashcat::aperture::SYSMEM);
+        io.wr(0x304, (queue >> 32) as u32);
+        (io.wr(0x308, 0), io.wr(0x30c, 0));
+        queue
+    }
+
+    /// Report `n` in the queue of [`Self::test_crash_ring`]; returns the put pointer behind it.
+    fn test_put_crash(&mut self, n: u32, implementer: u64, containment: u64) -> u32 {
+        let report = [0xdead | 1 << 16 | 6 << 22, implementer, 0, 0, 0x0503_0000, containment << 4, 0x1234, 5];
+        for (i, word) in report.iter().enumerate() {
+            let at = u64::from(n) * 64 + i as u64 * 8;
+            self.crash_report.write(&mut self.dma, at, &word.to_le_bytes()).unwrap();
+        }
+        let end = (n + 1) * 64;
+        self.fwr(GSP, 0x308, end);
+        end
+    }
+
     /// A crash report that takes GSP-RM down.
     pub(crate) fn test_crash(&mut self) {
         self.crash_found(&crashcat::Found::Report(crashcat::Report {
