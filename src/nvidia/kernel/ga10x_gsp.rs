@@ -23,6 +23,7 @@ use crate::dma::LinuxDma;
 use crate::kernel_vec::AutoKernelVec;
 use crate::pci::{boot_dma_invalidated_for, BootBusMaster, ESTALE};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
+use nv_rs_core::gpu::bar0_poll::{is_pri_error_word, is_pri_fault_word};
 use nv_rs_core::gpu::chip_arch::BootId;
 use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
@@ -1678,19 +1679,19 @@ impl Ga10xGsp {
         self.regs.rd(b + o)
     }
 
-    /// `MAILBOX0 & 0x80000000` (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED) from a read that succeeded: a failed BAR0 read
-    /// or an all-ones word (a GPU off the bus) does not confirm suspension.
+    /// `MAILBOX0 & 0x80000000` (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED) from a read that succeeded: a failed BAR0 read,
+    /// a PRI error word or an all-ones word (a GPU off the bus) does not confirm suspension.
     fn gsp_suspended(&self) -> bool {
         let mut v = u32::MAX;
         let st = unsafe { nv_rs_pci_read32_irq(self.regs.0, u64::from(GSP + 0x040), &mut v) };
-        st == 0 && v != u32::MAX && v & 0x8000_0000 != 0
+        st == 0 && !is_pri_fault_word(v) && v & 0x8000_0000 != 0
     }
 
-    /// `CPUCTL.HALTED` of the falcon at `b`. A failed BAR0 read or an all-ones word (a GPU off the bus) does not
+    /// `CPUCTL.HALTED` of the falcon at `b`. A failed BAR0 read, a PRI error word or all ones (a GPU off the bus) do not
     /// confirm a halt: the falcon may still read its image. Stock's `kflcnWaitForHalt_TU102` tests the bit alone;
     /// its register layer journals an all-ones read as a bad read (`regCheckAndLogReadFailure`).
     fn flcn_halted(&self, b: u32) -> bool {
-        matches!(self.regs.try_rd(b + 0x100), Ok(v) if v != u32::MAX && v & 0x10 != 0)
+        matches!(self.regs.try_rd(b + 0x100), Ok(v) if !is_pri_fault_word(v) && v & 0x10 != 0)
     }
 
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
@@ -5912,7 +5913,19 @@ impl Ga10xGsp {
                     counts[0] += 1;
                 }
                 Command::RegModify { addr, mask, val } => {
-                    self.mask(addr, mask, val);
+                    let cur = self.rd(addr);
+                    // all ones can be a register's value, a PRI error word is not (stock divergence SD-9996)
+                    if is_pri_error_word(cur) {
+                        self.error(
+                            b"sequencer: read failed, register not modified (register, read, mask, value)\0",
+                            u64::from(addr),
+                            u64::from(cur),
+                            u64::from(mask),
+                            u64::from(val),
+                        );
+                        return Err(EIO);
+                    }
+                    self.wr(addr, (cur & !mask) | val);
                     counts[1] += 1;
                 }
                 Command::RegPoll {
@@ -5928,7 +5941,8 @@ impl Ga10xGsp {
                         4_000_000
                     };
                     let _ = self.rd(addr);
-                    if !poll_sleep(us, || self.rd(addr) & mask == val) {
+                    let matches = |word: u32| !is_pri_error_word(word) && word & mask == val;
+                    if !poll_sleep(us, || matches(self.rd(addr))) {
                         self.error(
                             b"sequencer: poll timed out (register, mask, value, now)\0",
                             u64::from(addr),
@@ -7726,10 +7740,7 @@ impl Ga10xGsp {
         }
         if fsp::boots_through_cot(self.fw_family) {
             // kgspTeardown_GH100: the FMC ends GSP-RM and halts the core (RISCV_CPUCTL.HALTED); nothing is reset here
-            let halted = poll_sleep(2_000_000, || {
-                let v = self.frd(GSP, RV + 0x388);
-                v != u32::MAX && v & 0x10 != 0
-            });
+            let halted = poll_sleep(2_000_000, || self.core_halted());
             let values = [RV + 0x388, 0x040, 0x044].map(|r| u64::from(self.frd(GSP, r)));
             self.note(
                 b"unload: GSP halted, RISCV_CPUCTL, mailbox 0, 1\0",

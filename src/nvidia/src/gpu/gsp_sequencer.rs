@@ -5,7 +5,7 @@
 //! `GSP_SEQ_BUF_OPCODE_*` commands for the CPU host to execute privileged BAR0
 //! register writes, read-modify-writes, polls, delays, and Falcon/RISC-V core
 //! reset/start/halt/resume operations.
-use crate::gpu::registers::RegisterIo;
+use crate::gpu::{bar0_poll::is_pri_error_word, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 /// `rpc_run_cpu_sequencer_v17_00` fixed header size (`0x28` bytes: `bufferSizeDWord` + `cmdIndex`
@@ -135,6 +135,10 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
         Command::RegModify { addr, mask, val } => {
             // Exact `_nv041260rm` semantics: `(~mask & cur) | val` (val is not masked).
             let cur = host.read32(addr)?;
+            // All ones can be a register's value, a PRI error word is not (stock divergence SD-9996).
+            if is_pri_error_word(cur) {
+                return Err(crate::rmapi::status::INVALID_STATE);
+            }
             host.write32(addr, (cur & !mask) | val)?;
         }
         Command::RegPoll {
@@ -154,7 +158,9 @@ fn execute_command(host: &mut impl SequencerHost, cmd: Command) -> Result<(), Nv
             let mut elapsed_us = 0u32;
             let mut matched = false;
             loop {
-                if (host.read32(addr)? & mask) == val {
+                // A failed read is no match, but it may pass: registers can be unreachable during a core reset.
+                let word = host.read32(addr)?;
+                if !is_pri_error_word(word) && (word & mask) == val {
                     matched = true;
                     break;
                 }
@@ -346,6 +352,32 @@ mod tests {
         let mut host = FakeHost::new();
         assert_eq!(execute_stream(&mut host, &buf, 1), Err(NvStatus(0x65)));
         assert_eq!(host.delays, 3);
+    }
+
+    #[test]
+    fn a_failed_read_is_not_written_back_and_never_matches_a_poll() {
+        let mut host = FakeHost::new();
+        host.regs.insert(0x110040, 0xbadf_5040);
+        let mut modify = Vec::new();
+        for w in [opcode::REG_MODIFY, 0x110040, 0x0000_00ff, 0x0000_005a] {
+            modify.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(execute_stream(&mut host, &modify, 1), Err(NvStatus(0x40)));
+        assert_eq!(host.regs[&0x110040], 0xbadf_5040);
+
+        // Mask 0 matches any word except a failed read: the poll runs until its time is over.
+        host.regs.insert(0x110040, 0xbadf_5040);
+        let mut poll = Vec::new();
+        for w in [opcode::REG_POLL, 0x110040, 0, 0, 10, 0x65] {
+            poll.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(execute_stream(&mut host, &poll, 1), Err(NvStatus(0x65)));
+        assert!(host.delays > 0);
+        // An open privilege mask reads all ones.
+        host.regs.insert(0x110040, u32::MAX);
+        assert_eq!(execute_stream(&mut host, &poll, 1), Ok(1));
+        assert_eq!(execute_stream(&mut host, &modify, 1), Ok(1));
+        assert_eq!(host.regs[&0x110040], 0xffff_ff5a);
     }
 
     #[test]

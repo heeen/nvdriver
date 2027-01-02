@@ -229,9 +229,10 @@ impl Ga10xGsp {
         self.rpc_inplace(func::ALLOC_MEMORY, buf, len).map(|(status, _)| status)
     }
 
-    fn core_halted(&self) -> bool {
+    /// `RISCV_CPUCTL.HALTED`. A failed read does not confirm a halt: the core may still use system memory.
+    pub(super) fn core_halted(&self) -> bool {
         let v = self.frd(GSP, RV + 0x388);
-        v != u32::MAX && v & 0x10 != 0
+        !is_pri_fault_word(v) && v & 0x10 != 0
     }
 
     /// After a resume that failed: whether the teardown has to ask GSP-RM to stop. Before FSP the teardown resets the
