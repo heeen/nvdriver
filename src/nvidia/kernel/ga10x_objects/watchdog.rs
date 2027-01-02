@@ -157,9 +157,11 @@ fn start(g: &mut Ga10xGpu) {
     }
 }
 
-/// [`stop`] for a channel that is no good.
+/// [`stop`] for a channel that is no good. Only one that never answered counts as a failed try.
 fn drop_channel(g: &mut Ga10xGpu) {
-    g.watchdog.failed = g.watchdog.failed.saturating_add(1);
+    if !g.watchdog.proved {
+        g.watchdog.failed = g.watchdog.failed.saturating_add(1);
+    }
     stop(g);
 }
 
@@ -291,20 +293,22 @@ mod tests {
                     let used = g.mem.int_used;
                     let pages = [(); 4].map(|()| (g.mem.alloc(0x1000, 0x1000).unwrap(), 0x1000));
                     g.objs.chid_set(3, true);
-                    g.watchdog.chan = GoldenTemps { held: true, chid: 3, pages, mthd: 0, mthd_size: 0 };
+                    let chan = GoldenTemps { held: true, chid: 3, pages, mthd: 0, mthd_size: 0 };
+                    (g.watchdog.chan, g.watchdog.proved) = (chan, freed);
                     g.watch_watchdog(3);
                     assert!(!g.watchdog_rc());
                     g.set_watchdog_rc_for_test();
                     assert!(!tick(g, true));
                     assert!(!g.watchdog.live && !g.watchdog_rc());
-                    assert_eq!(g.watchdog.failed, 1);
+                    assert_eq!(g.watchdog.failed, u8::from(!freed), "one that had answered is no failed try");
                     // SAFETY: `gsp` lives until the end of the closure, and `g` does not use it during these calls.
                     let sent = unsafe { &mut *gsp };
                     assert_eq!(sent.test_cmdq_writes(), before + 1);
                     let args = sent.test_cmdq_payload(before, 12);
                     let word = |at| fw::rd32(&args, at).unwrap();
                     assert_eq!([word(0), word(4), word(8)], [WATCHDOG.client, 0, WATCHDOG.client]);
-                    assert_eq!((g.watchdog.chan.held, g.objs.chid_used(3)), (!freed, !freed));
+                    assert_eq!(g.watchdog.chan, if freed { NO_CHANNEL } else { chan });
+                    assert_eq!(g.objs.chid_used(3), !freed);
                     assert_eq!(g.mem.int_used - used, if freed { 0 } else { 4 * 0x1000 });
                     g.objs.chid_set(3, false);
                     g.watchdog.chan = NO_CHANNEL;
