@@ -830,6 +830,15 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
     return fixture_gp102_ee_rc;
 }
 void nv_rs_rmapi_engine_events_later(void) { fixture_gp102_ee_later++; }
+static u32 fixture_events_in_a_second;
+void nv_rs_rmapi_engine_events_in_a_second(void) { fixture_events_in_a_second++; }
+u32 fixture_events_in_a_second_take(void)
+{
+    u32 n = fixture_events_in_a_second;
+
+    fixture_events_in_a_second = 0;
+    return n;
+}
 u32 nv_rs_test_engine_events_later_calls(void) { return fixture_gp102_ee_later; }
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
