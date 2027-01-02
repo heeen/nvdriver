@@ -1394,6 +1394,10 @@ const PBUS_SW_SCRATCH30: u32 = 0x1400 + 30 * 4;
 const SCRATCH30_GPU_RESET_REQUIRED: u32 = 1 << 0;
 const SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED: u32 = 1 << 1;
 
+/// How many event passes in a row are asked for to read marks that cannot be read. Later passes read them again, but
+/// are not asked for.
+const RECOVERY_READ_TRIES: u8 = 10;
+
 /// See [`Ga10xGsp::recovery`]. Plain fields: lives in zero-initialised memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RecoveryState {
@@ -1402,6 +1406,10 @@ pub(crate) struct RecoveryState {
     pub action: u32,
     /// One of its inputs may have changed (`gpuRefreshRecoveryAction_KERNEL` queued its work item).
     pub refresh: bool,
+    /// `GPU_RECOVERY_ACTION_UNKNOWN`: nothing was decided since the boot began; the first action is not announced.
+    pub unknown: bool,
+    /// Event passes in a row that could not read the marks, up to [`RECOVERY_READ_TRIES`].
+    pub tries: u8,
 }
 
 /// Single-slot reply capture for an input-only `GSP_RM_CONTROL` RPC whose caller yields
@@ -3951,7 +3959,7 @@ impl Ga10xGsp {
 
     /// `gpuRefreshRecoveryAction_KERNEL`: the next event pass recomputes the action.
     fn ask_recovery_refresh(&mut self) {
-        self.recovery.refresh = true;
+        (self.recovery.refresh, self.recovery.tries) = (true, 0);
         self.ask_event_pass();
     }
 
@@ -3962,12 +3970,16 @@ impl Ga10xGsp {
     }
 
     /// What `_gpuRefreshRecoveryActionInLock` decides now. `lost`: the GPU does not answer any more and is not read.
-    /// None when the marks cannot be read although the GPU is there.
+    /// None when that depends on the marks and they cannot be read although the GPU is there.
     fn decide_recovery_action(&self, lost: bool) -> Option<u32> {
         let marks = if lost || self.gpu_gone() {
             SCRATCH30_GPU_RESET_REQUIRED
+        } else if let Some(marks) = self.reset_marks() {
+            marks
         } else {
-            self.reset_marks()?
+            // a reboot or a bus reset comes before the marks
+            let action = self.recovery.flags.action(true, false);
+            return (action == self.recovery.flags.action(false, false)).then_some(action);
         };
         // `gpuGetDrainAndResetScratchBit` is not supported on TU10x (`g_gpu_nvoc.c`)
         let turing = self.boot_id.arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
@@ -3975,6 +3987,13 @@ impl Ga10xGsp {
             marks & SCRATCH30_GPU_RESET_REQUIRED != 0,
             marks & SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED != 0 && !turing,
         ))
+    }
+
+    /// `gpuPostConstruct`: what the GPU is marked with already is reported, not announced. Marks that cannot be read are
+    /// read by the event pass after the boot.
+    fn first_recovery_action(&mut self) {
+        (self.recovery.unknown, self.recovery.refresh) = (true, true);
+        let _ = self.refresh_recovery_action(false);
     }
 
     /// `gpuGetRecoveryAction_IMPL`. Nothing else notices at once that the GPU is gone: then this asks for the refresh.
@@ -3995,10 +4014,16 @@ impl Ga10xGsp {
         if !lost && !self.recovery.refresh && !self.gpu_gone() {
             return None;
         }
-        let new = self.decide_recovery_action(lost)?;
-        self.recovery.refresh = false;
+        let Some(new) = self.decide_recovery_action(lost) else {
+            if self.recovery.tries < RECOVERY_READ_TRIES {
+                self.recovery.tries += 1;
+                self.ask_event_pass();
+            }
+            return None;
+        };
+        (self.recovery.refresh, self.recovery.tries) = (false, 0);
         let old = core::mem::replace(&mut self.recovery.action, new);
-        if old == new {
+        if core::mem::take(&mut self.recovery.unknown) || old == new {
             return None;
         }
         let mut text = [0u8; 96];
@@ -6150,8 +6175,7 @@ impl Ga10xGsp {
         let boot0 = self.rd(0);
         let boot42 = self.rd(0xa00);
         self.boot_id = BootId::from_pmc_boot(boot0, boot42);
-        // `gpuPostConstruct`: what the GPU is marked with already is reported, not announced
-        self.recovery.action = self.decide_recovery_action(false).unwrap_or(0);
+        self.first_recovery_action();
         self.fw_family = GspFirmwareChipFamily::from_boot_id(&self.boot_id);
         let mut ver = [0u8; 64];
         let n = {
@@ -13194,7 +13218,27 @@ fn a_changed_recovery_action_is_reported_once() {
         step(gsp, Some((1, "0x4 (Drain and Reset) to 0x1 (GPU Reset Required)")));
         gsp.recovery_action(&nv_rs_core::gpu::gsp_event::base::BASE, 2, true);
         step(gsp, Some((2, "0x1 (GPU Reset Required) to 0x2 (Node Reboot Required)")));
+        // a reboot counts also when the marks cannot be read; a drain does not, a mark would come first
         gsp.recovery.flags = Default::default();
+        gsp.wr(PBUS_SW_SCRATCH30, 0xbad0_1100);
+        gsp.recovery_action(&nv_rs_core::gpu::gsp_event::base::BASE, 2, true);
+        gsp.recovery.action = 0;
+        step(gsp, Some((2, "0x0 (None) to 0x2 (Node Reboot Required)")));
+        gsp.recovery.flags = nv_rs_core::gpu::gsp_event::RecoveryFlags { drain_p2p: true, ..Default::default() };
+        // read again in a bounded number of passes, then only when something else asks for one
+        gsp.ask_recovery_refresh();
+        let before = test_event_passes_asked();
+        (0..20).for_each(|_| step(gsp, None));
+        assert_eq!(test_event_passes_asked() - before, u32::from(RECOVERY_READ_TRIES));
+        assert!(gsp.recovery.refresh);
+        // a boot that cannot read them reports them later, without an announcement
+        gsp.recovery.flags = Default::default();
+        gsp.first_recovery_action();
+        assert!(gsp.recovery.refresh);
+        gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_RESET_REQUIRED);
+        step(gsp, None);
+        assert_eq!((gsp.recovery.action, gsp.recovery.refresh, gsp.recovery.unknown), (1, false, false));
+        gsp.recovery.action = 2;
         gsp.wr(PBUS_SW_SCRATCH30, 0);
         gsp.ask_recovery_refresh();
         step(gsp, Some((0, "0x2 (Node Reboot Required) to 0x0 (None)")));
