@@ -15,7 +15,7 @@ fn base_is_580_178_04_and_every_profile_carries_its_release() {
 }
 
 /// `_gpuRefreshRecoveryActionInLock` (580.178.04 `gpu.c:6976-7050`, 620.85.02 `gpu.c:7501-7610`): the reboot flags
-/// first, then BUS_RESET, then DRAIN_P2P, else NONE.
+/// first, then BUS_RESET, a GPU to reset, DRAIN_AND_RESET, DRAIN_P2P, else NONE.
 #[test]
 fn recovery_action_follows_the_refresh_order() {
     let f = |drain_p2p, gpu_reboot, bus_reset, os_reboot, system_reboot| {
@@ -26,9 +26,26 @@ fn recovery_action_follows_the_refresh_order() {
             os_reboot,
             system_reboot,
         }
-        .action()
+        .action(false, false)
     };
-    assert_eq!(RecoveryFlags::default().action(), 0);
+    let (none, drain_p2p) = (
+        RecoveryFlags::default(),
+        RecoveryFlags {
+            drain_p2p: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(none.action(false, false), 0);
+    for flags in [none, drain_p2p] {
+        assert_eq!(flags.action(true, false), 1);
+        assert_eq!(flags.action(true, true), 1);
+        assert_eq!(flags.action(false, true), 4);
+    }
+    let bus_reset = RecoveryFlags {
+        bus_reset: true,
+        ..Default::default()
+    };
+    assert_eq!(bus_reset.action(true, true), 6);
     assert_eq!(f(true, false, false, false, false), 3);
     assert_eq!(f(true, false, true, false, false), 6);
     assert_eq!(f(true, true, true, false, false), 2);

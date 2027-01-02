@@ -141,6 +141,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
+    fn nv_rs_rmapi_engine_events_in_a_second();
     fn nv_rs_rmapi_lock_is_contended() -> bool;
     fn nv_rs_pci_check_bar0_write32(pci: *mut c_void, offset: u64) -> i32;
 }
@@ -1389,11 +1390,29 @@ fn retain_untaken<T: Copy>(
     *head = 0;
 }
 
+/// `NV_PBUS_SW_SCRATCH(30)`, which keeps its value until the GPU is reset. `gpuWritePBusScratch_TU102` and, from GB10x
+/// on, `_GB100` (`NV_PBUS0_PRI_BASE` 0x1000 + `NV_PBUS_ZB_SW_SCRATCH(30)`) reach the same address.
+const PBUS_SW_SCRATCH30: u32 = 0x1400 + 30 * 4;
+const SCRATCH30_GPU_RESET_REQUIRED: u32 = 1 << 0;
+const SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED: u32 = 1 << 1;
+
+/// How many event passes in a row are asked for at once to read marks that cannot be read. After that it is one a second.
+const RECOVERY_READ_TRIES: u8 = 10;
+
 /// See [`Ga10xGsp::recovery`]. Plain fields: lives in zero-initialised memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RecoveryState {
     pub flags: nv_rs_core::gpu::gsp_event::RecoveryFlags,
-    pub refreshes: u32,
+    /// `currentRecoveryAction`: the action reported last ([`Ga10xGsp::refresh_recovery_action`]).
+    pub action: u32,
+    /// One of its inputs may have changed (`gpuRefreshRecoveryAction_KERNEL` queued its work item).
+    pub refresh: bool,
+    /// `GPU_RECOVERY_ACTION_UNKNOWN`: nothing was decided since the boot began; the first action is not announced.
+    pub unknown: bool,
+    /// Event passes in a row that could not read the marks, up to [`RECOVERY_READ_TRIES`].
+    pub tries: u8,
+    /// The GPU needs a reset, but the mark that says so is not written yet: its register could not be read.
+    pub mark_owed: bool,
 }
 
 /// Single-slot reply capture for an input-only `GSP_RM_CONTROL` RPC whose caller yields
@@ -3901,16 +3920,14 @@ impl Ga10xGsp {
     }
 
     /// `_kgspRpcGspEventRecoveryAction`: the type by the release's member name; an unknown one is
-    /// NV_ERR_INVALID_PARAMETER. The flags give the action GET_RECOVERY_ACTION reports
-    /// ([`nv_rs_core::gpu::gsp_event::RecoveryFlags::action`]); the Xid 154 and the NVML event stock raises when the
-    /// action changes are not ported (stock divergence SD-195).
+    /// NV_ERR_INVALID_PARAMETER. A known one asks for [`Self::refresh_recovery_action`]; stock leaves that out when the
+    /// flag had the value already, which changes nothing.
     fn recovery_action(&mut self, abi: &nv_rs_core::gpu::gsp_event::RpcAbi, kind: u32, value: bool) {
         let r = &mut self.recovery;
         // names compared with `name_eq`: a string `match` calls `memcmp` through the GOT in the kernel object
         let ty = abi.recovery_type(kind).unwrap_or("");
         let is = |s: &str| nv_rs_core::gpu::gsp_event::name_eq(ty, s);
         let known = if is("REFRESH") {
-            r.refreshes = r.refreshes.wrapping_add(1);
             true
         } else if is("GPU_DRAIN_P2P") {
             r.flags.drain_p2p = value;
@@ -3937,9 +3954,99 @@ impl Ga10xGsp {
         };
         if known {
             self.note(what, u64::from(kind), u64::from(value), 0, 0);
+            self.ask_recovery_refresh();
         } else {
             self.error(what, u64::from(kind), u64::from(value), 0, 0);
         }
+    }
+
+    /// `gpuRefreshRecoveryAction_KERNEL`: the next event pass recomputes the action.
+    fn ask_recovery_refresh(&mut self) {
+        (self.recovery.refresh, self.recovery.tries) = (true, 0);
+        self.ask_event_pass();
+    }
+
+    /// `NV_PBUS_SW_SCRATCH(30)`; none when it cannot be read.
+    fn reset_marks(&self) -> Option<u32> {
+        let v = self.regs.try_rd(PBUS_SW_SCRATCH30).ok()?;
+        (!nv_rs_core::gpu::bar0_poll::is_pri_error_word(v)).then_some(v)
+    }
+
+    /// What `_gpuRefreshRecoveryActionInLock` decides now. `lost`: the GPU does not answer any more and is not read.
+    /// None when that depends on the marks and they cannot be read although the GPU is there.
+    fn decide_recovery_action(&self, lost: bool) -> Option<u32> {
+        let marks = if lost || self.recovery.mark_owed || self.gpu_gone() {
+            SCRATCH30_GPU_RESET_REQUIRED
+        } else if let Some(marks) = self.reset_marks() {
+            marks
+        } else {
+            // a reboot or a bus reset comes before the marks
+            let action = self.recovery.flags.action(true, false);
+            return (action == self.recovery.flags.action(false, false)).then_some(action);
+        };
+        // `gpuGetDrainAndResetScratchBit` is not supported on TU10x (`g_gpu_nvoc.c`)
+        let turing = self.boot_id.arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+        Some(self.recovery.flags.action(
+            marks & SCRATCH30_GPU_RESET_REQUIRED != 0,
+            marks & SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED != 0 && !turing,
+        ))
+    }
+
+    /// `gpuPostConstruct`: what the GPU is marked with already is reported, not announced. Marks that cannot be read are
+    /// read by the event pass after the boot.
+    fn first_recovery_action(&mut self) {
+        (self.recovery.unknown, self.recovery.refresh) = (true, true);
+        let _ = self.refresh_recovery_action(false);
+    }
+
+    /// `gpuGetRecoveryAction_IMPL`. Nothing else notices at once that the GPU is gone: then this asks for the refresh.
+    pub(crate) fn current_recovery_action(&mut self) -> u32 {
+        if self.gpu_gone()
+            && let Some(now) = self.decide_recovery_action(true)
+            && now != self.recovery.action
+        {
+            self.ask_recovery_refresh();
+            return now;
+        }
+        self.recovery.action
+    }
+
+    /// `_gpuRefreshRecoveryActionInLock`, when one was asked for or the GPU is `lost` or gone: a changed action becomes the
+    /// current one and gets its Xid 154. Returns it for the caller to post (`NV2080_NOTIFIERS_GPU_RECOVERY_ACTION`).
+    pub(crate) fn refresh_recovery_action(&mut self, lost: bool) -> Option<u32> {
+        if !lost && !self.recovery.refresh && !self.gpu_gone() {
+            return None;
+        }
+        let there = !lost && !self.gpu_gone();
+        if self.recovery.mark_owed && there {
+            self.mark_for_reset();
+        }
+        let new = self.decide_recovery_action(lost);
+        self.recovery.refresh = new.is_none() || (self.recovery.mark_owed && there);
+        if !self.recovery.refresh {
+            self.recovery.tries = 0;
+        } else if self.recovery.tries < RECOVERY_READ_TRIES {
+            self.recovery.tries += 1;
+            self.ask_event_pass();
+        } else {
+            // SAFETY: takes no arguments and only queues a delayed work item (rmapi_node.c).
+            unsafe { nv_rs_rmapi_engine_events_in_a_second() };
+        }
+        let new = new?;
+        let old = core::mem::replace(&mut self.recovery.action, new);
+        if core::mem::take(&mut self.recovery.unknown) || old == new {
+            return None;
+        }
+        let mut text = [0u8; 96];
+        let len = gsp_xid::recovery_action_text(&mut text, old, new, gmc_active());
+        self.os_error_log(&gsp_xid::OsErrorLog {
+            xid: gsp_xid::XID_RECOVERY_ACTION_CHANGED,
+            prev_xid: 0,
+            runlist: 0,
+            chid: u32::MAX,
+            text: &text[..len],
+        });
+        Some(new)
     }
 
     /// Queues an RC for [`crate::ga10x_objects::rc_triggered`] and asks for an event pass. Only a failed allocation
@@ -4074,16 +4181,6 @@ impl Ga10xGsp {
         }
     }
 
-    /// The chips whose `gpuWritePBusScratch` is `gpuWritePBusScratch_TU102` (`NV_PBUS_SW_SCRATCH(i)` at
-    /// `0x1400 + 4 * i`): TU10x, GA10x, AD10x, GH100. GB10x and later use `gpuWritePBusScratch_GB100`.
-    fn pbus_scratch_tu102(&self) -> bool {
-        use nv_rs_core::gpu::chip_arch::ArchFamily;
-        matches!(
-            self.boot_id.arch_family(),
-            Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Hopper | ArchFamily::Ada)
-        )
-    }
-
     /// GSP-RM asked for an `ECC_NOTIFIER_WRITE_ACK`: it says that the notifiers of the RCs before the request are
     /// written, so the ack waits with the last queued one, whatever comes after it. It takes no room in the queue.
     fn owe_ecc_ack(&mut self) {
@@ -4098,14 +4195,20 @@ impl Ga10xGsp {
         *acks = acks.saturating_add(1);
     }
 
-    /// `gpuMarkDeviceForReset` (`NV_PBUS_SW_SCRATCH(30)` GPU_RESET_REQUIRED, `gpuSetResetScratchBit_GP100` via
-    /// `gpuWritePBusScratch_TU102`) and `bFatalError`.
+    /// `gpuSetResetScratchBit_GP100`. The mark stays owed while the register cannot be read or written.
+    fn mark_for_reset(&mut self) {
+        let io = PciRegIo(self.pci, self.teardown_writes());
+        let written = self
+            .reset_marks()
+            .is_some_and(|v| io.write(PBUS_SW_SCRATCH30, v | SCRATCH30_GPU_RESET_REQUIRED) == 0);
+        self.recovery.mark_owed = !written;
+    }
+
+    /// `gpuMarkDeviceForReset` and `bFatalError`.
     fn fatal_for_reset(&mut self) {
-        if self.pbus_scratch_tu102() {
-            let v = self.rd(0x1400 + 30 * 4);
-            self.wr(0x1400 + 30 * 4, v | 1);
-        }
+        self.mark_for_reset();
         self.fatal = true;
+        self.ask_recovery_refresh();
     }
 
     /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
@@ -4132,7 +4235,7 @@ impl Ga10xGsp {
         };
         if owes && let Some(free) = self.timeout_events.iter_mut().find(|at| **at == 0) {
             *free = next_event_order();
-            self.ask_timeout_events();
+            self.ask_event_pass();
         }
         if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
             self.error(
@@ -4146,9 +4249,10 @@ impl Ga10xGsp {
         }
     }
 
-    /// Asks for an event pass while a timeout owes its event: a GSP-RM that stopped answering raises no interrupt.
-    pub(crate) fn ask_timeout_events(&self) {
-        if self.timeout_events[0] != 0 {
+    /// Asks for an event pass while a timeout owes its event or the recovery action is to be recomputed: a GSP-RM that
+    /// stopped answering raises no interrupt.
+    pub(crate) fn ask_event_pass(&self) {
+        if self.timeout_events[0] != 0 || self.recovery.refresh {
             // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
             // event work (`schedule_delayed_work`, rmapi_node.c); it takes no RM API mutex.
             unsafe { nv_rs_rmapi_engine_events_later() };
@@ -6102,6 +6206,7 @@ impl Ga10xGsp {
         let boot0 = self.rd(0);
         let boot42 = self.rd(0xa00);
         self.boot_id = BootId::from_pmc_boot(boot0, boot42);
+        self.first_recovery_action();
         self.fw_family = GspFirmwareChipFamily::from_boot_id(&self.boot_id);
         let mut ver = [0u8; 64];
         let n = {
@@ -9051,6 +9156,11 @@ impl Ga10xGsp {
         match gsp_gmc::static_info_for_ga10x(s) {
             Some(v) => {
                 self.static_gmc = v;
+                // `gpuStatePostLoad`: gpuSetRecoveryBusReset
+                if v.bus_reset_required {
+                    self.recovery.flags.bus_reset = true;
+                    self.ask_recovery_refresh();
+                }
                 self.reserved_gmc = nv_rs_core::gpu::fb_heap_gmc::ReservedRegions::of(s.regions());
             }
             None => {
@@ -11176,19 +11286,20 @@ fn recovery_events_set_the_flags_of_their_release() {
     let gsp = state.get();
     gsp.recovery_action(&BASE, 3, true);
     assert_eq!(gsp.recovery.flags, RecoveryFlags { gpu_reboot: true, ..Default::default() });
-    assert_eq!(gsp.recovery.flags.action(), 2);
+    assert_eq!(gsp.recovery.flags.action(false, false), 2);
     gsp.recovery_action(&BASE, 3, false);
     gsp.recovery_action(&BASE, 2, true);
     assert_eq!(gsp.recovery.flags, RecoveryFlags { os_reboot: true, ..Default::default() });
     gsp.recovery_action(&BASE, 2, false);
-    assert_eq!(gsp.recovery.flags.action(), 0);
+    assert_eq!(gsp.recovery.flags.action(false, false), 0);
     gsp.recovery_action(r615, 4, true);
     assert_eq!(gsp.recovery.flags, RecoveryFlags { bus_reset: true, ..Default::default() });
-    assert_eq!(gsp.recovery.flags.action(), 6);
+    assert_eq!(gsp.recovery.flags.action(false, false), 6);
     gsp.recovery_action(r615, 3, true);
-    assert_eq!(gsp.recovery.flags.action(), 7);
+    assert_eq!(gsp.recovery.flags.action(false, false), 7);
+    gsp.recovery.refresh = false;
     gsp.recovery_action(r615, 0, true);
-    assert_eq!(gsp.recovery.refreshes, 1);
+    assert!(gsp.recovery.refresh);
 }
 
 #[cfg(test)]
@@ -13092,4 +13203,114 @@ mod log_mirror_tests {
         assert_eq!(super::LOG_RETAIN_SLOTS, crate::gpu_registry::MAX_GPUS);
         assert!(super::LOG_RETAIN_SLOTS > crate::ga10x::MAX_GPUS);
     }
+}
+
+/// `_gpuRefreshRecoveryActionInLock`: a mark in the scratch register, a flag and the loss of the GPU change the action
+/// once each, with one Xid 154; the drain-and-reset mark does not count on TU10x.
+#[cfg(test)]
+#[test]
+fn a_changed_recovery_action_is_reported_once() {
+    let last_xid_line = || {
+        let mut line = [0u8; gsp_xid::LINE_BYTES];
+        // SAFETY: the adapter writes at most the passed length.
+        let n = unsafe { nv_rs_test_last_xid_line(line.as_mut_ptr(), line.len() as u32) };
+        std::string::String::from_utf8_lossy(&line[..n as usize]).into_owned()
+    };
+    with_test_rm_replies(&[], |gsp| {
+        // SAFETY: a switch of the single-threaded test adapter.
+        unsafe { fixture_gsp_regs(true) };
+        let step = |gsp: &mut Ga10xGsp, want: Option<(u32, &str)>| {
+            let _ = last_xid_line();
+            assert_eq!(gsp.refresh_recovery_action(false), want.map(|w| w.0));
+            gsp.log_xids(0x0000_0100, true, |_| None);
+            let text = want.map(|w| std::format!("NVRM: Xid (PCI:0000:01:00): 154, GPU recovery action changed from {}", w.1));
+            assert_eq!(last_xid_line(), text.unwrap_or_default());
+            // nothing asked for another look
+            assert_eq!(gsp.refresh_recovery_action(false), None);
+        };
+        gsp.set_test_boot42(0x1640_00a1); // TU104
+        gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED);
+        gsp.ask_recovery_refresh();
+        step(gsp, None);
+        gsp.set_test_boot42(0x1720_00a1); // GA102
+        // an error word is no mark, and the refresh stays owed
+        gsp.wr(PBUS_SW_SCRATCH30, 0xbad0_0003);
+        gsp.ask_recovery_refresh();
+        step(gsp, None);
+        gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED);
+        step(gsp, Some((4, "0x0 (None) to 0x4 (Drain and Reset)")));
+        // a mark that cannot be written yet counts already, and is written when the register can be read
+        gsp.wr(PBUS_SW_SCRATCH30, 0xbad0_0003);
+        gsp.fatal_for_reset();
+        step(gsp, Some((1, "0x4 (Drain and Reset) to 0x1 (GPU Reset Required)")));
+        assert_eq!((gsp.rd(PBUS_SW_SCRATCH30), gsp.recovery.refresh), (0xbad0_0003, true));
+        gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED);
+        unsafe extern "C" {
+            fn fixture_gsp_write_fails(offset: u64);
+        }
+        // SAFETY: a switch of the single-threaded test adapter.
+        unsafe { fixture_gsp_write_fails(u64::from(PBUS_SW_SCRATCH30)) };
+        step(gsp, None);
+        assert_eq!((gsp.rd(PBUS_SW_SCRATCH30), gsp.recovery.refresh), (2, true));
+        // SAFETY: as above.
+        unsafe { fixture_gsp_write_fails(0) };
+        step(gsp, None);
+        assert_eq!((gsp.rd(PBUS_SW_SCRATCH30), gsp.recovery.refresh), (3, false));
+        gsp.recovery_action(&nv_rs_core::gpu::gsp_event::base::BASE, 2, true);
+        step(gsp, Some((2, "0x1 (GPU Reset Required) to 0x2 (Node Reboot Required)")));
+        // a reboot counts also when the marks cannot be read; a drain does not, a mark would come first
+        gsp.recovery.flags = Default::default();
+        gsp.wr(PBUS_SW_SCRATCH30, 0xbad0_1100);
+        gsp.recovery_action(&nv_rs_core::gpu::gsp_event::base::BASE, 2, true);
+        gsp.recovery.action = 0;
+        step(gsp, Some((2, "0x0 (None) to 0x2 (Node Reboot Required)")));
+        gsp.recovery.flags = nv_rs_core::gpu::gsp_event::RecoveryFlags { drain_p2p: true, ..Default::default() };
+        // read again at once a few times (each step is two passes), then once a second until it can be read
+        unsafe extern "C" {
+            fn fixture_events_in_a_second_take() -> u32;
+        }
+        // SAFETY: a counter of the single-threaded test adapter.
+        let slow = || unsafe { fixture_events_in_a_second_take() };
+        gsp.ask_recovery_refresh();
+        let (before, _) = (test_event_passes_asked(), slow());
+        (0..20).for_each(|_| step(gsp, None));
+        assert_eq!(test_event_passes_asked() - before, u32::from(RECOVERY_READ_TRIES));
+        assert_eq!(slow(), 40 - u32::from(RECOVERY_READ_TRIES));
+        gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_RESET_REQUIRED);
+        step(gsp, Some((1, "0x2 (Node Reboot Required) to 0x1 (GPU Reset Required)")));
+        assert_eq!((slow(), gsp.recovery.refresh, gsp.recovery.tries), (0, false, 0));
+        gsp.wr(PBUS_SW_SCRATCH30, 0xbad0_1100);
+        // a boot that cannot read them reports them later, without an announcement
+        gsp.recovery.flags = Default::default();
+        gsp.first_recovery_action();
+        assert!(gsp.recovery.refresh);
+        gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_RESET_REQUIRED);
+        step(gsp, None);
+        assert_eq!((gsp.recovery.action, gsp.recovery.refresh, gsp.recovery.unknown), (1, false, false));
+        gsp.recovery.action = 2;
+        gsp.wr(PBUS_SW_SCRATCH30, 0);
+        gsp.ask_recovery_refresh();
+        step(gsp, Some((0, "0x2 (Node Reboot Required) to 0x0 (None)")));
+        // a GPU that is gone is not read; the query of the action finds it out and asks for the refresh, once
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_remove(pci: *mut c_void);
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+        }
+        // SAFETY: the fixture's handle is owned here until the close below.
+        gsp.pci = unsafe { fixture_pci_create() };
+        assert_eq!(gsp.current_recovery_action(), 0);
+        // SAFETY: as above.
+        unsafe { fixture_pci_remove(gsp.pci) };
+        assert_eq!((gsp.current_recovery_action(), gsp.recovery.refresh), (1, true));
+        assert_eq!(gsp.refresh_recovery_action(false), Some(1));
+        assert_eq!((gsp.current_recovery_action(), gsp.recovery.refresh), (1, false));
+        // SAFETY: as above; nothing holds the handle any more.
+        assert_eq!(unsafe { fixture_pci_close(core::mem::replace(&mut gsp.pci, ptr::null_mut())) }, 0);
+        gsp.recovery.action = 0;
+        assert_eq!(gsp.refresh_recovery_action(true), Some(1));
+        assert_eq!(gsp.refresh_recovery_action(true), None);
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
+    });
 }

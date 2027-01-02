@@ -388,7 +388,8 @@ impl XidQueue {
         if queued.is_none() {
             r.new_lifetime();
         }
-        if queued.is_none() && !e.text.is_empty() {
+        // GSP-RM sends no RC for the kernel side's own report, and it may come between a log and its RC
+        if queued.is_none() && !e.text.is_empty() && e.xid != XID_RECOVERY_ACTION_CHANGED {
             // A new report: its RC is still to come and adds no line. A replaced RC report already was that RC.
             self.texted = has_channel;
             self.texted_xid = e.xid;
@@ -576,6 +577,41 @@ impl XidQueue {
         self.count += 1;
         Some(i)
     }
+}
+
+/// `GPU_RECOVERY_ACTION_CHANGED` (`nverror.h`).
+pub const XID_RECOVERY_ACTION_CHANGED: u32 = 154;
+
+/// Writes the text `_gpuRefreshRecoveryActionInLock` logs as Xid 154 into `out` and returns its length. The names are
+/// `_gpuRecoveryActionName`'s of 580.178.04 (`gpu.c:6921`), or with `r615` `gpuRecoveryActionName_IMPL`'s of 615.71.09
+/// and later (620.85.02 `gpu.c:7439`).
+pub fn recovery_action_text(out: &mut [u8], from: u32, to: u32, r615: bool) -> usize {
+    let name = |action| -> &'static [u8] {
+        match (action, r615) {
+            (0, _) => b"None",
+            (1, false) => b"GPU Reset Required",
+            (1, true) => b"PF FLR",
+            (2, false) => b"Node Reboot Required",
+            (2, true) => b"OS Reboot",
+            (3, _) => b"Drain P2P",
+            (4, _) => b"Drain and Reset",
+            (6, true) => b"Bus Reset",
+            (7, true) => b"System Reboot",
+            _ => b"Unknown",
+        }
+    };
+    let mut w = Line { out, len: 0 };
+    for (before, action) in [
+        (&b"GPU recovery action changed from 0x"[..], from),
+        (b" to 0x", to),
+    ] {
+        w.put(before);
+        w.hex(u64::from(action), 1);
+        w.put(b" (");
+        w.put(name(action));
+        w.put(b")");
+    }
+    w.len
 }
 
 /// Writes `krcReportXid_IMPL`'s line for `r` (no trailing newline) into `out`, truncated to its length, and returns

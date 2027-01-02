@@ -2501,16 +2501,21 @@ impl Ga10xGpu {
         }
     }
 
-    /// `NV2080_CTRL_GPU_RECOVERY_ACTION` from the recovery flags GSP-RM's events set (`gpuGetRecoveryAction_IMPL`);
-    /// NONE before GSP-RM runs.
-    pub(crate) fn recovery_action(&self) -> u32 {
+    /// The current `NV2080_CTRL_GPU_RECOVERY_ACTION` (`gpuGetRecoveryAction_IMPL`); NONE before GSP-RM runs.
+    pub(crate) fn recovery_action(&mut self) -> u32 {
         if self.gsp.is_null() {
             0
         } else {
-            // SAFETY: a non-null `gsp` points to this GPU's live `Ga10xGsp` (as in the accessors around it); the
-            // flags are plain data read by value.
-            unsafe { (*self.gsp).recovery.flags.action() }
+            // SAFETY: a non-null `gsp` points to this GPU's live `Ga10xGsp` (as in the accessors around it);
+            // `&mut self` holds the GPU exclusively for the call.
+            unsafe { (*self.gsp).current_recovery_action() }
         }
+    }
+
+    /// [`crate::ga10x_gsp::Ga10xGsp::refresh_recovery_action`]; none without a GSP-RM.
+    pub(crate) fn refresh_recovery_action(&mut self, lost: bool) -> Option<u32> {
+        // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+        (!self.gsp.is_null()).then(|| unsafe { (*self.gsp).refresh_recovery_action(lost) }).flatten()
     }
 
     pub(crate) fn scrub_rc_pending(&self) -> bool {
@@ -7393,7 +7398,7 @@ fn run_sleep_restore(gpu_id: u32, wake_fn: impl FnOnce(&mut Ga10xGpu) -> i32) ->
         } else if !g.gsp.is_null() {
             // An event pass that ran while the slot slept skipped this GPU.
             // SAFETY: as in `peek_rc_notify`; the slot is still `SLEEPING`, so `g` is the only reference.
-            unsafe { (*g.gsp).ask_timeout_events() };
+            unsafe { (*g.gsp).ask_event_pass() };
         }
         s.state.store(ACTIVE, Ordering::SeqCst);
         return rc;
@@ -8370,6 +8375,8 @@ fn boot(
             }
             // Xids an init RPC wait queued while the slot was BOOTING: the event retry found no published GPU then
             unsafe { (*h.get().gsp).xids_later() };
+            // SAFETY: as above; a recovery action its boot changed was skipped the same way
+            unsafe { (*h.get().gsp).ask_event_pass() };
             let _ = h.into_raw();
             {
                 let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
@@ -10513,6 +10520,9 @@ mod tests {
 
     #[test]
     fn sleep_save_and_restore_fence_lockless_irq_readers_and_block_failed_restore() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
         let _guard = test_quarantine_lock();
         reset_slots_for_test();
         let gpu_id = 0x0007_0204u32;
@@ -10601,9 +10611,13 @@ mod tests {
                 assert_eq!(run_sleep_save(gpu_id, |_| 0), 0);
                 assert_eq!(run_sleep_restore(gpu_id, |_| 0), 0);
                 assert_eq!(asked(), before + 1);
-                // oldest first, each once
+                // oldest first, each once; the third marks the GPU for reset
                 let g = get(gpu_id).unwrap();
+                // SAFETY: a switch of the test adapter; no other thread runs here.
+                unsafe { fixture_gsp_regs(true) };
                 (0..2).for_each(|_| g.test_gsp().rpc_timed_out());
+                // SAFETY: as above.
+                unsafe { fixture_gsp_regs(false) };
                 let owed = [(); 4].map(|()| g.take_gsp_timeout_event());
                 assert!(matches!(owed, [Some(a), Some(b), Some(c), None] if a < b && b < c), "{owed:?}");
 

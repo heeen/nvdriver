@@ -830,6 +830,15 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
     return fixture_gp102_ee_rc;
 }
 void nv_rs_rmapi_engine_events_later(void) { fixture_gp102_ee_later++; }
+static u32 fixture_events_in_a_second;
+void nv_rs_rmapi_engine_events_in_a_second(void) { fixture_events_in_a_second++; }
+u32 fixture_events_in_a_second_take(void)
+{
+    u32 n = fixture_events_in_a_second;
+
+    fixture_events_in_a_second = 0;
+    return n;
+}
 u32 nv_rs_test_engine_events_later_calls(void) { return fixture_gp102_ee_later; }
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
@@ -2409,6 +2418,9 @@ int nv_rs_pci_check_bar0_write32(void *pci, u64 offset)
         return -ERANGE;
     return 0;
 }
+/* Writes of this register fail from now on, as while PCI error recovery blocks them; 0: none. */
+static u64 gsp_write_fail_offset;
+void fixture_gsp_write_fails(u64 offset) { gsp_write_fail_offset = offset; }
 int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
                                 void (*before_write)(void *), void *ctx)
 {
@@ -2422,7 +2434,7 @@ int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
     }
     if (gsp_regs_refuse(pci))
         abort();
-    if (gsp_regs_removed(pci))
+    if (gsp_regs_removed(pci) || (gsp_write_fail_offset && offset == gsp_write_fail_offset))
         return -ENODEV;
     if (gsp_regs_on) {
         if (before_write)

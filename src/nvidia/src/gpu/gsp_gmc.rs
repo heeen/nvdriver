@@ -2891,6 +2891,7 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
             gcoff_legacy: s.power[3],
         },
         mig_supported: s.misc[0],
+        bus_reset_required: s.misc[5],
         ..crate::gpu::ga10x_gsp::StaticInfo::default()
     };
     let gid = &s.gid[..16];
