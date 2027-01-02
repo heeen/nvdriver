@@ -7,7 +7,8 @@ use std::vec::Vec;
 struct Core {
     regs: BTreeMap<u32, u32>,
     ring: Vec<u64>,
-    readable: bool,
+    /// How many words can be read from the start of the ring.
+    readable: usize,
 }
 
 impl Io for Core {
@@ -19,7 +20,8 @@ impl Io for Core {
     }
     fn word(&mut self, aperture: u32, at: u64) -> Option<u64> {
         assert_eq!(aperture, aperture::DMEM);
-        self.readable.then(|| self.ring[(at - 0x2400) as usize / 8])
+        let i = (at - 0x2400) as usize / 8;
+        (i < self.readable).then(|| self.ring[i])
     }
 }
 
@@ -49,7 +51,7 @@ impl Core {
         Self {
             regs: BTreeMap::from([(WAYFINDER, 0xdead | 1 << 16 | group << 20), (base, L1)]),
             ring: std::vec![0; 128],
-            readable: true,
+            readable: 128,
         }
     }
     /// Writes `words` at the word `at` of the ring, around its end.
@@ -198,11 +200,16 @@ fn a_ring_without_a_report_is_skipped_and_a_bad_one_said_once() {
         assert!(matches!(r.next(&mut core), Some(Found::NoRing(..))));
         assert_eq!(r.next(&mut core), None);
     }
-    let mut core = Core::new(2);
-    (core.readable, _) = (false, core.regs.insert(0x308, 64));
-    let mut r = Reader::default();
-    assert!(matches!(r.next(&mut core), Some(Found::NoRing(..))));
-    assert_eq!(r.next(&mut core), None);
+    // a word that cannot be read is no value: not of the header, and not of a field
+    for readable in [0, 1, 4, 7] {
+        let mut core = Core::new(2);
+        core.put(0, &report(LIBOS3, 4, 1, 0x1234));
+        (core.readable, _) = (readable, core.regs.insert(0x308, 64));
+        let mut r = Reader::default();
+        assert!(matches!(r.next(&mut core), Some(Found::NoRing(..))));
+        assert_eq!(r.next(&mut core), None);
+        assert!(!core.regs.contains_key(&0x30c), "not consumed");
+    }
 }
 
 /// Whatever the ring and the registers hold, the reader ends and never leaves the ring.

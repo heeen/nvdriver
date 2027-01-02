@@ -210,6 +210,25 @@ impl Ring {
                 .wrapping_add(u64::from((get + index * 8) % self.size)),
         )
     }
+
+    /// What is at the front of the `used` words, and the get pointer behind it; `None` when a word of it cannot be read.
+    fn front(&self, io: &mut impl Io, get: u32, put: u32, used: u32) -> Option<(Found, u32)> {
+        let header = self.word(io, get, 0)?;
+        let valid = used >= REPORT_WORDS
+            && is_report(header)
+            && matches!(payload_words(header), Some(n) if n == REPORT_WORDS - 1);
+        if !valid {
+            return Some((Found::Skipped(header), put));
+        }
+        let r = Report {
+            implementer: self.word(io, get, 1)?,
+            source_id: self.word(io, get, 4)?,
+            source_cause: self.word(io, get, 5)?,
+            pc: self.word(io, get, 6)?,
+            data: self.word(io, get, 7)?,
+        };
+        Some((Found::Report(r), end_of_report(self, io, get, used)))
+    }
 }
 
 /// The consumer of one core's reports (`CrashCatEngine`). A new boot of the core needs a new one.
@@ -287,28 +306,12 @@ impl Reader {
         } else {
             ring.size - get + put
         } / 8;
-        let Some(header) = ring.word(io, get, 0) else {
+        let Some((found, next)) = ring.front(io, get, put, used) else {
             *self = Self::Closed;
             return Some(Found::NoRing(
                 io.rd(WAYFINDER),
                 ring.at | u64::from(ring.aperture),
             ));
-        };
-        let valid = used >= REPORT_WORDS
-            && is_report(header)
-            && matches!(payload_words(header), Some(n) if n == REPORT_WORDS - 1);
-        let (found, next) = if valid {
-            let mut w = |i| ring.word(io, get, i).unwrap_or(0);
-            let r = Report {
-                implementer: w(1),
-                source_id: w(4),
-                source_cause: w(5),
-                pc: w(6),
-                data: w(7),
-            };
-            (Found::Report(r), end_of_report(&ring, io, get, used))
-        } else {
-            (Found::Skipped(header), put)
         };
         io.wr(ring.get, next);
         Some(found)

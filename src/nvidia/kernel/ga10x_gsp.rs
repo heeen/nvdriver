@@ -4347,6 +4347,7 @@ impl Ga10xGsp {
             chid: u32::MAX,
             text: &text[..len],
         });
+        // stock's `bFirstFatal`: a GSP-RM that was given up before gets the Xid alone
         if r.impacts_firmware() && !self.fatal {
             self.error(b"GSP-RM crashed: no further RPC is sent, GPU marked for reset\0", 0, 0, 0, 0);
             self.crashed = true;
@@ -5395,6 +5396,7 @@ impl Ga10xGsp {
         if let Some(res) = self.take_owed_done(ticket, consume) {
             return (Some(res), OwedStop::Other);
         }
+        self.check_crash();
         let mut stop = OwedStop::Other;
         let mut refused = !self.running;
         let mut batches = 0usize;
@@ -5628,6 +5630,7 @@ impl Ga10xGsp {
     /// `collect` the look is the collection's, under the lock for as long as it takes.
     fn park_read(&mut self, ticket: u32, collect: bool) -> (bool, ParkStop, bool) {
         let late = !self.parked.pending(ticket, now_ns());
+        self.check_crash();
         let ended = late || self.rpc_refused();
         for _ in 0..64 {
             if !self.parked.is_sent(ticket) {
@@ -12990,7 +12993,8 @@ mod tests {
         //    observes refusal and drains Batch 2 to recover Ok(0) at position 65.
         with_test_gmc_pci(&records, |gsp| {
             let t = start_drained_owed_ctrl(gsp);
-            let _revoked = TestDmaRevoked::after_checks(1);
+            // the look for a crash report makes the first check
+            let _revoked = TestDmaRevoked::after_checks(2);
             assert_eq!(gsp.poll_owed_ctrl(t), None);
             assert!(gsp.rpc_refused(), "revocation flipped right after Batch 1 probe");
             assert!(gsp.has_pending_msgq());
@@ -13006,7 +13010,8 @@ mod tests {
         //    ENODEV; iteration 2 drains Batch 2 and recovers Ok(0) in Done for the caller.
         with_test_gmc_pci(&records, |gsp| {
             let t = start_drained_owed_ctrl(gsp);
-            let _revoked = TestDmaRevoked::after_checks(1);
+            // the look for a crash report makes the first check
+            let _revoked = TestDmaRevoked::after_checks(2);
             assert_eq!(gsp.wait_owed_ctrl_ready(t), Ok(0));
             assert!(gsp.rpc_refused());
             assert_eq!(gsp.test_owed_done(), Some((t, 0, Ok(0))));
@@ -13031,7 +13036,7 @@ mod tests {
         //    ETIMEDOUT with 0 timeouts, never re-probing to shortcut BatchLimit to ENODEV.
         with_test_gmc_pci(&records, |gsp| {
             let t = start_drained_owed_ctrl(gsp);
-            let _revoked = TestDmaRevoked::after_checks(1);
+            let _revoked = TestDmaRevoked::after_checks(2);
             assert_eq!(gsp.timeout_owed_ctrl(t), Err(ETIMEDOUT));
             assert!(gsp.rpc_refused(), "revocation flipped right after Batch 1 probe");
             assert!(gsp.has_pending_msgq());
@@ -13417,7 +13422,29 @@ fn a_crash_report_of_the_whole_core_gives_gsp_rm_up() {
         fn fixture_gsp_regs_of(pci: *mut c_void);
     }
     let (libos2, libos3) = (0x4c49_424f_5332_2e30u64, 0x4c49_424f_5333_2e31u64);
-    for (implementer, containment, fatal) in [(libos3, 4, true), (libos3, 3, false), (libos2, 4, false)] {
+    // each place that looks for a report while nothing else runs
+    let looks: [fn(&mut Ga10xGsp); 3] = [
+        |gsp| {
+            gsp.drain_events();
+        },
+        |gsp| {
+            gsp.owed_ctrl = OwedReply::Waiting { ticket: 1, function: 1, seq: 1, deadline_ns: u64::MAX };
+            let _ = gsp.poll_owed_ctrl(1);
+            gsp.owed_ctrl = OwedReply::None;
+        },
+        |gsp| {
+            gsp.parked = fw::Parked::Sent { ticket: 1, function: 1, seq: 1, deadline_ns: u64::MAX };
+            let _ = gsp.park_read(1, false);
+            gsp.parked = fw::Parked::Free;
+        },
+    ];
+    for (implementer, containment, fatal, look) in [
+        (libos3, 4, true, looks[0]),
+        (libos3, 4, true, looks[1]),
+        (libos3, 4, true, looks[2]),
+        (libos3, 3, false, looks[0]),
+        (libos2, 4, false, looks[0]),
+    ] {
         with_test_pci(|pci| {
             with_test_rm_replies(&[], |gsp| {
                 // SAFETY: switches of the single-threaded test adapter; `pci` is its live handle and outlives `dma`,
@@ -13437,7 +13464,7 @@ fn a_crash_report_of_the_whole_core_gives_gsp_rm_up() {
                 (io.wr(0x308, 0), io.wr(0x30c, 0));
                 assert_eq!(io.word(aperture::FB, queue), None);
                 assert_eq!(io.word(aperture::SYSMEM, queue + GSP_PAGE), None);
-                gsp.drain_events();
+                look(gsp);
                 assert!(!gsp.fatal && !gsp.crashed && gsp.xid.front().is_none());
                 let report = [
                     0xdead | 1 << 16 | 6 << 22,
@@ -13456,7 +13483,7 @@ fn a_crash_report_of_the_whole_core_gives_gsp_rm_up() {
                     }
                     let end = (n as u32 + 1) * 64;
                     gsp.fwr(GSP, 0x308, end);
-                    gsp.drain_events();
+                    look(gsp);
                     assert_eq!(gsp.frd(GSP, 0x30c), end, "the report is consumed");
                     assert_eq!(gsp.xid.front().map(|r| r.xid), Some(crashcat::XID_GSP_ERROR));
                     gsp.log_xids(0x0000_0100, true, |_| None);
