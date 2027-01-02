@@ -2196,8 +2196,7 @@ impl Ga10xMem {
     /// register that cannot be read says nothing about that. Stock's steps 1 and 3 are this same command, and its step 2
     /// is left out (stock divergence SD-40).
     pub(crate) fn stuck(&self) -> bool {
-        let end = crate::ga10x_gsp::now_ns() + 4_000_000_000;
-        let wait = || {
+        let wait = |end| {
             let mut value = 0;
             let over = crate::ga10x_gsp::poll_sleep_until(end, || {
                 value = self.regs.rd(fw::VF_MMU_INVALIDATE);
@@ -2212,7 +2211,8 @@ impl Ga10xMem {
             }
         };
         let r = self.invalidate_locked(|| {
-            VfTlbInvalidate::AllPdbs(true).issue(wait, |reg, value| self.regs.wr(reg, value))
+            let end = crate::ga10x_gsp::now_ns() + 4_000_000_000; // the wait for the lock does not count
+            VfTlbInvalidate::AllPdbs(true).issue(|| wait(end), |reg, value| self.regs.wr(reg, value))
         });
         r == Err(ETIMEDOUT)
     }
