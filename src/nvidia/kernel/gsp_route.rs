@@ -15767,6 +15767,11 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
             let gpu = g.gpu_id;
             write_rc_notifiers(g, gpu, classes);
             post_gsp_timeouts(g, gpu, classes);
+            if let Some(at) = g.check_memory() {
+                let (d, mut ring_full) = (Delivery::list(nv_rs_core::gpu::gsp_xid::XID_MEMORY_SUBSYSTEM, 0), false);
+                let _ =
+                    notify_subdevices(g, gpu, classes, NV2080_NOTIFIERS_GPU_UNAVAILABLE, &d, &mut ring_full, at);
+            }
             if g.take_gsp_crashed() {
                 fail_channels(g, Some(classes), ChannelsEnd::Crashed);
             }
@@ -20204,12 +20209,26 @@ mod tests {
         drop_client(other_gpu, client);
     }
 
+    /// An event of `file` (handle, fd) that listens to `GPU_UNAVAILABLE` of the subdevice `sub` of `gpu`.
+    fn arm_unavailable_listener(node: &mut Node, client: u32, gpu: u32, sub: u32, file: u64, handle: u32, fd: u32) {
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
+        insert_test_entry(&mut node.classes, client, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
+        let mut esc = [0u8; 16];
+        (wr(&mut esc, 0, client), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, fd));
+        node.classes.events.alloc_os_event(file, &mut esc).unwrap();
+        let mut p = [0u8; 24];
+        let _ = [(0, client), (4, sub), (8, CLASS_OS_EVENT), (12, NV2080_NOTIFIERS_GPU_UNAVAILABLE), (16, fd)]
+            .map(|(at, v)| wr(&mut p, at, v));
+        let params = &mut p;
+        let mut req = Request { client, handle, class: CLASS_OS_EVENT, kernel: false, kernel_cb_ex: None, params };
+        assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, gpu))).0, 0);
+    }
+
     /// A request GSP-RM leaves unanswered asks for an event pass, which tells the subdevices that listened when it was
     /// counted: each of the three on 580, only the third on 615 and later. Not a listener armed afterwards, not
     /// another GPU's, and not twice.
     #[test]
     fn an_unanswered_request_tells_the_subdevices_of_its_gpu() {
-        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
         let asked = crate::ga10x_gsp::test_event_passes_asked;
         // the third marks the GPU for reset
         let _regs = RegsFixture::on();
@@ -20235,21 +20254,14 @@ mod tests {
         // per pass: the timeouts counted before it, the passes they ask for (the third one also for the recovery action),
         // what it posts
         let one_by_one_580 = [(1, 1, &first), (1, 1, &again), (1, 2, &again), (1, 0, &none)];
-        let one_by_one_615 = [(1, 0, &none), (1, 0, &none), (1, 2, &first), (1, 0, &none)];
+        // from 615.71.09 on each one also asks for the check of the memory
+        let one_by_one_615 = [(1, 1, &none), (1, 1, &none), (1, 2, &first), (1, 1, &none)];
         let batched_580 = [(3, 4, &all), (0, 0, &none)];
         for (profile, passes) in [(None, &one_by_one_580[..]), (r615, &one_by_one_615[..]), (None, &batched_580[..])] {
             let _tidy = Tidy(gpu, other_gpu);
             let mut node = Node::new();
             for (fd, (sub, on, file, handle)) in (20..).zip([repeat, single, late, elsewhere]) {
-                insert_test_entry(&mut node.classes, client, on, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
-                let mut esc = [0u8; 16];
-                (wr(&mut esc, 0, client), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, fd));
-                node.classes.events.alloc_os_event(file, &mut esc).unwrap();
-                let mut p = [0u8; 24];
-                let _ = [(0, client), (4, sub), (8, CLASS_OS_EVENT), (12, index), (16, fd)].map(|(at, v)| wr(&mut p, at, v));
-                let params = &mut p;
-                let mut req = Request { client, handle, class: CLASS_OS_EVENT, kernel: false, kernel_cb_ex: None, params };
-                assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, on))).0, 0);
+                arm_unavailable_listener(&mut node, client, on, sub, file, handle, fd);
             }
             assert_eq!(record_notify_action(gpu, client, repeat.0, index, 2, true), 0);
             assert_eq!(record_notify_action(gpu, client, single.0, index, NOTIFY_ACTION_SINGLE, true), 0);
@@ -20267,6 +20279,57 @@ mod tests {
                     ga10x::with_test_control_gpu(gpu, gsp, || later_pass(&mut node));
                     assert_eq!(&take_posted_event_data(), want, "profile {profile:?} pass {pass}");
                 }
+            });
+        }
+    }
+
+    /// A request went unanswered with GSP-RM of 615: one pass checks the memory, and gives GSP-RM up only when the
+    /// memory does not answer either. 580 has no such check.
+    #[test]
+    fn a_timeout_with_stuck_memory_gives_gsp_rm_up_at_once() {
+        unsafe extern "C" {
+            fn fixture_tlb_invalidate_stuck(on: bool);
+        }
+        let _regs = RegsFixture::on();
+        struct Tidy;
+        impl Drop for Tidy {
+            fn drop(&mut self) {
+                // SAFETY: a switch of the single-threaded test adapter.
+                unsafe { fixture_tlb_invalidate_stuck(false) };
+                nv_rs_core::profile::select(None);
+                clear_nonstall_actions(|a| a.gpu == 0xd1d3);
+            }
+        }
+        let (gpu, client, sub, file, handle) = (0xd1d3, 0xc1d2_0001u32, 0xceef_00d2u32, 0xbbbb_00d2u64, 0x6001_00d2u32);
+        let r615 = nv_rs_core::profile::PROFILES.iter().position(|p| p.version == "615.71.09");
+        let cases = [
+            (r615, false, 0, false),
+            (None, true, 0, false),
+            (r615, true, u32::MAX, false), // gone from the bus, which is no memory error
+            (r615, true, 0xbadf_1100, false), // nor is an error word of the register bus
+            (r615, true, 0, true),
+        ];
+        for (profile, stuck, register, gives_up) in cases {
+            let _tidy = Tidy;
+            nv_rs_core::profile::select(profile);
+            let mut node = Node::new();
+            arm_unavailable_listener(&mut node, client, gpu, sub, file, handle, 20);
+            assert_eq!(record_notify_action(gpu, client, sub, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 2, true), 0);
+            let _ = take_posted_event_data();
+            crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                gsp.rpc_timed_out();
+                // SAFETY: as above.
+                unsafe { fixture_tlb_invalidate_stuck(stuck) };
+                crate::ga10x_gsp::Regs(core::ptr::null_mut()).wr(fw::VF_MMU_INVALIDATE, register);
+                // 580 reports each timeout (119)
+                let first = if gives_up { Some(175) } else { profile.is_none().then_some(119) };
+                for want in [first, None] {
+                    ga10x::with_test_control_gpu(gpu, gsp, || later_pass(&mut node));
+                    let want = want.map(|xid| (file, handle, NV2080_NOTIFIERS_GPU_UNAVAILABLE, xid, 0));
+                    assert_eq!(take_posted_event_data(), want.into_iter().collect::<std::vec::Vec<_>>());
+                }
+                assert_eq!(gsp.given_up(), gives_up, "{profile:?} {stuck} {register:#x}");
+                assert_eq!(gsp.take_memory_check(), None, "once per timeout");
             });
         }
     }

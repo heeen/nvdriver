@@ -2547,6 +2547,19 @@ impl Ga10xGpu {
         gsp.take_crashed()
     }
 
+    /// `kgmmuCheckMemSubsysError_IMPL` (620.85.02 `kern_gmmu.c:3375`) once after an RPC timeout, with GSP-RM of 615.71.09
+    /// and later: whether the GPU's memory still answers. When it does not and GSP-RM was given up for that, the time of
+    /// the timeout ([`crate::ga10x_gsp::Ga10xGsp::take_memory_check`]).
+    pub(crate) fn check_memory(&mut self) -> Option<u64> {
+        if self.gsp.is_null() || self.pci_suspended() {
+            return None;
+        }
+        // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+        let at = unsafe { (*self.gsp).take_memory_check() }?;
+        // SAFETY: as above.
+        (self.mem.stuck() && unsafe { (*self.gsp).memory_stuck() }).then_some(at)
+    }
+
     /// [`crate::ga10x_gsp::Ga10xGsp::refresh_recovery_action`]; none without a GSP-RM.
     pub(crate) fn refresh_recovery_action(&mut self, lost: bool) -> Option<u32> {
         // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.

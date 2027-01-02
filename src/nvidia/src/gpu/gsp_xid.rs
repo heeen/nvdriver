@@ -581,6 +581,8 @@ impl XidQueue {
 
 /// `GPU_RECOVERY_ACTION_CHANGED` (`nverror.h`).
 pub const XID_RECOVERY_ACTION_CHANGED: u32 = 154;
+/// `MEMORY_SUBSYSTEM_ERROR`.
+pub const XID_MEMORY_SUBSYSTEM: u32 = 175;
 
 /// Writes the text `_gpuRefreshRecoveryActionInLock` logs as Xid 154 into `out` and returns its length. The names are
 /// `_gpuRecoveryActionName`'s of 580.178.04 (`gpu.c:6921`), or with `r615` `gpuRecoveryActionName_IMPL`'s of 615.71.09

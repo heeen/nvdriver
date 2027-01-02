@@ -1118,6 +1118,7 @@ impl Ring {
     pub fn hal_write_get(hw: &mut impl FaultHw, index: u32) {
         let get = index & PTR_MASK;
         hw.write_get(get);
+        // stock also marks the GPU for reset after an overflow (stock divergence SD-9995)
         hw.write_get(get | GET_GETPTR_CORRUPTED_CLEAR | GET_OVERFLOW_CLEAR);
     }
 

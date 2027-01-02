@@ -2131,6 +2131,7 @@ void fixture_gsp_read_fails_once(u64 offset, int rc)
 static u64 gsp_read_loss_offset;
 void fixture_gsp_read_loses_gpu(u64 offset) { gsp_read_loss_offset = offset; }
 static bool tlb_inv_stuck;
+static u32 tlb_inv_reads, tlb_inv_left, tlb_inv_commands;
 static bool pmc_en_set_ignored;
 void fixture_pmc_en_set_ignored(bool ignored);
 void fixture_pmc_en_set_ignored(bool ignored)
@@ -2218,6 +2219,7 @@ void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
     tlb_inv_stuck = false;
+    tlb_inv_reads = tlb_inv_left = 0;
     pmc_en_set_ignored = false;
     test_irq_bind_fail_once = 0;
     gsp_reg_count = 0;
@@ -2333,6 +2335,15 @@ struct nv_rs_pci;
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 /* As nv_rs_pci_irq_access of the adapter, which reaches no register of a removed GPU. */
 static bool gsp_regs_removed(void *pci) { return pci && nv_rs_pci_is_removed(pci); }
+/* Each TLB invalidate from now on ends only at the `reads`th read of its register. Returns how many were sent before. */
+u32 fixture_tlb_invalidate_slow(u32 reads)
+{
+    u32 sent = tlb_inv_commands;
+
+    tlb_inv_reads = reads;
+    tlb_inv_commands = 0;
+    return sent;
+}
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
     tlb_inv_stuck = stuck;
@@ -2393,6 +2404,8 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
             return rc;
         }
     }
+    if (offset == 0x00b830b0u && tlb_inv_left && !--tlb_inv_left)
+        *gsp_reg(offset) &= ~(1u << 31);
     *value = *gsp_reg(offset);
     log_access('r', offset, *value);
     if (gsp_read_loss_offset && offset == gsp_read_loss_offset) {
@@ -2444,8 +2457,12 @@ int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
         /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
         if (offset == 0x00070000u || offset == 0x00070010u || offset == 0x00b80f00u)
             value = 0;
-        else if (offset == 0x00b830b0u && !tlb_inv_stuck)
-            value &= ~(1u << 31);
+        else if (offset == 0x00b830b0u) {
+            tlb_inv_commands++;
+            tlb_inv_left = tlb_inv_reads;
+            if (!tlb_inv_stuck && !tlb_inv_left)
+                value &= ~(1u << 31);
+        }
         else if (offset == 0x00000160u && !pmc_en_set_ignored)
             *gsp_reg(0x00000140u) |= value;
         else if (offset == 0x00000164u && !pmc_en_set_ignored)

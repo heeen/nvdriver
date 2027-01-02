@@ -1666,6 +1666,9 @@ pub(crate) struct Ga10xGsp {
     /// When each timeout that still owes its `GPU_UNAVAILABLE` event was counted ([`next_event_order`]), oldest
     /// first; 0 for none.
     timeout_events: [u64; RPC_TIMEOUT_RESET_THRESHOLD as usize],
+    /// When the last RPC timeout was counted that the GPU's memory has not been checked for, 0 for none
+    /// ([`crate::ga10x::Ga10xGpu::check_memory`]).
+    memory_check_owed: u64,
     /// `KernelGsp::bFatalError` (`PMU_HALTED`, `FORCED_DRIVER_SHUTDOWN`, too many RPC timeouts): no RPC is sent any more
     /// (`_kgspRpcSanityCheck` returns `NV_ERR_RESET_REQUIRED`).
     pub fatal: bool,
@@ -4287,10 +4290,12 @@ impl Ga10xGsp {
         } else {
             self.rpc_timeouts <= RPC_TIMEOUT_RESET_THRESHOLD
         };
+        let at = next_event_order();
         if owes && let Some(free) = self.timeout_events.iter_mut().find(|at| **at == 0) {
-            *free = next_event_order();
-            self.ask_event_pass();
+            *free = at;
         }
+        self.memory_check_owed = if gmc_active() { at } else { 0 };
+        self.ask_event_pass();
         if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
             self.error(
                 b"GSP-RM left too many requests unanswered (count); no further RPC is sent, GPU marked for reset\0",
@@ -4392,11 +4397,36 @@ impl Ga10xGsp {
     /// Asks for an event pass while a timeout owes its event or the recovery action is to be recomputed: a GSP-RM that
     /// stopped answering raises no interrupt. Or while the channels are to hear of a crash.
     pub(crate) fn ask_event_pass(&self) {
-        if self.timeout_events[0] != 0 || self.recovery.refresh || self.crashed {
+        if self.timeout_events[0] != 0 || self.recovery.refresh || self.crashed || self.memory_check_owed != 0 {
             // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
             // event work (`schedule_delayed_work`, rmapi_node.c); it takes no RM API mutex.
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
+    }
+
+    /// When the timeout was counted that owes a check of the GPU's memory; it owes none after.
+    pub(crate) fn take_memory_check(&mut self) -> Option<u64> {
+        let at = core::mem::take(&mut self.memory_check_owed);
+        (at != 0 && !self.gpu_gone()).then_some(at)
+    }
+
+    /// `MemSysTimeout` and `_kgspHandleFatalTimeout`: the check found the memory stuck. False when GSP-RM was given up
+    /// before.
+    #[cold]
+    pub(crate) fn memory_stuck(&mut self) -> bool {
+        self.os_error_log(&gsp_xid::OsErrorLog {
+            xid: gsp_xid::XID_MEMORY_SUBSYSTEM,
+            prev_xid: 0,
+            runlist: 0,
+            chid: u32::MAX,
+            text: b"GPU memory subsystem timeout (type 1) detected",
+        });
+        let first = !self.fatal;
+        if first {
+            self.error(b"GPU memory does not answer: no further RPC is sent, GPU marked for reset\0", 0, 0, 0, 0);
+            self.fatal_for_reset();
+        }
+        first
     }
 
     /// The oldest timeout that still owes its event ([`Self::rpc_timed_out`]): when it was counted. It owes none after.
