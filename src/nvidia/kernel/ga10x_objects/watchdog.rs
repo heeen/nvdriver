@@ -275,16 +275,44 @@ mod tests {
         });
     }
 
+    /// GSP-RM is asked to free the client, and only when it has done so are the ChID and the memory free again.
     #[test]
     fn a_channel_with_an_error_goes() {
-        with_channel(0x7777_0104, |g| {
-            g.watch_watchdog(3);
-            assert!(!g.watchdog_rc());
-            g.set_watchdog_rc_for_test();
-            assert!(!tick(g, true));
-            assert!(!g.watchdog.live && !g.watchdog_rc());
-            assert_eq!(g.watchdog.failed, 1);
-        });
+        let done = [0u8; 16];
+        let mut refused = done;
+        fw::wr32(&mut refused, 12, ST_INVALID_ARGUMENT).unwrap();
+        for (reply, freed) in [(done, true), (refused, false)] {
+            with_channel(0x7777_0104, |g| {
+                crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &reply[..])], |gsp| {
+                    let before = gsp.test_cmdq_writes();
+                    let gsp: *mut _ = gsp;
+                    let old = g.test_swap_gsp(gsp);
+                    let kept = g.watchdog.chan.pages[3].0;
+                    let used = g.mem.int_used;
+                    let pages = [(); 4].map(|()| (g.mem.alloc(0x1000, 0x1000).unwrap(), 0x1000));
+                    g.objs.chid_set(3, true);
+                    g.watchdog.chan = GoldenTemps { held: true, chid: 3, pages, mthd: 0, mthd_size: 0 };
+                    g.watch_watchdog(3);
+                    assert!(!g.watchdog_rc());
+                    g.set_watchdog_rc_for_test();
+                    assert!(!tick(g, true));
+                    assert!(!g.watchdog.live && !g.watchdog_rc());
+                    assert_eq!(g.watchdog.failed, 1);
+                    // SAFETY: `gsp` lives until the end of the closure, and `g` does not use it during these calls.
+                    let sent = unsafe { &mut *gsp };
+                    assert_eq!(sent.test_cmdq_writes(), before + 1);
+                    let args = sent.test_cmdq_payload(before, 12);
+                    let word = |at| fw::rd32(&args, at).unwrap();
+                    assert_eq!([word(0), word(4), word(8)], [WATCHDOG.client, 0, WATCHDOG.client]);
+                    assert_eq!((g.watchdog.chan.held, g.objs.chid_used(3)), (!freed, !freed));
+                    assert_eq!(g.mem.int_used - used, if freed { 0 } else { 4 * 0x1000 });
+                    g.objs.chid_set(3, false);
+                    g.watchdog.chan = NO_CHANNEL;
+                    g.watchdog.chan.pages[3].0 = kept;
+                    g.test_swap_gsp(old);
+                });
+            });
+        }
     }
 
     /// Nothing is known about the engine when the channel never answered: GSP-RM gets no control that would end a
