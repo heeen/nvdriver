@@ -518,7 +518,7 @@ Existing entries keep their original numbers.
   - Each job sets the 2D object again, so that all GPFIFO entries are the same. The channel has no error notifier: its errors come with the RC message of GSP-RM. The time is the monotonic clock. `RmRobustChannels` does not switch the watchdog off.
   - There is no pause control and there are no registry keys, and the check for a missing vertical blank, which stock does in the same timer, is not part of it.
 - **Why**: The channel holds a graphics context in video memory that cannot move, which a machine that only runs CUDA would pay for nothing. Other GPUs were left out because nobody here can test them; Hopper and Blackwell also need another job. A channel that had an error is not used again anywhere in this driver. A channel of ours that does not work on some GPU must not end other programs. None of the installed libraries of 620.85.02 contains the pause control's number.
-- **Stock's likely reason**: At driver start the memory for the channel is certain to be there.
+- **Stock's likely reason**: Guess: at driver start the memory for the channel is certain to be there.
 - **Suspect it when**: A program blocks the graphics engine and nothing ends it: look for `RC watchdog channel` in the kernel log (the first number is 1 when it works). Or when video memory is missing that appears with the first OpenGL or Vulkan program.
 - **Code**: `src/nvidia/kernel/ga10x_objects/watchdog.rs`, `src/nvidia/src/gpu/rc_watchdog.rs`, `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_WATCHDOG_INFO`), `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rc_watchdog_work`).
 - **Status**: Open.
