@@ -345,6 +345,16 @@ impl Ga10xGsp {
         Ok(out.empty && core::mem::take(&mut self.resume_done))
     }
 
+    /// Before GSP-RM is started again: a closed crash reader looks for a new ring. The wayfinder that closed it goes, or
+    /// the reader would meet it again. An open reader goes on with its ring, as stock's, which lives as long as
+    /// `KernelGsp`.
+    fn reopen_crash_reader(&mut self) {
+        if matches!(self.crash, crashcat::Reader::Closed) {
+            self.fwr(GSP, crashcat::WAYFINDER, 0);
+            self.crash = crashcat::Reader::Waiting;
+        }
+    }
+
     /// Boots GSP-RM from the save area. It restores its queues and objects itself: no init RPC is sent
     /// (`kgspBootstrap_GH100` and `kgspBootstrap_TU102` with `KGSP_BOOT_MODE_SR_RESUME`).
     #[inline(never)]
@@ -354,10 +364,7 @@ impl Ga10xGsp {
         self.sleep_resume_args()?;
         // of a resume that failed after its event
         self.resume_done = false;
-        // an open reader goes on with its ring, as stock's, which lives as long as `KernelGsp`
-        if matches!(self.crash, crashcat::Reader::Closed) {
-            self.crash = crashcat::Reader::Waiting;
-        }
+        self.reopen_crash_reader();
         let booted = if self.sleeps_through_booter() {
             // no FWSEC-FRTS, no reset into RISC-V and no LibOS address: Booter restores WPR2 and starts the core. AD10x
             // runs the scrubber first when the GPU lost power (`KGSP_BOOT_MODE_SR_RESUME`)
@@ -511,6 +518,29 @@ mod tests {
                 gsp.crash_report.free(&mut gsp.dma);
             });
         }
+    }
+
+    /// What closed the crash reader before a sleep does not close it again after: the next report is found.
+    #[test]
+    fn a_closed_crash_reader_opens_again_after_a_sleep() {
+        use crashcat::Reader;
+        with_test_gmc_pci(&[], |gsp| {
+            // the wayfinder of a group of two registers, as it is left behind: group 0
+            gsp.fwr(GSP, crashcat::WAYFINDER, 0xdead | 1 << 16);
+            gsp.check_crash();
+            assert!(matches!(gsp.crash, Reader::Closed));
+            gsp.reopen_crash_reader();
+            gsp.check_crash();
+            assert!(matches!(gsp.crash, Reader::Waiting));
+            gsp.test_crash_ring();
+            gsp.check_crash();
+            gsp.reopen_crash_reader();
+            assert!(matches!(gsp.crash, Reader::Open(_)), "an open one stays");
+            gsp.test_put_crash(0, 0x4c49_424f_5333_2e31, 4);
+            gsp.check_crash();
+            assert!(gsp.given_up());
+            gsp.crash_report.free(&mut gsp.dma);
+        });
     }
 
     /// #3594 review (JoshyDo, randomchaos7800-hub): a resume whose event comes in one round with the end of the

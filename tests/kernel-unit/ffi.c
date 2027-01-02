@@ -2419,6 +2419,9 @@ int nv_rs_pci_check_bar0_write32(void *pci, u64 offset)
         return -ERANGE;
     return 0;
 }
+/* Writes of this register fail from now on, as while PCI error recovery blocks them; 0: none. */
+static u64 gsp_write_fail_offset;
+void fixture_gsp_write_fails(u64 offset) { gsp_write_fail_offset = offset; }
 int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
                                 void (*before_write)(void *), void *ctx)
 {
@@ -2432,7 +2435,7 @@ int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
     }
     if (gsp_regs_refuse(pci))
         abort();
-    if (gsp_regs_removed(pci))
+    if (gsp_regs_removed(pci) || (gsp_write_fail_offset && offset == gsp_write_fail_offset))
         return -ENODEV;
     if (gsp_regs_on) {
         if (before_write)

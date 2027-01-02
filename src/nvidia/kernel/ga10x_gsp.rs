@@ -4249,13 +4249,13 @@ impl Ga10xGsp {
         *acks = acks.saturating_add(1);
     }
 
-    /// `gpuSetResetScratchBit_GP100`. The mark stays owed while the register cannot be read.
+    /// `gpuSetResetScratchBit_GP100`. The mark stays owed while the register cannot be read or written.
     fn mark_for_reset(&mut self) {
-        let marks = self.reset_marks();
-        self.recovery.mark_owed = marks.is_none();
-        if let Some(v) = marks {
-            self.wr(PBUS_SW_SCRATCH30, v | SCRATCH30_GPU_RESET_REQUIRED);
-        }
+        let io = PciRegIo(self.pci, self.teardown_writes());
+        let written = self
+            .reset_marks()
+            .is_some_and(|v| io.write(PBUS_SW_SCRATCH30, v | SCRATCH30_GPU_RESET_REQUIRED) == 0);
+        self.recovery.mark_owed = !written;
     }
 
     /// `gpuMarkDeviceForReset` and `bFatalError`.
@@ -13387,6 +13387,15 @@ fn a_changed_recovery_action_is_reported_once() {
         step(gsp, Some((1, "0x4 (Drain and Reset) to 0x1 (GPU Reset Required)")));
         assert_eq!((gsp.rd(PBUS_SW_SCRATCH30), gsp.recovery.refresh), (0xbad0_0003, true));
         gsp.wr(PBUS_SW_SCRATCH30, SCRATCH30_GPU_DRAIN_AND_RESET_RECOMMENDED);
+        unsafe extern "C" {
+            fn fixture_gsp_write_fails(offset: u64);
+        }
+        // SAFETY: a switch of the single-threaded test adapter.
+        unsafe { fixture_gsp_write_fails(u64::from(PBUS_SW_SCRATCH30)) };
+        step(gsp, None);
+        assert_eq!((gsp.rd(PBUS_SW_SCRATCH30), gsp.recovery.refresh), (2, true));
+        // SAFETY: as above.
+        unsafe { fixture_gsp_write_fails(0) };
         step(gsp, None);
         assert_eq!((gsp.rd(PBUS_SW_SCRATCH30), gsp.recovery.refresh), (3, false));
         gsp.recovery_action(&nv_rs_core::gpu::gsp_event::base::BASE, 2, true);
