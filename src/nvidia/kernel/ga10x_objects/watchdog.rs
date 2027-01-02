@@ -37,6 +37,8 @@ pub(crate) struct Watchdog {
     chan: GoldenTemps,
     page: DmaBuf,
     put: u32,
+    /// The last job went out, so its notifier is the GPU's answer.
+    sent: bool,
     token: u32,
     timer: Timer,
 }
@@ -87,6 +89,9 @@ pub(crate) fn tick(g: &mut Ga10xGpu, enabled: bool) -> bool {
     let Ok(status) = g.watchdog.page.try_rd32(g.sys.dma(), STATUS_OFF as u64) else {
         return true; // not read is not late
     };
+    if answered(status) && g.watchdog.sent && !g.watchdog.proved {
+        (g.watchdog.proved, g.watchdog.failed) = (true, 0);
+    }
     match g.watchdog.timer.tick(now, answered(status)) {
         Tick::Wait => {}
         Tick::Late => ga10x_gsp::note(g.pci, b"RC watchdog: GPU is possibly locked\0", 0, 0, 0, 0),
@@ -108,10 +113,9 @@ pub(crate) fn tick(g: &mut Ga10xGpu, enabled: bool) -> bool {
             let _ = g.watchdog.page.wr32(g.sys.dma(), STATUS_OFF as u64, 0);
         }
         Tick::Submit => {
-            if g.watchdog.put != 0 && !g.watchdog.proved {
-                (g.watchdog.proved, g.watchdog.failed) = (true, 0);
-            }
-            if let Err(e) = submit(g) {
+            let r = submit(g);
+            g.watchdog.sent = r.is_ok();
+            if let Err(e) = r {
                 ga10x_gsp::error(g.pci, b"RC watchdog: no job submitted (errno)\0", e as u64, 0, 0, 0);
                 // a job that never went out must not count as late
                 let _ = g.watchdog.page.wr32(g.sys.dma(), STATUS_OFF as u64, 0);
@@ -188,7 +192,7 @@ fn make_channel(g: &mut Ga10xGpu) -> Result<(), i32> {
         _ => return Err(ga10x_gsp::EIO),
     }
     g.watchdog.token = work_submit_token_for(g, g.runlist[1], chan.chid);
-    g.watchdog.put = 0;
+    (g.watchdog.put, g.watchdog.sent) = (0, false);
     g.watchdog.timer = Timer::default();
     Ok(())
 }
@@ -348,9 +352,13 @@ mod tests {
             assert!(tick(g, true));
             assert!(!g.watchdog.proved);
             g.watchdog.page.wr32(g.sys.dma(), STATUS_OFF as u64, 0).unwrap();
-            g.watchdog.timer = Timer::default(); // the next job is due
+            g.watchdog.sent = false; // cleared by us, no answer of the GPU
             assert!(tick(g, true));
-            assert_eq!((g.watchdog.proved, g.watchdog.failed, g.watchdog.put), (true, 0, 2));
+            assert!(!g.watchdog.proved);
+            g.watchdog.sent = true;
+            assert!(tick(g, true));
+            // at once, not when the next job is due
+            assert_eq!((g.watchdog.proved, g.watchdog.failed, g.watchdog.put), (true, 0, 1));
         });
     }
 
