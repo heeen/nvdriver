@@ -196,7 +196,7 @@ struct ca_boot_state { u32 sor, window, display, cursor; };
 #define KMS_LUT_C37 0
 #define kms_lut_family(d) ((void)(d), 1)
 #define kms_windows_compose(d) ((void)(d), false)
-#define kms_push_window_color(d, head, hs) ((void)0)
+#define kms_push_window_color(d, head, hs, fp16) ((void)0)
 #define kms_push_head_olut(d, hbase, hs) ((void)0)
 #define kms_prepare_head_color(d, head, hs, c, interlock) ((void)(interlock), 0)
 #define kms_publish_head_lut(hs) ((void)0)
@@ -934,6 +934,7 @@ class TestModesetWinSurfaceValidation(unittest.TestCase):
             [
                 extract_function(source, "static bool kms_hw_window_usable("),
                 extract_function(source, "static bool kms_scanout_vram_unresolved("),
+                extract_function(source, "static bool nvdisp_fourcc_is_fp16("),
                 extract_function(source, "static bool nvdisp_fourcc_is_10bpc("),
                 extract_function(source, "static u32 nvdisp_fourcc_to_hw_fmt("),
                 extract_function(source, "static int nvdisp_win_resolve_src_rect("),

@@ -487,6 +487,19 @@ int main(void) {
     latch = true;
     assert(gamma_commit(&hs, 40) == 0 && hs.lut_slot == 4);
 
+    /* An FP16 surface leaves the window without an ILUT: only the core's notifier tells then. */
+    {
+        u32 was = armed_lut[NVDISP_WIN_SET_CONTEXT_DMA_ILUT / 4];
+
+        assert(hs.lut_used & BIT(hs.lut_next));
+        armed_lut[NVDISP_WIN_SET_CONTEXT_DMA_ILUT / 4] = 0;
+        assert(!kms_head_lut_retired(&dev, &hs));
+        dev.notify_ready = core_latched = true;
+        assert(kms_head_lut_retired(&dev, &hs));
+        dev.notify_ready = core_latched = false;
+        armed_lut[NVDISP_WIN_SET_CONTEXT_DMA_ILUT / 4] = was;
+    }
+
     /* C37E needs both the core completion and release of the window ctxdma. */
     family = KMS_LUT_C37;
     dev.notify_ready = true;
@@ -766,6 +779,59 @@ class KmsLutMapping(unittest.TestCase):
         abi = HEADER.with_name("nv_rs_kms_abi.h")
         run_harness("#include <linux/types.h>\n" + defines + LUT_MOCKS % (abi, HEADER) + csc + quiesce
                     + "\n".join(functions) + LUT_MAIN)
+
+    def test_an_fp16_window_gets_no_input_lut(self):
+        source = MODESET_SOURCE.read_text()
+        defines = "".join(re.findall(r"^#define NVDISP_(?:LUT_|WIN_C37_|WIN_SET_(?:ILUT|CONTEXT_DMA_ILUT|OFFSET_ILUT|SURF_(?:HI|LO)_ILUT|CSC11)).*\n", source, re.M))
+        family = re.search(r"^enum kms_lut_family \{.*\n", source, re.M).group(0)
+        functions = "\n".join(cut(source, name) for name in (
+            "kms_lut_family", "nvdisp_fourcc_is_fp16", "kms_push_lut_address", "kms_push_window_color"))
+        run_harness(f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8; typedef uint32_t u32; typedef int32_t s32; typedef uint64_t u64;
+#define NV_DRM_FMT_ABGR16161616F 0x48344241U
+#define NV_DRM_FMT_XBGR16161616F 0x48344258U
+{defines}
+struct nv_rs_modeset_dma_buf {{ int unused; }};
+struct nv_rs_kms_memory {{ u32 rm_ctxdma_handle; u64 vram_offset; }};
+struct nv_rs_kms_head_state {{ bool ilut_custom, csc_custom; s32 csc[12]; }};
+struct nv_rs_kms_device {{
+    struct {{ u32 window_channel_class; }} caps;
+    struct nv_rs_modeset_dma_buf win_pb[1]; u32 win_put[1]; struct nv_rs_kms_memory *lut_mem[2];
+}};
+static u32 sent[0x1000];
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 v) {{ (void)pb; (void)put; sent[m] = v; }}
+static u8 kms_head_program_lut_slot(const struct nv_rs_kms_head_state *hs) {{ (void)hs; return 1; }}
+{family}
+{functions}
+int main(void) {{
+    struct nv_rs_kms_memory def = {{ 0x11, 0x100000 }}, own = {{ 0x22, 0x200000 }};
+    struct nv_rs_kms_device d = {{ .lut_mem = {{ &def, &own }} }};
+    struct nv_rs_kms_head_state hs = {{ .csc_custom = true }};
+    assert(nvdisp_fourcc_is_fp16(0x48344241U) && nvdisp_fourcc_is_fp16(0x48344258U) && !nvdisp_fourcc_is_fp16(0x34325258U));
+    /* a gamma ramp selects an identity ILUT of its own (SD-1963b): that goes too */
+    for (int custom = 0; custom < 2; custom++) {{
+        hs.ilut_custom = custom;
+        d.caps.window_channel_class = 0xc57eU;
+        kms_push_window_color(&d, 0, &hs, false);
+        assert(sent[NVDISP_WIN_SET_CONTEXT_DMA_ILUT] == (custom ? 0x22 : 0x11));
+        memset(sent, 0xff, sizeof(sent));
+        kms_push_window_color(&d, 0, &hs, true);
+        assert(sent[NVDISP_WIN_SET_CONTEXT_DMA_ILUT] == 0 && sent[NVDISP_WIN_SET_CSC11_CONTROL] == 1);
+        assert(sent[NVDISP_WIN_SET_ILUT_CONTROL] == ~0U); /* stock does not send it */
+        d.caps.window_channel_class = 0xc97eU;
+        kms_push_window_color(&d, 0, &hs, false);
+        assert(sent[NVDISP_WIN_SET_SURF_LO_ILUT] & 1);
+        memset(sent, 0xff, sizeof(sent));
+        kms_push_window_color(&d, 0, &hs, true);
+        assert(sent[NVDISP_WIN_SET_SURF_HI_ILUT] == 0 && sent[NVDISP_WIN_SET_SURF_LO_ILUT] == 0);
+    }}
+    return 0;
+}}
+""")
 
     def test_flush_resends_deferred_colour(self):
         run_harness(FLUSH_MOCKS % HEADER.with_name("nv_rs_kms_abi.h")

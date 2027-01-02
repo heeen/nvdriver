@@ -2442,7 +2442,7 @@ static u8 kms_head_program_lut_slot(const struct nv_rs_kms_head_state *hs);
 static void kms_push_head_olut(struct nv_rs_kms_device *dev, u32 hbase,
 			       struct nv_rs_kms_head_state *hs);
 static void kms_push_window_color(struct nv_rs_kms_device *dev, u32 head,
-				  const struct nv_rs_kms_head_state *hs);
+				  const struct nv_rs_kms_head_state *hs, bool fp16);
 static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put);
 
 /* Stock UpdateCoreC3: both interlock flag words, then UPDATE (16 bytes before the UPDATE's 8).
@@ -9564,17 +9564,15 @@ static u32 nvdisp_cursor_size_code(u32 w)
 	return 3U;         /* 256x256 */
 }
 
+static bool nvdisp_fourcc_is_fp16(u32 fourcc)
+{
+	return fourcc == NV_DRM_FMT_ABGR16161616F || fourcc == NV_DRM_FMT_XBGR16161616F;
+}
+
 static bool nvdisp_fourcc_is_10bpc(u32 fourcc)
 {
-	switch (fourcc) {
-	case NV_DRM_FMT_ABGR2101010:
-	case NV_DRM_FMT_XBGR2101010:
-	case NV_DRM_FMT_ABGR16161616F:
-	case NV_DRM_FMT_XBGR16161616F:
-		return true;
-	default:
-		return false;
-	}
+	return fourcc == NV_DRM_FMT_ABGR2101010 || fourcc == NV_DRM_FMT_XBGR2101010 ||
+	       nvdisp_fourcc_is_fp16(fourcc);
 }
 
 static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
@@ -11617,11 +11615,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		/* Stock EvoFlipC3 / EvoFlipC5Common / UpdateCompositionC3 for the opaque main layer:
 		 * the window's LUT and CSC, then depth NVKMS_MAX_LAYERS_PER_HEAD - 0, no color key,
-		 * src ONE / dst ZERO.  C57E+ need an ILUT (FP16 conversion) to compose at all: without
+		 * src ONE / dst ZERO.  C57E+ need an ILUT (FP16 conversion) to compose other formats: without
 		 * one only BYPASS is accepted (non-bypass is INVALID_STATE, code 0x2d), and a cursor
 		 * cannot blend over a bypassed window (core UPDATE INVALID_STATE, code 0x43). */
 		if (kms_windows_compose(dev)) {
-			kms_push_window_color(dev, head, hs);
+			kms_push_window_color(dev, head, hs, nvdisp_fourcc_is_fp16(commit->fb_format));
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_COMPOSITION_CONTROL, 8U << 4);
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
@@ -18389,6 +18387,10 @@ static bool kms_head_lut_retired(struct nv_rs_kms_device *dev, const struct nv_r
 			return false;
 		return readl(armed + NVDISP_WIN_C37_SET_CONTEXT_DMA_INPUT_LUT) != next->rm_ctxdma_handle;
 	}
+	/* The armed window scans out an FP16 surface, without an ILUT to tell: the core's notifier does. */
+	if (!(kms_lut_family(dev) == KMS_LUT_C97 ? readl(armed + NVDISP_WIN_SET_SURF_LO_ILUT) & 1U :
+						   readl(armed + NVDISP_WIN_SET_CONTEXT_DMA_ILUT)))
+		return dev->notify_ready && kms_core_update_sync(dev, jiffies + msecs_to_jiffies(3000U));
 	if (kms_lut_family(dev) == KMS_LUT_C97) {
 		u64 addr = latest->vram_offset;
 
@@ -18511,9 +18513,10 @@ static void kms_push_head_olut(struct nv_rs_kms_device *dev, u32 hbase,
  *   enable is SET_PARAMS.CSC), the custom input LUT SIZE_1025 / RANGE_UNITY / OUTPUT_MODE_INDEX
  *   at offset 0 of its ctxdma, else ctxdma 0;
  * - C57E+ (EvoFlipC5Common, SetCsc11MatrixC5): the ILUT (custom or default) DIRECT10 / 1029
- *   entries by ctxdma + offset or C97E's address, then CSC11, disabled for identity (21 bits). */
+ *   entries by ctxdma + offset or C97E's address, then CSC11, disabled for identity (21 bits).
+ *   An FP16 surface must not have an ILUT (EvoFlipC5Common, ValidateLayerLutHwState): all 0. */
 static void kms_push_window_color(struct nv_rs_kms_device *dev, u32 head,
-				  const struct nv_rs_kms_head_state *hs)
+				  const struct nv_rs_kms_head_state *hs, bool fp16)
 {
 	struct nv_rs_modeset_dma_buf *pb = &dev->win_pb[head];
 	u32 *put = &dev->win_put[head];
@@ -18535,12 +18538,16 @@ static void kms_push_window_color(struct nv_rs_kms_device *dev, u32 head,
 				hs->ilut_custom ? mem->rm_ctxdma_handle : 0U);
 		return;
 	}
-	nvdisp_pb_push1(pb, put, NVDISP_WIN_SET_ILUT_CONTROL, NVDISP_LUT_CONTROL);
-	if (fam == KMS_LUT_C97) {
+	if (!fp16)
+		nvdisp_pb_push1(pb, put, NVDISP_WIN_SET_ILUT_CONTROL, NVDISP_LUT_CONTROL);
+	if (fam == KMS_LUT_C97 && fp16) {
+		nvdisp_pb_push1(pb, put, NVDISP_WIN_SET_SURF_HI_ILUT, 0U);
+		nvdisp_pb_push1(pb, put, NVDISP_WIN_SET_SURF_LO_ILUT, 0U);
+	} else if (fam == KMS_LUT_C97) {
 		kms_push_lut_address(pb, put, NVDISP_WIN_SET_SURF_HI_ILUT, NVDISP_WIN_SET_SURF_LO_ILUT,
 				     mem, 0U);
 	} else {
-		nvdisp_pb_push1(pb, put, NVDISP_WIN_SET_CONTEXT_DMA_ILUT, mem->rm_ctxdma_handle);
+		nvdisp_pb_push1(pb, put, NVDISP_WIN_SET_CONTEXT_DMA_ILUT, fp16 ? 0U : mem->rm_ctxdma_handle);
 		nvdisp_pb_push1(pb, put, NVDISP_WIN_SET_OFFSET_ILUT, 0U);
 	}
 	nvdisp_pb_push1(pb, put, NVDISP_WIN_SET_CSC11_CONTROL, hs->csc_custom ? 1U : 0U);

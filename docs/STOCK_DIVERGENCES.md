@@ -3495,6 +3495,8 @@ Existing entries keep their original numbers.
   A gamma-only update on C57E+ writes an identity ILUT next to its OLUT and selects it, where stock selects the default
   LUT for the input. `kms_head_lut_retired` reads the window's armed ILUT to learn which of the head's three buffers is
   scanned out, and the default one would not say.
+  An FP16 surface has no ILUT, as in stock (`EvoFlipC5Common`), so while one is scanned out that read says nothing and
+  the core's completion notifier is asked instead.
   A vidmem LUT is CPU-mapped only while it is filled, where stock keeps `cpuAddress[0]` mapped for the surface's life
   (620.85.02 `nvkms-lut.c:171`, `:423`). When a fill fails (no BAR1 window, BAR1 revoked or suspended, the head's
   channels not idle, no room in the core's ring) the flip or modeset goes out with the head's previous colours and the
