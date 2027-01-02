@@ -982,8 +982,11 @@ typedef uint32_t u32;
 #define NVC370_CMD_GET_CHANNEL_INFO 0xc3700104U
 #define pr_warn_ratelimited(fmt, head, avi, gcp) (warnings++, warned[0] = (head), warned[1] = (avi), warned[2] = (gcp))
 #define kms_fail(rc, fmt, arg) (fails++, fail_rc = (int)(rc), fail_arg = (arg))
-#define usleep_range(a, b) ((void)0)
+#define usleep_range(a, b) (jiffies += (b) / 1000)
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define time_after(a, b) ((long)((b) - (a)) < 0)
 struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
+static unsigned long jiffies;
 static int fail_rc;
 static u32 fails, fail_arg;
 static u32 warnings, warned[3], polls, idle_after, status, npkt;
@@ -1017,7 +1020,8 @@ int main(void)
     idle_after = 3U;
     assert(kms_wait_core_idle_gsp(&dev) && polls == 4U && !fails);
     polls = 0; idle_after = ~0U;
-    assert(!kms_wait_core_idle_gsp(&dev) && polls == 250U);
+    jiffies = 0;
+    assert(!kms_wait_core_idle_gsp(&dev) && polls == 252U && jiffies == 502U);
     /* The timeout is logged once, with the last state that RM reported. */
     assert(fails == 1U && fail_rc == -ETIMEDOUT && fail_arg == 2U);
     polls = 0; status = 0x56U;

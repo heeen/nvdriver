@@ -194,6 +194,9 @@ static bool dp_notify_lt = false;
 
 static u64 mock_now_ns = 1000000000ULL;
 static u64 ktime_get_boottime_ns(void) { return mock_now_ns; }
+#define jiffies ((unsigned long)(mock_now_ns / 1000000ULL))
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define time_after(a, b) ((long)((b) - (a)) < 0)
 static void usleep_range(unsigned long min_us, unsigned long max_us) {
     (void)max_us;
     mock_now_ns += (u64)min_us * 1000ULL;
