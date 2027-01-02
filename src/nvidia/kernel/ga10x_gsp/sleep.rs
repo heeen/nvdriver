@@ -337,6 +337,7 @@ impl Ga10xGsp {
     fn resume_done_gmc(&mut self, end: u64) -> Result<bool, i32> {
         let mut out = DrainOut::default();
         self.drain_gmc(u32::MAX, 0, end, &mut out)?;
+        self.check_crash();
         if self.rpc_refused() {
             return Err(ENODEV);
         }
@@ -353,6 +354,10 @@ impl Ga10xGsp {
         self.sleep_resume_args()?;
         // of a resume that failed after its event
         self.resume_done = false;
+        // an open reader goes on with its ring, as stock's, which lives as long as `KernelGsp`
+        if matches!(self.crash, crashcat::Reader::Closed) {
+            self.crash = crashcat::Reader::Waiting;
+        }
         let booted = if self.sleeps_through_booter() {
             // no FWSEC-FRTS, no reset into RISC-V and no LibOS address: Booter restores WPR2 and starts the core. AD10x
             // runs the scrubber first when the GPU lost power (`KGSP_BOOT_MODE_SR_RESUME`)
@@ -488,6 +493,24 @@ mod tests {
             gsp.fatal = true;
             assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV));
         });
+    }
+
+    /// A crash ends the wait for a resume and the one for a suspend at once, not at their time limits.
+    #[test]
+    fn a_crash_ends_the_waits_of_a_615_sleep() {
+        let waits: [fn(&mut Ga10xGsp) -> bool; 2] =
+            [|gsp| gsp.wait_resume_done_gmc() == Err(ENODEV), |gsp| !gsp.suspend_gmc(0)];
+        for wait in waits {
+            with_test_gmc_pci(&[], |gsp| {
+                gsp.test_crash_ring();
+                gsp.test_put_crash(0, 0x4c49_424f_5333_2e31, 4); // "LIBOS3.1", all of GSP-RM
+                let start = now_ns();
+                assert!(wait(gsp));
+                assert!(gsp.given_up() && gsp.take_crashed());
+                assert!(now_ns() - start < 1_000_000_000);
+                gsp.crash_report.free(&mut gsp.dma);
+            });
+        }
     }
 
     /// #3594 review (JoshyDo, randomchaos7800-hub): a resume whose event comes in one round with the end of the

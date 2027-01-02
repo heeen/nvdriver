@@ -16791,6 +16791,21 @@ void nv_rs_rmapi_engine_events_later(void)
     schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
 }
 
+/* One more such pass in a second, for a state that did not change in the passes before it. All GPUs share the work item:
+ * the time is the same for each, so no GPU delays another. */
+static void nv_rs_rmapi_events_slow_fn(struct work_struct *work)
+{
+    (void)work;
+    nv_rs_rmapi_engine_events_later();
+}
+static DECLARE_DELAYED_WORK(nv_rs_rmapi_events_slow, nv_rs_rmapi_events_slow_fn);
+
+void nv_rs_rmapi_engine_events_in_a_second(void);
+void nv_rs_rmapi_engine_events_in_a_second(void)
+{
+    queue_delayed_work(system_freezable_wq, &nv_rs_rmapi_events_slow, HZ);
+}
+
 void nv_rs_rmapi_engine_events_now(void);
 void nv_rs_rmapi_engine_events_now(void)
 {
@@ -19324,6 +19339,7 @@ void nv_rs_rmapi_node_exit(void)
 #ifndef NV_RS_PCI_TEST_EDU
     smp_store_release(&nv_rs_rmapi_events_stopping, true);
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
+    cancel_delayed_work_sync(&nv_rs_rmapi_events_slow); /* it queues the one below */
     cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
     {
         unsigned long flags;
