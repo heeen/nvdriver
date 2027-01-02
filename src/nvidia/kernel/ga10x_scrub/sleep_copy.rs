@@ -489,6 +489,8 @@ fn save(g: &mut Ga10xGpu) -> Result<Saved, i32> {
     // refuses the free, the sleep goes on as in stock: the channel never gets work, and its memory stays allocated and
     // is copied with the area.
     crate::ga10x_objects::gr_scrubber_stop(g);
+    // the hang detector makes a new channel when the programs go on
+    crate::ga10x_objects::watchdog::stop(g);
     let pte_clears = pte_clears(g.gpu_id);
     if pte_clears & 1 != 0 {
         // a PTE is being cleared right now: the copy could miss it, and the count would not change again
@@ -602,6 +604,7 @@ fn restore(g: &mut Ga10xGpu, mut saved: Saved) -> Result<(), i32> {
 fn let_programs_go_on(g: &mut Ga10xGpu) -> Result<(), i32> {
     if g.golden_done {
         crate::ga10x_objects::gr_scrubber_start(g);
+        crate::ga10x_objects::watchdog::schedule();
     }
     g.pause_user_channels(false)
 }

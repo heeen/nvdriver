@@ -7,6 +7,7 @@
 //! directories) and answers the controls that are its own.
 //!
 //! All entry points run under the RM API node's lock.
+
 use core::ffi::c_void;
 
 use crate::dma::LinuxDma;
@@ -16,7 +17,10 @@ use crate::kernel_vec::KernelVec;
 use nv_rs_core::gpu::channel_idle::{Activity, Status};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
+use nv_rs_core::gpu::rc_watchdog;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
+
+pub(crate) mod watchdog;
 
 unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(
@@ -2405,6 +2409,7 @@ const GR_SCRUBBER: GrHandles = GrHandles {
 /// A golden attempt's pool ranges (main, patch, instance and USERD) and separate system method buffer.
 /// `held` records possible firmware use. Only a failed client free leaves a held attempt in g.golden_held.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct GoldenTemps {
     held: bool,
     chid: u32,
@@ -2451,7 +2456,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     if g.golden_done {
         return Ok(());
     }
-    let (r, t) = internal_gr_channel(g, GOLD);
+    let (r, t) = internal_gr_channel(g, GOLD, None);
     if r.is_ok() {
         g.golden_done = true;
         g.gr_global_init = true;
@@ -2461,6 +2466,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     }
     if r.is_ok() {
         gr_scrubber_start(g);
+        watchdog::schedule();
     }
     r
 }
@@ -2486,7 +2492,7 @@ pub(crate) fn gr_scrubber_start(g: &mut Ga10xGpu) {
     if g.gr_scrubber.held {
         return;
     }
-    let (r, t) = internal_gr_channel(g, GR_SCRUBBER);
+    let (r, t) = internal_gr_channel(g, GR_SCRUBBER, None);
     let r = r.and_then(|()| {
         g.rm_control(GR_SCRUBBER.client, GOLD_DEVICE, CMD_KGR_INIT_BUG4208224_WAR, &mut [0])
     });
@@ -2533,9 +2539,10 @@ pub(crate) fn gr_scrubber_stop(g: &mut Ga10xGpu) {
 /// `NV0080_CTRL_CMD_INTERNAL_KGR_INIT_BUG4208224_WAR` (ctrl0080internal.h): NvBool bTeardown.
 const CMD_KGR_INIT_BUG4208224_WAR: u32 = 0x0080_2046;
 
-/// A GR channel of the driver's own with a 3D object, and the memory it uses.
+/// A GR channel of the driver's own, and the memory it uses: with a 3D object and no GPFIFO, or for the hang detector
+/// with a 2D object and the page at the bus address `ring`, mapped at [`watchdog::VA`].
 #[inline(never)]
-fn internal_gr_channel(g: &mut Ga10xGpu, h: GrHandles) -> (Result<(), i32>, GoldenTemps) {
+fn internal_gr_channel(g: &mut Ga10xGpu, h: GrHandles, ring: Option<u64>) -> (Result<(), i32>, GoldenTemps) {
     let ctx = g.ctx_sizes();
     let main = g.mem.alloc(ctx[0], 0x1000);
     let patch = g.mem.alloc(ctx[2], 0x1000);
@@ -2565,6 +2572,7 @@ fn internal_gr_channel(g: &mut Ga10xGpu, h: GrHandles) -> (Result<(), i32>, Gold
             internal_gr_channel_run(
                 g,
                 h,
+                ring,
                 main,
                 patch,
                 ctx,
@@ -2668,6 +2676,7 @@ fn golden_release(g: &mut Ga10xGpu, h: GrHandles, t: GoldenTemps) {
 fn internal_gr_channel_run(
     g: &mut Ga10xGpu,
     h: GrHandles,
+    ring: Option<u64>,
     main: u64,
     patch: u64,
     ctx: [u64; 3],
@@ -2771,6 +2780,9 @@ fn internal_gr_channel_run(
             off += 0x1000;
         }
     }
+    if let Some(ring) = ring {
+        g.mem.map4k(root, watchdog::VA, ring, true)?;
+    }
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
@@ -2778,7 +2790,12 @@ fn internal_gr_channel_run(
         let p = &mut pb.get()[..l.bytes];
         fw::zero(p);
         let e = |_| EINVAL;
-        fw::wr32(p, 0x10, 0x20).map_err(e)?;
+        if ring.is_some() {
+            fw::wr64(p, 0x08, watchdog::VA + rc_watchdog::GPFIFO_OFF as u64).map_err(e)?;
+            fw::wr32(p, 0x10, rc_watchdog::GPFIFO_ENTRIES).map_err(e)?;
+        } else {
+            fw::wr32(p, 0x10, 0x20).map_err(e)?;
+        }
         fw::wr32(
             p,
             0x14,
@@ -2858,10 +2875,11 @@ fn internal_gr_channel_run(
         }
     }
     // the 3D object: GSP-RM captures the golden context
+    let gr_class = if ring.is_some() { rc_watchdog::FERMI_TWOD_A } else { gr_class };
     let st = g.rm_alloc(h.client, h.chan, h.gr, gr_class, &mut [])?;
     ga10x_gsp::note(
         g.pci,
-        b"golden: 3D class (class, status)\0",
+        b"golden: 3D or 2D class (class, status)\0",
         u64::from(gr_class),
         u64::from(st),
         0,
@@ -6801,7 +6819,7 @@ pub(crate) mod tests {
                 crate::ga10x::with_test_control_gpu(0x0007_0067, gsp, || {
                     let g = crate::ga10x::get(0x0007_0067).unwrap();
                     let mut client = false;
-                    let r = internal_gr_channel_run(g, GR_SCRUBBER, 0, 0, [0; 3], 0x3000, 0x4000, 1, 0x5000, 0x1000, &mut client);
+                    let r = internal_gr_channel_run(g, GR_SCRUBBER, None, 0, 0, [0; 3], 0x3000, 0x4000, 1, 0x5000, 0x1000, &mut client);
                     assert_eq!((r, client), (Err(ga10x_gsp::EIO), made), "{status:#x}");
                 })
             });

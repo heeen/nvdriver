@@ -15944,9 +15944,6 @@ unsafe fn rc_recover_fault_inner(
             ptr::write(diag_out.add(2), eng_st);
         }
         if let Some((chid, tsg_id, _rl, notified)) = res {
-            static mut RC_WD: nv_rs_core::gpu::rc_watchdog::RcWatchdog =
-                nv_rs_core::gpu::rc_watchdog::RcWatchdog::new();
-            let _ = (&mut *ptr::addr_of_mut!(RC_WD)).poll_channel(0, chid, xid_code, false);
             if !ch_out.is_null() {
                 ptr::write(ch_out, chid);
             }
@@ -24597,6 +24594,36 @@ pub unsafe extern "C" fn nv_rs_rusd_refresh(node: *mut Node) -> u32 {
         }
         crate::gsp_route::rusd_refresh(&mut *node)
     }
+}
+
+/// One call a second of the hang detector (`ga10x_objects::watchdog`); false when no GPU needs it for now.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rc_watchdog_tick(node: *mut Node) -> bool {
+    use nv_rs_core::rmapi::providers::kernel_rc::{FLAG_DISABLED, FLAG_INITIALIZED};
+    if !valid(node) {
+        return false;
+    }
+    let mut any = false;
+    // SAFETY: the caller's lock. A GPU that is asleep or down has no channel.
+    unsafe { &mut *node }.gpus.clear_watchdog_channels();
+    crate::ga10x::each_active(|g| {
+        // SAFETY: the caller's lock; the reference ends before the watchdog runs.
+        let Some(flags) = (unsafe { &*node }).gpus.facts(g.gpu_id).map(|f| f.props.watchdog.flags) else {
+            return;
+        };
+        let live = crate::ga10x_objects::watchdog::tick(g, flags & FLAG_DISABLED == 0);
+        // SAFETY: as above, after the watchdog ran.
+        if let Some(f) = unsafe { &mut *node }.gpus.facts_mut(g.gpu_id) {
+            let flags = &mut f.props.watchdog.flags;
+            *flags |= if live { FLAG_INITIALIZED } else { 0 };
+        }
+        any |= crate::ga10x_objects::watchdog::wanted(g);
+    });
+    any
 }
 
 /// Collects up to `cap` tracked PIDs into `out_pids` and returns the count written.

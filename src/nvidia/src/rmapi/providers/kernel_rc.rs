@@ -17,6 +17,8 @@ pub const OP_DISABLE: u32 = 0xb;
 pub const OP_RELEASE: u32 = 0xc;
 pub const OP_CLIENT_DESTRUCTION: u32 = 0xd;
 pub const OP_SOFT_DISABLE: u32 = 0xe;
+/// Watchdog flags bit 0: the watchdog has its channel.
+pub const FLAG_INITIALIZED: u32 = 1;
 /// Watchdog flags bit 1: disabled.
 pub const FLAG_DISABLED: u32 = 2;
 
@@ -38,7 +40,7 @@ pub const fn is_error_info_control(cmd: u32) -> bool {
 }
 
 /// KernelRc +0x220, +0x224, +0x228 and +0x148.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watchdog {
     pub enable_requests: i32,
     pub disable_requests: i32,
@@ -46,13 +48,20 @@ pub struct Watchdog {
     pub flags: u32,
 }
 
+impl Default for Watchdog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Watchdog {
+    /// Disabled until a client asks for it, as `RmInitAdapter` leaves it (620.85.02 `osinit.c:2349-2354`).
     pub const fn new() -> Self {
         Self {
             enable_requests: 0,
             disable_requests: 0,
             soft_disable_requests: 0,
-            flags: 0,
+            flags: FLAG_DISABLED,
         }
     }
 }

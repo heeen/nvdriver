@@ -2191,10 +2191,10 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
         word(&top, 28)
     };
 
-    // 1. CMD_RC_GET_WATCHDOG_INFO (0x20802209): default flags=0 -> out=0.
+    // 1. CMD_RC_GET_WATCHDOG_INFO (0x20802209): disabled until a client asks for it.
     let mut wd = std::vec![0xffu8; 4];
     assert_eq!(ctrl(&mut node, CMD_RC_GET_WATCHDOG_INFO, &mut wd), 0);
-    assert_eq!(word(&wd, 0), 0);
+    assert_eq!(word(&wd, 0), 1);
 
     // 2. CMD_FB_GET_GPU_CACHE_INFO (0x20801315): enabled, write-through, no bypass, as stock on GM107 and GV100.
     let mut cache = std::vec![0xffu8; 16];
@@ -2795,10 +2795,10 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
 
 /// `NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO` (`0x20802209`): stock reports INITIALIZED (4) once its CPU-RM has set up
 /// the RC watchdog channel (`kwdtWatchdogInit_IMPL`, 620.85.02 `kernel_watchdog.c:1424`), so its answer on a GA102
-/// with the watchdog disabled was 5. nvdriver runs no watchdog channel: the reply carries only the DISABLED bit of
-/// the requests (stock divergence SD-196), never INITIALIZED or RUNNING.
+/// with the watchdog disabled was 5. Here INITIALIZED follows the watchdog's channel, which comes
+/// with its first use (stock divergence SD-196).
 #[test]
-fn watchdog_info_reports_the_requests_and_never_an_initialized_watchdog() {
+fn watchdog_info_reports_the_requests_and_the_channel() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
@@ -2831,20 +2831,23 @@ fn watchdog_info_reports_the_requests_and_never_an_initialized_watchdog() {
         assert_eq!(ctrl(node, CMD_RC_GET_WATCHDOG_INFO, &mut wd), 0);
         word(&wd, 0)
     };
-    assert_eq!(info(&mut node), 0);
-    // a soft disable request, as a modeset client makes: DISABLED alone, where stock says INITIALIZED | DISABLED
+    assert_eq!(info(&mut node), 1);
+    // a soft disable request, as CUDA makes: DISABLED alone, where stock says INITIALIZED | DISABLED
     assert_eq!(
         ctrl(&mut node, CMD_RC_SOFT_DISABLE_WATCHDOG, &mut Vec::new()),
         0
     );
     assert_eq!(info(&mut node), 1);
-    // released and enabled: not disabled, and still neither initialized nor running
+    // released and enabled, as OpenGL and Vulkan do: running once the channel is there (6 on stock 620.85.02, TU104)
     assert_eq!(
         ctrl(&mut node, CMD_RC_RELEASE_WATCHDOG_REQUESTS, &mut Vec::new()),
         0
     );
     assert_eq!(ctrl(&mut node, CMD_RC_ENABLE_WATCHDOG, &mut Vec::new()), 0);
     assert_eq!(info(&mut node), 0);
+    node.gpus.facts_mut(0xb300).unwrap().props.watchdog.flags |=
+        crate::rmapi::providers::kernel_rc::FLAG_INITIALIZED;
+    assert_eq!(info(&mut node), 6);
 }
 
 #[test]

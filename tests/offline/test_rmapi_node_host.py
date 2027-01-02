@@ -2939,6 +2939,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     u32 nv_rs_rusd_refresh(void *n) { (void)n; return 0; }
     bool nv_rs_sample_channels(void) { return false; }
+    bool nv_rs_rc_watchdog_tick(void *n) { (void)n; return false; }
     void nv_rs_return_mapped(void) {}
     int nv_rs_file_map_insert_alloc(u64 o, void *a, u64 pi, u32 p, u32 c, u64 sz) {
         (void)o; (void)a; (void)pi; (void)p; (void)c; (void)sz; return 0;
